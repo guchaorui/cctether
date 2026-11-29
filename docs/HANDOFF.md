@@ -1,6 +1,6 @@
 # 交接
 
-> 2026-11-28 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-11-29 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
@@ -16,7 +16,7 @@
 > - **最要紧的一条 Chrome 规矩**（GPT 挑刺时指出，Claude 在 Chromium 源码里核实过）：插件一旦写过某个标签页的静音状态（静音或取消都算），Chrome 就不再按「网站声音设置」管它，直到关掉；右键「将网站静音 / 取消网站静音」对它不起作用。所以：能不写就不写（已经是要的样子就不写）；只取消 cctether 自己加的静音（别的报 `not_own_mute`）；**标签页离开组以后不管它**（原来想拖出组时自动取消，撤掉了：会让用户屏蔽了声音的网站响起来，也是「不碰组外标签页」唯一的例外）。代价是拖出组的标签页一直静音，README「已知的限制」写了怎么办（拖回组里让 Claude 取消，或关掉重开）。
 > - **检查和写入之间的空档**（GPT 复审、核验两轮提的）：写之前读标签页、读组、再读标签页，期间收到范围相关的事件（换组、改名、挪窗口……，`tabs.js` 不防抖地计数）就从头再查，然后看暂停、马上写。`open_tab` 在挂完调试器、加载网址前再核对一次（还在组里、没暂停、要静音的还静音着），不满足就停在空白页；这道核对对不静音的 `open_tab` 也加了，修了一个以前就有的小问题（挂调试器期间被拖出组还会照样打开网页）。都有卡时间点的测试（拿掉修正会失败）。
 > - **GPT 把关**：方案挑刺 5 条全采纳（撤掉自动取消是其中一条）；复审 3 条全改；核验两轮，第一轮又提 2 处（组改名、关掉时的说法）都改了，第二轮确认没有必须改的。没采纳的一条小的：`audible` 的标记叫 `playing sound`，没用它建议的 `audio recently detected`。
-> - **主人要做的**：上传商店的新包（这次改了插件），见下面「还等主人定的」。过审以后在真 Mac 上试一次：让 Claude 开一个会自动放声音的网页并静音，听一下确实没声音、标签页上有静音图标；再让它取消静音。
+> - **商店 0.9.0 已过审**（2026-11-29 主人告知），主人 Mac 已自动更新。**当天在真 Mac 上试过**（Chrome 158）：`open_tab` 带 `muted` 开 example.com，用 `evaluate` 在页面里每秒放一声轻的 Web Audio；`list_tabs` 显示「muted, playing sound」，主人看到标签上有划斜线的喇叭、听不到声音；`mute_tab` 取消静音后主人听到了，关掉标签页声音就停。「被用户或别的插件静音的不取消」只在无界面 Chrome 里测过。
 
 > **2026-11-28：0.8.3，安装向导和 `cctether check` 主动发现上传文件夹用不了**（主人定的下一步）。规则在 SPEC §8.1 第 6 步、§8.2，经过在 §13 v0.25。新窗口从这一段开始：
 > - **做了什么**：服务多了管理命令 `uploads`，由服务自己（可能在沙盒里）查上传文件夹能不能用，说出原因和是哪个文件夹（路径、设备号、inode）。向导第 6 步和 `check` 去问它：能用打 ✓；原因是往上某个**自己的**文件夹同组或别人可写（Debian/Ubuntu 上早就有的 `~/.config` 常这样），向导在终端里问「改成只有你能写吗？会运行：chmod go-w -- <路径>」，同意才改；`--yes` 和 `check` 只打命令。上传文件夹本身缺写或进入权限时给 `chmod 700` 命令。别的原因只说明，不改。这些都只打 !，不算安装失败。
@@ -75,9 +75,9 @@
 | 仓库 `main` | 0.9.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
 | npm（`cctether`） | 0.9.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明。0.8.1 到 0.9.0 的包都和 Release 里的逐字节一致（0.9.0 发布后约 4 分钟 npm 才查得到） |
 | GitHub Release | v0.9.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致 |
-| Chrome 应用商店 | 0.8.0 | 2026-11-27 过审（主人告知），主人 Mac 已自动更新到 0.8.0。0.8.1 到 0.8.3 只改服务端；**0.9.0 改了插件，要传新包**（`dist/cctether-extension-0.9.0-store.zip`）。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| Chrome 应用商店 | 0.9.0 | 2026-11-29 过审（主人告知），主人 Mac 已自动更新到 0.9.0。0.8.1 到 0.8.3 只改服务端，没传商店。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
 | 主人的服务器 | 0.9.0 | 2026-11-28 晚从 npm 装的，`cctether check` 全过。开着的会话没重开就拿到了 `mute_tab`；配主人 Mac 上的 0.8.0 插件调用时，回的是「插件 0.8.0、服务 0.9.0，请更新插件」，`open_tab` 的新参数也随提示带到了。0.8.3 那次：新的「upload_file 能用它的文件夹」也是 ✓（服务在 systemd 沙盒里自己查的）。`~/.config` 前一天从 771 改成了 751（`chmod g-w`，要改回就 `chmod g+w ~/.config`），在主人真 Mac 上经公网地址传过一个小文件，网页收到的一字不差 |
-| 主人的 Mac | 商店版 0.8.0 | Chrome 158，连接正常（升级服务时断开十几秒后都自己连回来了） |
+| 主人的 Mac | 商店版 0.9.0 | Chrome 158，静音在真 Mac 上试过（见第零节 0.9.0 那段），连接正常（升级服务时断开十几秒后都自己连回来了） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
 - **测试**：服务端 144 个（0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 94 个（93 个通过，1 个要有界面的 Chrome，GitHub 上会跳过）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
@@ -94,7 +94,6 @@
 
 **还等主人定的：**
 
-- **上传商店的包**：传 `dist/cctether-extension-0.9.0-store.zip`（照 `store/README.zh-CN.md` 末尾），顺手把商店介绍更新成 `store/listing*.md` 里的（功能列表的第一条多了「给标签页静音」）。静音在插件里，过审以后才到主人的 Mac 上；在那之前 Claude 调 `mute_tab` 会被告知「请更新插件」。
 - **请 Oracle 那个项目的 Claude 再用一次**（商店版更新以后）：看 iframe、`file`、拖拽、上传文件在真的控制台里好不好用。它的会话要是开在 0.6.2 之前，要重开一次 Claude Code。
 
 - **请谷歌云那个项目的 Claude 再用一次**（不急，主人方便时）：看那六条反馈在真的控制台里是不是解决了。有新反馈就照这次的流程改。
@@ -206,7 +205,7 @@
 - `release.yml` 不能改名，发布这一步也不能挪到别的文件：npm 只认这个文件名。
 - 发布完要等几十秒，`npm view` 才看得到新版本。
 - 手动跑的 `npm publish`、`npm trust` 都要有终端才会打出确认网址，所以用 `script -qfc` 放后台跑。`npm trust list` 也要登录。开发机上的 npm 登录已退出，要用时让主人 `! npm login`。
-- 商店报「无法访问隐私权政策链接」时，先用没登录的方式查（`curl`，或无痕窗口）。GitHub 故障时登录的人打得开、没登录的打不开（Google 的检查程序不登录），2026-11-09 就撞上过一次，恢复后重新提交就过了。查 `https://www.githubstatus.com/api/v2/incidents/unresolved.json`。
+- 商店报「无法访问隐私权政策链接」时，先用没登录的方式查（`curl`，或无痕窗口）。GitHub 故障时登录的人打得开、没登录的打不开（Google 的检查程序不登录），2026-11-09 就撞上过一次，恢复后重新提交就过了。2026-11-29 提交 0.9.0 时又报了一次，那时 GitHub 状态页全部正常、没登录也打得开，主人后来重新提交就过了，多半是 Google 那边临时没连上。查 `https://www.githubstatus.com/api/v2/incidents/unresolved.json`。
 - 想核对商店里的包：`curl -L "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=156.0.0.0&acceptformat=crx3&x=id%3Dmbkadoolgknacadjkfjjajldmllbkdib%26uc"` 下载 CRX，跳过文件头（4 字节 `Cr24` + 4 字节版本 + 4 字节头长度 + 头）后面就是 zip。正常情况下只有 manifest 不同（没有 `key`，商店加了 `update_url`），另外多了商店的签名文件 `_metadata/`。
 
 **在开发机上试东西：**
