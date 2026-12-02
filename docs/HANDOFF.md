@@ -11,7 +11,7 @@
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
 
-> **2026-12-02：0.9.1，截元素时按 2 倍出图**（另一个项目的子代理反馈：`screenshot` 带 `selector` 出的是 1 倍图，主人的 Mac 是 2 倍屏，转圈图标、小号等宽字看不清，只好改到服务器上的 Chromium 里按 2 倍截）。规则在 SPEC §5.2「元素截图按 2 倍出图」，实验在 §11 第 19 条，经过在 §13 v0.27。新窗口从这一段开始：
+> **2026-12-02：0.9.1，截元素时按 2 倍出图，已发布**（npm、GitHub Release、主人的服务器；商店的新包等主人上传。起因：另一个项目的子代理反馈：`screenshot` 带 `selector` 出的是 1 倍图，主人的 Mac 是 2 倍屏，转圈图标、小号等宽字看不清，只好改到服务器上的 Chromium 里按 2 倍截）。规则在 SPEC §5.2「元素截图按 2 倍出图」，实验在 §11 第 19 条，经过在 §13 v0.27。新窗口从这一段开始：
 > - **做了什么**：给了 `ref` 或 `selector` 的截图（包括加 `full_page` 拼接的）每个 CSS 像素最多出 2 个图片像素，再按 Claude 的两个图片上限往下缩；视口和整页截图不变（最多 1 倍）。不看屏幕像素比：1 倍屏上 Chrome 按 2 倍重新渲染，一样清楚（按像素比挑的图片 `srcset` 除外）。不加参数。工具说明加了一句「要看清小字和图标就截那个元素」。
 > - **顺手修的（以前就有）**：① `cctether mcp` 读服务回话一行最多 4 MiB，超了悄悄丢掉、那次调用一直没回音（花哨页面的 PNG 截图会碰上）：放宽到 64 MiB，超长行整行丢掉；服务那边因超长行断开以后，同一批数据里后面的请求不再执行。② 插件出图时文件超过约 3.9 MB（base64 长度）就缩小重截：插件更新了而 `cctether mcp` 还是旧版时不会再丢，也避开 Claude Code 自己把超过 5 MB 的图重新压缩（那样按图上的点点击会不准）。③ 别的调试工具（开发者工具的设备模式）模拟像素比时的纠正更准：按长边比、纠正后细调、留最接近的一张、最后核对尺寸和文件大小，不满足就报错不交图。
 > - **GPT 把关**：方案挑刺 4 条都采纳（大图在中转层被丢、纠正漏掉细长元素、拼接截图会拉大充数、SPEC 说过头）；复审 3 条都改；核验三轮，前两轮又各指出几处（都改了，含一处这次自己引入的：服务断开后同一批里的请求还会执行），第三轮确认没有新问题。细节在 SPEC §13 v0.27。
@@ -79,11 +79,11 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.9.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.9.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明。0.8.1 到 0.9.0 的包都和 Release 里的逐字节一致（0.9.0 发布后约 4 分钟 npm 才查得到） |
-| GitHub Release | v0.9.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致 |
-| Chrome 应用商店 | 0.9.0 | 2026-11-29 过审（主人告知），主人 Mac 已自动更新到 0.9.0。0.8.1 到 0.8.3 只改服务端，没传商店。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.9.0 | 2026-11-28 晚从 npm 装的，`cctether check` 全过。开着的会话没重开就拿到了 `mute_tab`；配主人 Mac 上的 0.8.0 插件调用时，回的是「插件 0.8.0、服务 0.9.0，请更新插件」，`open_tab` 的新参数也随提示带到了。0.8.3 那次：新的「upload_file 能用它的文件夹」也是 ✓（服务在 systemd 沙盒里自己查的）。`~/.config` 前一天从 771 改成了 751（`chmod g-w`，要改回就 `chmod g+w ~/.config`），在主人真 Mac 上经公网地址传过一个小文件，网页收到的一字不差 |
+| 仓库 `main` | 0.9.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.9.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明。0.8.1 到 0.9.1 的包都和 Release 里的逐字节一致（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.9.1 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致 |
+| Chrome 应用商店 | 0.9.0（0.9.1 等主人上传） | 0.9.1 改了插件（截元素按 2 倍），新包是 `dist/cctether-extension-0.9.1-store.zip`，等主人上传。0.9.0 于 2026-11-29 过审（主人告知），主人 Mac 已自动更新到 0.9.0。0.8.1 到 0.8.3 只改服务端，没传商店。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.9.1 | 2026-12-02 从 npm 装的，`cctether check` 全过，主人 Mac 上的 0.9.0 插件重启服务后自己连回来了。新的 `cctether mcp`（不丢大回话）要新开的 Claude Code 会话才用上：开着的会话里跑的还是启动时那个进程。 |
 | 主人的 Mac | 商店版 0.9.0 | Chrome 158，静音在真 Mac 上试过（见第零节 0.9.0 那段），连接正常（升级服务时断开十几秒后都自己连回来了） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
