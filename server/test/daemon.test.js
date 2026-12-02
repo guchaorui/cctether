@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { makeExtension, sleep } from './helpers.js';
 import { decodePairingCode } from '../src/pairing.js';
+import { connectSocket } from '../src/control.js';
 
 const CLI = fileURLToPath(new URL('../bin/cctether.js', import.meta.url));
 const run = promisify(execFile);
@@ -135,6 +136,40 @@ test('cctether mcp starts the service, which serves MCP and admin commands', asy
   await ext.waitFor((s) => s.conn === 'disconnected' && s.error?.code === 'server_auth_failed', 5000);
   const r4 = await mcp.request('tools/call', { name: 'list_tabs', arguments: {} });
   assert.match(r4.result.content[0].text, /No browser is connected/);
+});
+
+test('after hanging up on an over-long line, the service runs nothing else that came with it', async (t) => {
+  const home = tempHome();
+  const port = await freePort();
+  await cli(home, 'init', '--port', String(port));
+  const mcp = mcpClient(home);
+  t.after(async () => { mcp.close(); await sleep(400); await cli(home, 'stop'); });
+  await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  const { url, key } = decodePairingCode((await cli(home, 'pair')).stdout.trim());
+  const calls = [];
+  const ext = makeExtension({ url, key, onCall: async (tool, args) => { calls.push(tool); return { ok: true, data: { content: [{ type: 'text', text: 'done' }] } }; } });
+  ext.start();
+  await ext.waitFor((s) => s.conn === 'connected');
+  t.after(() => ext.stop());
+  // A raw MCP connection: most of a line just under the limit, then (in one later chunk) the rest
+  // of it, which goes over, and a click.
+  const s = await connectSocket(join(home, 'control.sock'));
+  t.after(() => s.destroy());
+  s.write(JSON.stringify({ cctether: 1, mode: 'mcp' }) + '\n');
+  s.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'raw', version: '1' } } }) + '\n');
+  const closed = new Promise((r) => s.on('close', r));
+  s.on('error', () => {});
+  s.resume(); // read what comes back, or the end of the connection is never seen
+  s.write('x'.repeat(4 * 1024 * 1024 - 10));
+  await sleep(300);
+  s.write('x'.repeat(20) + '\n' + JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { selector: 'b' } } }) + '\n');
+  await closed;
+  await sleep(300);
+  assert.deepEqual(calls, []);
+  // Others are not affected.
+  const r = await mcp.request('tools/call', { name: 'click', arguments: { selector: 'a' } });
+  assert.equal(r.result.content[0].text, 'done');
+  assert.deepEqual(calls, ['click']);
 });
 
 test('cctether mcp survives a service restart', async (t) => {

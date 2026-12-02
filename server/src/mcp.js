@@ -275,20 +275,27 @@ export function sanitizeContent(content) {
   return out;
 }
 
-/** Split a byte stream into lines, with a cap on line length. */
+/**
+ * Split a byte stream into lines, with a cap on line length. A longer line is dropped whole (up
+ * to its newline), not passed on in pieces.
+ */
 export function lineSplitter(onLine, { maxLine = 4 * 1024 * 1024, onOverflow } = {}) {
   let buf = '';
+  let skipping = false;
   return (chunk) => {
     buf += chunk;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
-      onLine(line);
+      if (skipping) skipping = false;
+      else if (line.length > maxLine) onOverflow?.();
+      else onLine(line);
     }
     if (buf.length > maxLine) {
       buf = '';
-      onOverflow?.();
+      if (!skipping) onOverflow?.();
+      skipping = true;
     }
   };
 }

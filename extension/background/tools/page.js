@@ -217,17 +217,24 @@ const MAX_EDGE = 1568;
 const MAX_TOKENS = 1568;
 const PATCH = 28;
 const FULL_PAGE_MAX_HEIGHT = 16000;
+// Element screenshots are for looking closely: up to 2 image px per CSS px (SPEC §5.2). Chrome
+// renders them again at that scale, so they are sharp on a 1× screen too.
+const ELEMENT_MAX_SCALE = 2;
+
+// Base64 length an image may have. Claude Code re-encodes images over 5 MB (and then points
+// measured on them no longer match), and `cctether mcp` before 0.9.1 drops replies over 4 MiB.
+// Only busy PNGs get near it; a bigger one is captured again, smaller.
+const MAX_IMAGE_B64 = 3900000;
+/** Scale factor (per side) that should bring a base64 image of length n under MAX_IMAGE_B64. */
+const shrinkFor = (n) => Math.sqrt(MAX_IMAGE_B64 / n) * 0.95;
 
 const tokensOf = (w, h) => Math.ceil(w / PATCH) * Math.ceil(h / PATCH);
+const withinLimits = (w, h) => Math.max(w, h) <= MAX_EDGE && tokensOf(w, h) <= MAX_TOKENS;
 
-/** The largest scale ≤ 1 at which a w×h CSS px area fits both image limits. */
-export function fitScale(w, h) {
-  const fits = (s) => {
-    const a = Math.max(1, Math.round(w * s));
-    const b = Math.max(1, Math.round(h * s));
-    return Math.max(a, b) <= MAX_EDGE && tokensOf(a, b) <= MAX_TOKENS;
-  };
-  let hi = Math.min(1, MAX_EDGE / Math.max(w, h));
+/** The largest scale ≤ max at which a w×h CSS px area fits both image limits. */
+export function fitScale(w, h, max = 1) {
+  const fits = (s) => withinLimits(Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)));
+  let hi = Math.min(max, MAX_EDGE / Math.max(w, h));
   if (fits(hi)) return hi;
   let lo = 0;
   for (let i = 0; i < 40; i++) {
@@ -367,6 +374,19 @@ function stopScreencastIfUnused(s) {
 /** Three decimals: at 2000 → 1568 px, 1.28 instead of 1.2755 would be 7 px off at the far edge. */
 const round3 = (n) => Math.round(n * 1000) / 1000;
 
+/**
+ * How the image relates to CSS px, from CSS px per image px. `smaller`: the format, if the image
+ * was made smaller to keep the file under MAX_IMAGE_B64 (rather than for Claude's size limits).
+ */
+function scaleNote(cssPerPx, smaller) {
+  const r = round3(cssPerPx);
+  const why = smaller ? `to keep the file under 4 MB${smaller === 'png' ? '; format "jpeg" keeps more detail' : ''}` : "to fit Claude's image size limits";
+  if (r >= 1.01) return `scaled down ${why}: 1 image px = ${r} CSS px.`;
+  if (r > 0.99) return smaller ? `1 px = 1 CSS px (not ${ELEMENT_MAX_SCALE}×, ${why}).` : '1 px = 1 CSS px.';
+  const z = Math.round(100 / cssPerPx) / 100;
+  return `rendered at ${z}× for detail${z < ELEMENT_MAX_SCALE - 0.01 ? ` (not ${ELEMENT_MAX_SCALE}×, ${why})` : ''}: 1 image px = ${r} CSS px.`;
+}
+
 export async function screenshot({ tab, s }, args) {
   if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot({ tab, s }, args);
   const format = args.format ?? 'jpeg';
@@ -403,7 +423,8 @@ export async function screenshot({ tab, s }, args) {
   if (!(clip.width >= 1 && clip.height >= 1)) {
     throw new ToolError('no_element', 'There is nothing to capture (zero-size area).');
   }
-  const fit = fitScale(clip.width, clip.height);
+  const element = mode !== 'viewport' && mode !== 'full page';
+  const fit = fitScale(clip.width, clip.height, element ? ELEMENT_MAX_SCALE : 1);
   const params = {
     format,
     clip: { ...clip, scale: fit / (m.dpr || 1) },
@@ -415,10 +436,42 @@ export async function screenshot({ tab, s }, args) {
   const want = { width: Math.round(clip.width * fit), height: Math.round(clip.height * fit) };
   let r = await capture(s, tab.id, params, hidden);
   let size = imageSize(r.data) ?? want;
-  if (Math.abs(size.width - want.width) > 2) {
+  // Measured on the longer side: on a side a few px long, a wrong scale is hardly a difference.
+  const L = want.width >= want.height ? 'width' : 'height';
+  if (Math.abs(size[L] - want[L]) > 1) {
     // Chrome ignores a devicePixelRatio emulated by another debugging client (e.g. DevTools'
-    // device mode) when scaling captures: correct the scale and capture again.
-    params.clip.scale *= want.width / size.width;
+    // device mode) when scaling captures: correct the scale and capture again. Measured on a
+    // small first image the correction is rough, so it is refined up to twice; of the corrected
+    // captures the one closest to the size wanted is kept, preferring one not larger.
+    const off = (z) => z[L] - want[L];
+    const better = (a, b) => (off(a) <= 0) !== (off(b) <= 0) ? off(a) <= 0 : Math.abs(off(a)) < Math.abs(off(b));
+    let best = null;
+    for (let i = 0; i < 3 && off(size) !== 0; i++) {
+      params.clip.scale *= want[L] / size[L];
+      r = await capture(s, tab.id, params, hidden);
+      size = imageSize(r.data) ?? want;
+      if (!best || better(size, best.size)) best = { r, size, scale: params.clip.scale };
+    }
+    ({ r, size } = best);
+    params.clip.scale = best.scale;
+  }
+  // Last, the image as it will be returned must be within Claude's size limits (it may be
+  // rounded differently from what fitScale assumed, or the scale may have changed between
+  // captures, e.g. the window moved to another screen) and the file small enough. Claude would
+  // scale it down again and points measured on it would be off: one that still isn't, after a
+  // few tries, is not returned.
+  let smaller = false;
+  for (let i = 0; ; i++) {
+    const over = !withinLimits(size.width, size.height);
+    const heavy = r.data.length > MAX_IMAGE_B64;
+    if (!over && !heavy) break;
+    if (i === 4) throw new ToolError('internal', `Could not get an image within Claude's image size limits and under 4 MB (the scale changed between captures?). Try again${format === 'png' ? ', or with format "jpeg"' : ''}.`);
+    let k = over ? fitScale(size.width, size.height) * 0.998 : 1;
+    if (heavy) {
+      k = Math.min(k, shrinkFor(r.data.length));
+      smaller = true;
+    }
+    params.clip.scale *= k;
     r = await capture(s, tab.id, params, hidden);
     size = imageSize(r.data) ?? want;
   }
@@ -428,10 +481,7 @@ export async function screenshot({ tab, s }, args) {
     key: m.key, frames: m.frames,
     x0: clip.x, y0: clip.y, rx: clip.width / size.width, ry: clip.height / size.height, w: size.width, h: size.height,
   });
-  const ratio = round3(clip.width / size.width);
-  const scaled = Math.abs(ratio - 1) >= 0.01;
-  let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, `;
-  desc += scaled ? `scaled down to fit Claude's image size limits: 1 image px = ${ratio} CSS px.` : '1 px = 1 CSS px.';
+  let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;
   desc += ` This is screenshot ${id}: to click, hover or scroll at a point you see in it, pass the point's image x, y with screenshot: ${id}`
     + `${mode === 'full page' ? ' (the page is scrolled to it first if needed)' : ''}; cctether converts them.`;
   if (mode === 'full page') desc += ` The viewport is currently scrolled to y=${Math.round(m.scrollY)}.`;
@@ -507,7 +557,11 @@ async function scrollerShot({ tab, s }, args) {
     st = await step(0);
     const total = Math.min(st.height, FULL_PAGE_MAX_HEIGHT);
     const W = st.box.width;
-    const fit = fitScale(W, total);
+    const fit = fitScale(W, total, ELEMENT_MAX_SCALE);
+    // Corrects the capture scale once if Chrome doesn't scale captures by the devicePixelRatio the
+    // page reports (see screenshot): parts would otherwise be stretched up to size, not sharp.
+    let corr = 1;
+    let corrected = false;
     const outW = Math.max(1, Math.round(W * fit));
     const outH = Math.max(1, Math.round(total * fit));
     const canvas = new OffscreenCanvas(outW, outH);
@@ -542,9 +596,21 @@ async function scrollerShot({ tab, s }, args) {
       const from = Math.max(bandTop, covered);
       const to = Math.min(bandBottom, total);
       if (to > from) {
-        const clip = { x: st.scrollX + box.left, y: st.scrollY + box.top + (from - t), width: box.width, height: to - from, scale: fit / dpr };
-        const part = await capture(s, tab.id, { format: 'png', clip, captureBeyondViewport: false, fromSurface: true }, false);
-        const bmp = await createImageBitmap(b64ToBlob(part.data, 'image/png'));
+        const clip = { x: st.scrollX + box.left, y: st.scrollY + box.top + (from - t), width: box.width, height: to - from };
+        const shoot = async () => {
+          const part = await capture(s, tab.id, { format: 'png', clip: { ...clip, scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
+          return createImageBitmap(b64ToBlob(part.data, 'image/png'));
+        };
+        let bmp = await shoot();
+        const byW = clip.width >= clip.height;
+        const want = Math.round((byW ? clip.width : clip.height) * fit);
+        const got = byW ? bmp.width : bmp.height;
+        if (!corrected && Math.abs(got - want) > 1) {
+          corrected = true;
+          corr *= want / got;
+          bmp.close();
+          bmp = await shoot();
+        }
         const y0 = Math.round(from * fit);
         const y1 = Math.max(y0 + 1, Math.round(to * fit));
         g.drawImage(bmp, 0, y0, outW, y1 - y0);
@@ -560,12 +626,25 @@ async function scrollerShot({ tab, s }, args) {
     }
     if (covered < total - 1) gaps.push([Math.round(covered), Math.round(total)]);
     const mime = format === 'png' ? 'image/png' : 'image/jpeg';
-    const data = await blobToB64(await canvas.convertToBlob(format === 'png' ? { type: mime } : { type: mime, quality: quality / 100 }));
+    const encode = async (c) => blobToB64(await c.convertToBlob(format === 'png' ? { type: mime } : { type: mime, quality: quality / 100 }));
+    let data = await encode(canvas);
+    let fw = outW;
+    let fh = outH;
+    let smaller = false;
+    for (let i = 0; data.length > MAX_IMAGE_B64; i++) {
+      if (i === 3) throw new ToolError('internal', `Could not make the stitched image smaller than 4 MB. Try again${format === 'png' ? ' with format "jpeg"' : ''}, or capture a smaller element.`);
+      smaller = true;
+      const k = shrinkFor(data.length);
+      fw = Math.max(1, Math.round(fw * k));
+      fh = Math.max(1, Math.round(fh * k));
+      const small = new OffscreenCanvas(fw, fh);
+      small.getContext('2d').drawImage(canvas, 0, 0, fw, fh);
+      data = await encode(small);
+    }
     const id = remember(s, tab.id, { kind: 'stitched' });
-    const ratio = round3(W / outW);
-    let desc = `${outW}×${outH} ${format.toUpperCase()}, the whole scrollable content of ${info.desc} (${st.height} CSS px tall), stitched from ${steps} capture${steps === 1 ? '' : 's'} while scrolling it`
+    let desc = `${fw}×${fh} ${format.toUpperCase()}, the whole scrollable content of ${info.desc} (${st.height} CSS px tall), stitched from ${steps} capture${steps === 1 ? '' : 's'} while scrolling it`
       + `${info.moved ? ' (the page was scrolled to show its top first)' : ''}${st.box.cut ? ' (only the part of its width and height inside the viewport)' : ''}`;
-    desc += Math.abs(ratio - 1) >= 0.01 ? `; scaled down to fit Claude's image size limits: 1 image px = ${ratio} CSS px.` : '; 1 px = 1 CSS px.';
+    desc += `; ${scaleNote(W / fw, smaller && format)}`;
     if (st.height > FULL_PAGE_MAX_HEIGHT) desc += ` The image stops at ${FULL_PAGE_MAX_HEIGHT} CSS px.`;
     if (gaps.length) desc += ` Rows not captured (left white): ${gaps.map(([a, b]) => `${a}–${b}`).join(', ')} CSS px from the top.`;
     if (over.size) {

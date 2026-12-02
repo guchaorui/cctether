@@ -154,7 +154,7 @@ Claude gets these 25 tools:
 | `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load, and optionally for some text or element to appear. |
 | `read_page` | Reads the page, including same-origin iframes: visible text, a numbered list of interactive elements, or the HTML of a selector. Long output is split. |
 | `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. |
-| `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Each screenshot has a number, so points on it can be clicked directly. |
+| `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Elements come out at up to 2×, so small text and icons are sharp. Each screenshot has a number, so points on it can be clicked directly. |
 | `resize_viewport` | Resizes a tab's viewport (for example to a phone width) without resizing the browser window. |
 | `set_color_scheme` | Makes a tab see a dark or light color scheme (to check dark mode) without changing the browser's own setting. |
 | `click` | Clicks an element (by number, selector or visible text) or a point with real mouse events. |

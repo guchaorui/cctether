@@ -11,10 +11,14 @@ import { paths } from './config.js';
 import { connectSocket } from './control.js';
 import { createMcpSession, lineSplitter } from './mcp.js';
 import { createListWatch, completeList, NOTE_GRACE_MS } from './listwatch.js';
+import { MAX_FROM_EXTENSION } from './protocol.js';
 
 const PREAMBLE = JSON.stringify({ cctether: 1, mode: 'mcp' }) + '\n';
 const LOG_MAX = 1024 * 1024;
 const CHECK_TIMEOUT_MS = 5000;
+// A tool result can be as large as what the extension may send (MAX_FROM_EXTENSION, e.g. a PNG
+// screenshot of a busy page): lines from the service are allowed well over that.
+const SERVICE_LINE_MAX = 2 * MAX_FROM_EXTENSION;
 const LIST_CHANGED = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
 
 /** A JSON-RPC request id as MCP has them: a string or a number. */
@@ -121,7 +125,7 @@ export async function runShim({ dir, version, cliPath, stdin = process.stdin, st
     s.on('data', lineSplitter((line) => {
       const out = fromService(line);
       if (out !== null) writeOut(out);
-    }));
+    }, { maxLine: SERVICE_LINE_MAX }));
     s.on('error', () => {});
     s.on('close', () => onSocketClosed());
   };

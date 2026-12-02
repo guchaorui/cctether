@@ -58,6 +58,9 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
         ensureUploadsDir(uploadDir);
         const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads });
         const feed = lineSplitter((line) => {
+          // Not after hanging up on an over-long line: requests that came in the same chunk
+          // would run (a click, say) with nobody to get the result, and be retried.
+          if (socket.destroyed) return;
           session.handleLine(line).catch((e) => log(`mcp error: ${e.message}`));
         }, { onOverflow: () => socket.destroy() });
         socket.on('data', feed);

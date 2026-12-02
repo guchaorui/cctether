@@ -144,7 +144,7 @@ export const TOOLS = [
   {
     name: 'screenshot',
     title: 'Screenshot',
-    description: 'Screenshot the visible area (default), the full page, or one element (ref or selector). Each screenshot has a number for click/hover/scroll.',
+    description: 'Screenshot the visible area (default), the full page, or one element (ref or selector). Element screenshots are rendered at up to 2×: to see small text or icons clearly, screenshot just that element. Each screenshot has a number: pass it to click/hover/scroll/drag to use a point on the image (not for the stitched full_page of an element).',
     inputSchema: {
       type: 'object',
       properties: {

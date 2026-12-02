@@ -15,6 +15,7 @@ import { sleep } from './helpers.js';
 
 const ENTRY = fileURLToPath(new URL('./fixtures/shim-entry.js', import.meta.url));
 const GRACE = 300;
+const BIG = 6 * 1024 * 1024;
 
 const roots = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -43,6 +44,12 @@ async function fakeService(dir, tools) {
     } else if (m.method === 'tools/call') {
       const name = m.params?.name;
       if (name === 'fail') return socket.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Unknown tool: fail' } }) + '\n');
+      // Like a PNG screenshot of a busy page: one line well over 4 MiB, written in pieces.
+      if (name === 'big') {
+        const line = JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'image', data: 'A'.repeat(BIG), mimeType: 'image/png' }, { type: 'text', text: 'big:ok' }] } }) + '\n';
+        for (let i = 0; i < line.length; i += 65536) socket.write(line.slice(i, i + 65536));
+        return;
+      }
       setTimeout(() => { if (!socket.destroyed) reply({ content: [{ type: 'text', text: `${name}:ok` }] }); }, name === 'slow' ? 5000 : 0);
     }
   };
@@ -75,7 +82,7 @@ function shimClient(dir) {
   const lines = [];
   let nextId = 1;
   p.stdout.setEncoding('utf8');
-  p.stdout.on('data', lineSplitter((l) => lines.push(JSON.parse(l))));
+  p.stdout.on('data', lineSplitter((l) => lines.push(JSON.parse(l)), { maxLine: 64 * 1024 * 1024 }));
   const waitFor = async (pred, ms = 8000) => {
     for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) {
       const m = lines.find(pred);
@@ -125,6 +132,15 @@ async function setup(t) {
   assert.equal(list.result.tools.length, 2);
   return { dir, c, init, get svc() { return svc; }, set svc(v) { svc = v; } };
 }
+
+test('the shim passes on a tool result larger than 4 MiB (a PNG screenshot of a busy page)', async (t) => {
+  const s = await setup(t);
+  const r = await s.c.request('tools/call', { name: 'big', arguments: {} });
+  assert.equal(r.result.content[0].data.length, BIG);
+  assert.equal(r.result.content[1].text, 'big:ok');
+  const after = await s.c.request('tools/call', { name: 'click', arguments: {} });
+  assert.deepEqual(after.result.content, [{ type: 'text', text: 'click:ok' }], 'later calls still work');
+});
 
 test('the shim says it reports tool list changes; nothing happens if the list did not change', async (t) => {
   const s = await setup(t);

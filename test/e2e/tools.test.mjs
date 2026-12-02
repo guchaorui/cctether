@@ -105,6 +105,8 @@ function refOf(listing, pattern) {
   return Number(line.match(/^\[(\d+)\]/)[1]);
 }
 
+const shotId = (text) => Number(text.match(/This is screenshot (\d+):/)[1]);
+
 function pngSize(b64) {
   const b = Buffer.from(b64, 'base64');
   assert.equal(b.toString('ascii', 1, 4), 'PNG');
@@ -125,18 +127,34 @@ function jpegSize(b64) {
   throw new Error('no SOF marker');
 }
 
-/** RGBA of image pixels, decoded by Chrome in an unrelated page. */
+/**
+ * RGBA of image pixels, decoded by Chrome in an unrelated page. Not with <img> and decode(): that
+ * can stall while the page is hidden behind a tab brought to the front.
+ */
 function pixels(img, points) {
   return helperPage.evaluate(`(async () => {
-    const im = new Image();
-    im.src = 'data:${img.mimeType};base64,${img.data}';
-    await im.decode();
-    const c = document.createElement('canvas');
-    c.width = im.width; c.height = im.height;
+    const im = await createImageBitmap(await (await fetch('data:${img.mimeType};base64,${img.data}')).blob());
+    const c = new OffscreenCanvas(im.width, im.height);
     const g = c.getContext('2d');
     g.drawImage(im, 0, 0);
     return ${JSON.stringify(points)}.map(([x, y]) => Array.from(g.getImageData(x, y, 1, 1).data));
   })()`);
+}
+
+/**
+ * Page code that adds #stripes after (or, with `inside`, at the end of) `sel`: n black 1 CSS px
+ * stripes with 1 px white between them, 2n × 20 CSS px.
+ */
+const STRIPES = (sel, { n = 50, inside = false } = {}) => `(() => { const d = document.createElement('div'); d.id = 'stripes';
+  d.style.cssText = 'display: flex; width: ${2 * n}px; height: 20px; background: #fff';
+  for (let i = 0; i < ${n}; i++) { const b = document.createElement('span'); b.style.cssText = 'width: 1px; height: 20px; margin-right: 1px; background: #000; flex: none'; d.appendChild(b); }
+  document.querySelector(${JSON.stringify(sel)}).${inside ? 'append' : 'after'}(d); return 1; })()`;
+
+/** x of pixels in row y (x < w) that are neither near black nor near white: stripes stretched up from a smaller image. */
+async function blurred(img, w, y) {
+  const row = [];
+  for (let x = 0; x < w; x++) row.push([x, y]);
+  return (await pixels(img, row)).map((p, x) => (p[0] > 40 && p[0] < 215 ? x : -1)).filter((x) => x >= 0);
 }
 
 async function targetFor(urlPart) {
@@ -661,11 +679,30 @@ test('screenshot: viewport at CSS pixels, scaling, element, full page', async ()
   assert.match(v.text, new RegExp(`^${vw}×${vh} JPEG, viewport, 1 px = 1 CSS px\\.`));
   assert.equal(await swEval(`chrome.tabs.get(${tab}).then((t) => t.active)`), false, 'screenshot must not bring the tab to the front');
 
-  // Element: the orange #target box, after scrolling to it.
+  // Element: the orange #target box, after scrolling to it, at 2× (this browser is 1×). The page
+  // can't tell: no resize, the same scroll position and devicePixelRatio.
+  await pageEval(tab, `(() => { document.getElementById('target').scrollIntoView({ block: 'center' }); window.seen = [];
+    addEventListener('resize', () => seen.push('resize')); visualViewport.addEventListener('resize', () => seen.push('vv'));
+    matchMedia('(resolution: 1dppx)').addEventListener('change', () => seen.push('dppx')); return 1; })()`);
+  const before = await pageEval(tab, '[scrollX, scrollY, devicePixelRatio, innerWidth, innerHeight]');
   const e = await ok('screenshot', { selector: '#target', format: 'png' });
-  assert.deepEqual(pngSize(e.images[0].data), { width: 200, height: 100 });
-  const [px] = await pixels(e.images[0], [[100, 50]]);
+  assert.deepEqual(await pageEval(tab, '[scrollX, scrollY, devicePixelRatio, innerWidth, innerHeight]'), before);
+  assert.deepEqual(await pageEval(tab, 'seen'), []);
+  assert.deepEqual(pngSize(e.images[0].data), { width: 400, height: 200 });
+  assert.match(e.text, /^400×200 PNG, element div "Target", rendered at 2× for detail: 1 image px = 0\.5 CSS px\. This is screenshot \d+:/);
+  const [px] = await pixels(e.images[0], [[200, 100]]);
   assert.ok(px[0] > 240 && px[1] > 110 && px[1] < 150 && px[2] < 20, `expected orange, got ${px}`);
+  // Rendered again at 2×, not stretched: 1 CSS px stripes come out as sharp 2 px ones.
+  await pageEval(tab, STRIPES('#target'));
+  const st = await ok('screenshot', { selector: '#stripes', format: 'png' });
+  assert.deepEqual(pngSize(st.images[0].data), { width: 200, height: 40 });
+  assert.deepEqual(await blurred(st.images[0], 200, 20), [], 'sharp stripes');
+  // Too big for 2× within Claude's image limits: as large as they allow.
+  await pageEval(tab, 'document.getElementById("target").style.cssText = "width: 1000px; height: 300px"; 0');
+  const wide = await ok('screenshot', { selector: '#target' });
+  assert.deepEqual(jpegSize(wide.images[0].data), { width: 1568, height: 470 });
+  assert.match(wide.text, /rendered at 1\.57× for detail \(not 2×, to fit Claude's image size limits\): 1 image px = 0\.638 CSS px\./);
+  await pageEval(tab, 'document.getElementById("target").style.cssText = ""; 0');
 
   // Viewport after scrolling: the clip must follow the scroll position.
   await pageEval(tab, 'document.getElementById("target").scrollIntoView({ block: "start" }); 0');
@@ -699,6 +736,89 @@ test('screenshot: viewport at CSS pixels, scaling, element, full page', async ()
   }
   await fails('screenshot', { selector: '#nope' }, 'no_element');
   assert.equal(await swEval(`chrome.tabs.get(${tab}).then((t) => t.active)`), false, 'still in the background');
+  await ok('close_tab', { tab });
+});
+
+test('screenshots of busy content stay under 4 MB (Claude Code re-encodes bigger images; older cctether mcp drops them)', async () => {
+  const tab = await openShared('/pages/nav-a.html?noise');
+  // Random pixels: a PNG barely compresses them. The canvas has 2 pixels per CSS px, so a 2×
+  // capture shows every one.
+  const NOISE = (id, w, h, css) => `(() => { const c = document.createElement('canvas'); c.id = '${id}'; c.width = ${w}; c.height = ${h};
+    c.style.cssText = 'display: block; ${css}'; const g = c.getContext('2d'); const im = g.createImageData(c.width, c.height);
+    const a = new Uint32Array(im.data.buffer); for (let i = 0; i < a.length; i++) a[i] = (Math.random() * 0x1000000) | 0xff000000;
+    g.putImageData(im, 0, 0); return c; })()`;
+  await pageEval(tab, `(() => { document.body.style.margin = '0'; document.body.prepend(${NOISE('noise', 1520, 760, 'width: 760px; height: 380px')}); return 1; })()`);
+  const png = await ok('screenshot', { selector: '#noise', format: 'png' });
+  assert.ok(png.images[0].data.length <= 3900000, `${png.images[0].data.length} base64 chars`);
+  assert.match(png.text, /^(\d+)×(\d+) PNG, element canvas#noise, rendered at 1\.\d+× for detail \(not 2×, to keep the file under 4 MB; format "jpeg" keeps more detail\): 1 image px = 0\.\d+ CSS px\./);
+  const ps = pngSize(png.images[0].data);
+  assert.ok(ps.width < 1520 && Math.abs(ps.height - ps.width / 2) <= 1, `${ps.width}×${ps.height}`);
+  // A JPEG of it is small enough at 2×.
+  const jpg = await ok('screenshot', { selector: '#noise' });
+  assert.deepEqual(jpegSize(jpg.images[0].data), { width: 1520, height: 760 });
+  assert.match(jpg.text, /rendered at 2× for detail: 1 image px = 0\.5 CSS px\./);
+  // The stitched capture of a scrolling area: made smaller after stitching.
+  await pageEval(tab, `(() => { const box = document.createElement('div'); box.id = 'noisy';
+    box.style.cssText = 'position: fixed; left: 0; top: 0; width: 760px; height: 300px; overflow: auto; z-index: 9';
+    box.appendChild(${NOISE('noise2', 760, 1600, 'width: 760px; height: 1600px')}); document.body.appendChild(box); return 1; })()`);
+  const st = await ok('screenshot', { selector: '#noisy', full_page: true, format: 'png' });
+  assert.ok(st.images[0].data.length <= 3900000, `${st.images[0].data.length} base64 chars`);
+  assert.match(st.text, /stitched from \d+ captures while scrolling it; scaled down to keep the file under 4 MB; format "jpeg" keeps more detail: 1 image px = 1\.\d+ CSS px\./);
+  await ok('close_tab', { tab });
+});
+
+test('element screenshots at 2× when another debugging client emulates a devicePixelRatio', async () => {
+  // In front: a background tab that another client keeps resizing can take seconds to paint.
+  const tab = await openShared('/pages/long.html?emulated', { active: true });
+  await pageEval(tab, `(() => { const d = document.createElement('div'); d.id = 'thin'; d.style.cssText = 'width: 2px; height: 300px; background: #000';
+    document.getElementById('target').after(d); document.getElementById('target').scrollIntoView(); return 1; })()`);
+  await pageEval(tab, STRIPES('#thin'));
+  const page = await browser.cdp.attach((await targetFor('long.html?emulated')).targetId);
+  try {
+    // A capture with a clip ends the other client's emulation, so it is set again before each.
+    const emulate2 = async () => {
+      await page.send('Emulation.clearDeviceMetricsOverride');
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 2, mobile: false });
+      assert.equal(await pageEval(tab, 'devicePixelRatio'), 2);
+    };
+    await emulate2();
+    const ed = await ok('screenshot', { selector: '#target', format: 'png' });
+    assert.deepEqual(pngSize(ed.images[0].data), { width: 400, height: 200 });
+    assert.match(ed.text, /rendered at 2× for detail: 1 image px = 0\.5 CSS px\./);
+    // Only 2 CSS px wide: on the short side a wrong scale is a difference of just 2 px.
+    await emulate2();
+    assert.deepEqual(pngSize((await ok('screenshot', { selector: '#thin', format: 'png' })).images[0].data), { width: 4, height: 600 });
+    await emulate2();
+    const sd = await ok('screenshot', { selector: '#stripes', format: 'png' });
+    assert.deepEqual(pngSize(sd.images[0].data), { width: 200, height: 40 });
+    assert.deepEqual(await blurred(sd.images[0], 200, 20), [], 'sharp stripes');
+    // Emulated 3×, an 8 CSS px element: the first capture is 5 px, too small to measure the
+    // scale on exactly; it is refined, so the image is 2×, not a pixel more.
+    await pageEval(tab, `(() => { const d = document.createElement('div'); d.id = 'dot'; d.style.cssText = 'width: 8px; height: 8px; background: #000';
+      document.getElementById('thin').after(d); return 1; })()`);
+    await page.send('Emulation.clearDeviceMetricsOverride');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 3, mobile: false });
+    assert.equal(await pageEval(tab, 'devicePixelRatio'), 3);
+    const dot = await ok('screenshot', { selector: '#dot', format: 'png' });
+    assert.deepEqual(pngSize(dot.images[0].data), { width: 16, height: 16 });
+    assert.match(dot.text, /rendered at 2× for detail/);
+    // Emulated 5×, a 4 CSS px element: 2, then 6, then 9 px before it is right.
+    await pageEval(tab, `(() => { document.getElementById('dot').style.cssText = 'width: 4px; height: 4px; background: #000'; return 1; })()`);
+    await page.send('Emulation.clearDeviceMetricsOverride');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 5, mobile: false });
+    assert.equal(await pageEval(tab, 'devicePixelRatio'), 5);
+    assert.deepEqual(pngSize((await ok('screenshot', { selector: '#dot', format: 'png' })).images[0].data), { width: 8, height: 8 });
+    // Emulated 3.6×, a 10 CSS px element: the corrections may go past 20 px; never more than 2×.
+    await pageEval(tab, `(() => { document.getElementById('dot').style.cssText = 'width: 10px; height: 10px; background: #000'; return 1; })()`);
+    await page.send('Emulation.clearDeviceMetricsOverride');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 3.6, mobile: false });
+    assert.ok(Math.abs(await pageEval(tab, 'devicePixelRatio') - 3.6) < 0.001);
+    const d36 = pngSize((await ok('screenshot', { selector: '#dot', format: 'png' })).images[0].data);
+    assert.ok(d36.width <= 20 && d36.width >= 19 && d36.height === d36.width, `${d36.width}×${d36.height}`);
+    await page.send('Emulation.clearDeviceMetricsOverride');
+  } finally {
+    await page.detach();
+  }
   await ok('close_tab', { tab });
 });
 
@@ -1607,8 +1727,10 @@ test('screenshot with a real devicePixelRatio of 2 (like a Retina Mac)', async (
     const shot = await run('screenshot', { format: 'png' });
     assert.deepEqual(pngSize(shot.content[0].data), { width: vw, height: vh });
     assert.match(shot.content[1].text, /1 px = 1 CSS px/);
+    // Elements at 2×: the screen's own pixels here.
     const el = await run('screenshot', { selector: '#target', format: 'png' });
-    assert.deepEqual(pngSize(el.content[0].data), { width: 200, height: 100 });
+    assert.deepEqual(pngSize(el.content[0].data), { width: 400, height: 200 });
+    assert.match(el.content[1].text, /rendered at 2× for detail: 1 image px = 0\.5 CSS px\./);
     // resize_viewport keeps the real pixel ratio: still 1 image px = 1 CSS px, and points still hit.
     const vt = (await run('open_tab', { url: `${base}/pages/viewport.html?dpr` })).tab.id;
     const rs = await run('resize_viewport', { tab: vt, width: 390, height: 844 });
@@ -2015,12 +2137,22 @@ test('screenshot numbers: points on a scaled screenshot are converted; stale one
   const fc = await ok('click', { x: Math.round(far[0] * k), y: Math.round(far[1] * k), screenshot: fid });
   assert.match(fc.text, /\(scrolled the page to y=\d+ first\)\), on button "Far button"\./);
   assert.equal(await pageEval(tab, 'document.getElementById("out").textContent'), 'far clicked');
-  // An element screenshot.
+  // Element screenshots (at 2×): points are converted, so that a point that would be outside the
+  // element if taken as CSS px hits the right thing.
+  await pageEval(tab, `(() => { const d = document.createElement('div'); d.id = 'pair'; d.style.cssText = 'display: flex; width: 200px; height: 50px';
+    for (const n of ['Left', 'Right']) { const b = document.createElement('button'); b.type = 'button'; b.textContent = n; b.style.cssText = 'width: 100px; height: 50px; flex: none; margin: 0';
+      b.onclick = () => { document.getElementById('out').textContent = n + ' clicked'; }; d.appendChild(b); }
+    document.getElementById('hoverbox').before(d); d.scrollIntoView({ block: 'center' }); return 1; })()`);
+  const pair = await ok('screenshot', { selector: '#pair' });
+  assert.deepEqual(jpegSize(pair.images[0].data), { width: 400, height: 100 });
+  const pc = await ok('click', { x: 300, y: 50, screenshot: shotId(pair.text) });
+  assert.match(pc.text, /on button "Right"\./);
+  assert.equal(await pageEval(tab, 'document.getElementById("out").textContent'), 'Right clicked');
   const el = await ok('screenshot', { selector: '#hoverbox' });
-  const eid = Number(el.text.match(/This is screenshot (\d+):/)[1]);
-  assert.match((await ok('hover', { x: 10, y: 10, screenshot: eid })).text, /over div "Hover me"/);
+  const eid = shotId(el.text);
+  assert.match((await ok('hover', { x: 220, y: 70, screenshot: eid })).text, /over div "Hover me"/);
   await pageEval(tab, 'scrollBy(0, 30); true');
-  await fails('hover', { x: 10, y: 10, screenshot: eid }, 'stale_screenshot');
+  await fails('hover', { x: 220, y: 70, screenshot: eid }, 'stale_screenshot');
   // Another tab's screenshot; after a reload.
   const other = await openShared('/pages/nav-a.html?shots');
   const oid = Number((await ok('screenshot', { tab: other })).text.match(/This is screenshot (\d+):/)[1]);
@@ -2072,7 +2204,27 @@ test('screenshot of an element\'s whole scrollable content: stitched, sticky bar
   await fails('screenshot', { selector: '.top', full_page: true }, 'bad_args');
   const small = await ok('screenshot', { selector: '#small', full_page: true, format: 'png' });
   const sm = pngSize(small.images[0].data);
-  assert.equal(sm.height, 300);
+  const smw = await pageEval(tab, 'document.getElementById("small").clientWidth');
+  assert.deepEqual(sm, { width: smw * 2, height: 600 }, 'a small scroller is stitched at 2×');
+  assert.match(small.text, /stitched from \d+ captures? while scrolling it; rendered at 2× for detail: 1 image px = 0\.5 CSS px\./);
+  // Sharp, also when another debugging client emulates a devicePixelRatio that Chrome doesn't
+  // scale captures by: the parts are captured again at the right scale, not stretched.
+  await pageEval(tab, STRIPES('#small', { n: 30, inside: true }));
+  const plain = await ok('screenshot', { selector: '#small', full_page: true, format: 'png' });
+  const stripesY = await pageEval(tab, 'document.getElementById("stripes").offsetTop + 10');
+  assert.deepEqual(await blurred(plain.images[0], 120, stripesY * 2), [], 'sharp stripes');
+  const em = await browser.cdp.attach((await targetFor('scroller.html')).targetId);
+  try {
+    const [vw, vh] = await pageEval(tab, '[innerWidth, innerHeight]');
+    await em.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 2, mobile: false });
+    assert.equal(await pageEval(tab, 'devicePixelRatio'), 2);
+    const sharp = await ok('screenshot', { selector: '#small', full_page: true, format: 'png' });
+    assert.deepEqual(pngSize(sharp.images[0].data), pngSize(plain.images[0].data));
+    assert.deepEqual(await blurred(sharp.images[0], 120, stripesY * 2), [], 'sharp stripes under an emulated devicePixelRatio');
+    await em.send('Emulation.clearDeviceMetricsOverride');
+  } finally {
+    await em.detach();
+  }
   // A banner floating over the pane from outside (like a cookie notice): it is not stitched into
   // every part; the rows it still hides at the very end are reported, and it is named.
   await ok('navigate', { url: `${base}/pages/scroller.html?banner` });
@@ -2112,7 +2264,6 @@ const centreOf = (text) => {
   const [, x, y, w, h] = text.match(/at \((-?\d+), (-?\d+)\) (\d+)×(\d+)/).map(Number);
   return { x: x + w / 2, y: y + h / 2 };
 };
-const shotId = (text) => Number(text.match(/This is screenshot (\d+):/)[1]);
 
 test('frames: read_page and find see into same-origin frames; other frames are described', async () => {
   const tab = await openShared('/pages/frames.html');
@@ -2290,6 +2441,26 @@ test('frames: scroll and wait_for inside frames; refs go stale when the frame na
   assert.match(el.text, /element button "Create" in frame "Workload"/);
   const tall = await ok('screenshot', { selector: '.tall' });
   assert.match(tall.text, /Only the part that can be seen through its frame \(iframe\) is in the image\./);
+  // Cut first, then rendered at 2×: the image is the part seen through the frame, twice as large.
+  const vis = await pageEval(tab, `(() => { const f = document.getElementById('app'); const fr = f.getBoundingClientRect(); const cs = getComputedStyle(f);
+    const pl = parseFloat(cs.paddingLeft), pt = parseFloat(cs.paddingTop);
+    const cx = fr.left + f.clientLeft + pl, cy = fr.top + f.clientTop + pt;
+    const cw = f.clientWidth - pl - parseFloat(cs.paddingRight), ch = f.clientHeight - pt - parseFloat(cs.paddingBottom);
+    const t = f.contentDocument.querySelector('.tall').getBoundingClientRect();
+    const de = document.documentElement;
+    const w = Math.min(cx + t.right, cx + cw, de.clientWidth) - Math.max(cx + t.left, cx, 0);
+    const h = Math.min(cy + t.bottom, cy + ch, de.clientHeight) - Math.max(cy + t.top, cy, 0);
+    return [w, h]; })()`);
+  const ts = jpegSize(tall.images[0].data);
+  const tk = ts.width / vis[0];
+  assert.ok(Math.abs(ts.height - vis[1] * tk) <= 3, `${ts.width}×${ts.height} for ${vis} CSS px`);
+  if (Math.ceil(vis[0] * 2 / 28) * Math.ceil(vis[1] * 2 / 28) <= 1568) {
+    assert.ok(Math.abs(tk - 2) < 0.01, `2× of ${vis}: ${ts.width}×${ts.height}`);
+    assert.match(tall.text, /rendered at 2× for detail: 1 image px = 0\.5 CSS px\./);
+  } else {
+    assert.ok(tk > 1 && tk < 2, `${ts.width}×${ts.height} for ${vis}`);
+    assert.match(tall.text, /rendered at 1\.\d+× for detail \(not 2×, to fit Claude's image size limits\)/);
+  }
   // The page doesn't scroll, the frame does: the full-page hint says how to see the rest.
   const fp = await ok('screenshot', { full_page: true });
   assert.match(fp.text, /its content scrolls inside \[(\d+)\] frame "Workload" \(\d+ CSS px tall\), which is a frame or in one\. Capturing all of a frame's content in one image isn't supported yet: scroll it with scroll \(ref: \1, direction "down"\)/);

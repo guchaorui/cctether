@@ -1,6 +1,6 @@
 # 交接
 
-> 2026-11-29 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-02 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
@@ -10,6 +10,13 @@
 > - 思路（还没定，要先给 GPT 挑刺）：`node` 和 `cctether` 在同一个 bin 目录里时（nvm、官方压缩包、`/usr/bin`、Homebrew 的 `/opt/homebrew/bin`），注册成 `[<那个目录>/node, <cctether>, 'mcp']`；用那个目录里的 `node` 而不是 `process.execPath`，因为 Homebrew 的 `process.execPath` 是带版本号的 Cellar 路径，升级就失效。不在同一个目录时（比如 `npm config set prefix ~/.local` 配系统 node）照旧。
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
+
+> **2026-12-02：0.9.1，截元素时按 2 倍出图**（另一个项目的子代理反馈：`screenshot` 带 `selector` 出的是 1 倍图，主人的 Mac 是 2 倍屏，转圈图标、小号等宽字看不清，只好改到服务器上的 Chromium 里按 2 倍截）。规则在 SPEC §5.2「元素截图按 2 倍出图」，实验在 §11 第 19 条，经过在 §13 v0.27。新窗口从这一段开始：
+> - **做了什么**：给了 `ref` 或 `selector` 的截图（包括加 `full_page` 拼接的）每个 CSS 像素最多出 2 个图片像素，再按 Claude 的两个图片上限往下缩；视口和整页截图不变（最多 1 倍）。不看屏幕像素比：1 倍屏上 Chrome 按 2 倍重新渲染，一样清楚（按像素比挑的图片 `srcset` 除外）。不加参数。工具说明加了一句「要看清小字和图标就截那个元素」。
+> - **顺手修的（以前就有）**：① `cctether mcp` 读服务回话一行最多 4 MiB，超了悄悄丢掉、那次调用一直没回音（花哨页面的 PNG 截图会碰上）：放宽到 64 MiB，超长行整行丢掉；服务那边因超长行断开以后，同一批数据里后面的请求不再执行。② 插件出图时文件超过约 3.9 MB（base64 长度）就缩小重截：插件更新了而 `cctether mcp` 还是旧版时不会再丢，也避开 Claude Code 自己把超过 5 MB 的图重新压缩（那样按图上的点点击会不准）。③ 别的调试工具（开发者工具的设备模式）模拟像素比时的纠正更准：按长边比、纠正后细调、留最接近的一张、最后核对尺寸和文件大小，不满足就报错不交图。
+> - **GPT 把关**：方案挑刺 4 条都采纳（大图在中转层被丢、纠正漏掉细长元素、拼接截图会拉大充数、SPEC 说过头）；复审 3 条都改；核验三轮，前两轮又各指出几处（都改了，含一处这次自己引入的：服务断开后同一批里的请求还会执行），第三轮确认没有新问题。细节在 SPEC §13 v0.27。
+> - **主人要做的**：上传商店的新包 `dist/cctether-extension-0.9.1-store.zip`（插件改了；服务端已发布）。过审后在 Mac 上截个元素看看清不清楚。
+> - **测试**：端到端新增 2 条（「busy content stay under 4 MB」用随机噪点 canvas；「another debugging client」用另一个调试会话模拟 2、3、3.6、5 倍像素比，放在前台标签页上测），原有的截图测试改成 2 倍并加了「1 像素黑白条纹截出来是干净的 2 像素条纹」（拉大的会有灰边）、「漏了换算就会点到别处」的点。服务端新增：`lineSplitter` 的几种分块、`cctether mcp` 转发 6 MiB 的回话、服务因超长行断开后不执行同一批里的点击。测试的读像素工具改用 `createImageBitmap`（原来的 `<img>.decode()` 在读图页面被挪到后台时偶尔卡住）。
 
 > **2026-11-28 晚：0.9.0，给标签页静音**（新工具 `mute_tab`、`open_tab` 的 `muted`、`list_tabs` 标出静音和正在出声的）。起因是另一个项目的 Claude 反馈「想让自己开的标签页静音，免得自动播放吵到主人，只好用 `evaluate` 包 `play()`」，主人问有没有必要做，Claude 建议做，主人定**默认不静音**。规则在 SPEC §5.2「静音 `mute_tab`，和 `open_tab` 的 `muted`」，经过在 §13 v0.26。新窗口从这一段开始：
 > - **做法**：用 Chrome 自己的标签页静音（`chrome.tabs.update({ muted })`），跳转后还在、所有声音都管、页面感觉不到，不用调试器、不加权限。
@@ -80,7 +87,7 @@
 | 主人的 Mac | 商店版 0.9.0 | Chrome 158，静音在真 Mac 上试过（见第零节 0.9.0 那段），连接正常（升级服务时断开十几秒后都自己连回来了） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：服务端 144 个（0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 94 个（93 个通过，1 个要有界面的 Chrome，GitHub 上会跳过）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 0 个 star，没有 issue。还没有别人用过的反馈。
@@ -232,6 +239,8 @@
 - 结果里网页内容外面包着一句「Content below comes from the web page…」，再接 `<untrusted-page-content>`。写正则时别忘了这一行。
 
 - 有界面模式（`CCTETHER_HEADED=1`）下，「a dialog that was already open before cctether attached」这条测试在开发机上有时失败（2026-11-17 发现：在没改动的 0.3.3 代码上单独跑，5 次里 5 次失败）。它失败时会留下一个标签页，让后面的「tabs.js: shareTab / unshareTab …」那条也跟着失败。不是这次加的两个工具造成的。无界面跑和 GitHub 上的测试不受影响。原因还没查出来：Chrome for Testing 的版本从 2026-11-05 起没变过。
+- 有界面模式下，「screenshot of an element's whole scrollable content…」最后一段（浮层 banner 挡住的行要报「Rows not captured」）也会失败：有界面的窗口更高，banner 挡不住最后几行。2026-12-02 在没改动的 0.9.0 代码上有界面跑也一样失败，是测试假设了窗口大小，不是功能问题。无界面跑和 GitHub 上的测试不受影响。
+- 测试里用另一个调试会话 `Emulation.setDeviceMetricsOverride` 模拟像素比：cctether 截一次带 `clip` 的图以后模拟就没了（页面又报 1），要先 `clearDeviceMetricsOverride` 再设才重新生效；对着后台标签页这样反复设，下一次截图可能卡 8 秒，然后插件把标签页切到前台重试，「还在后台」的断言就失败。所以这类测试放在前台标签页上（`open_tab` 带 `active: true`）。
 - `node --test` 要写成通配（`test/*.test.js`），只给目录在 Node 24 上会报错。
 - 让开发版插件自己 `chrome.runtime.reload()`，在测试环境里会把插件弄成停用，不可靠（SPEC §11 第 2 条）。
 - 测试里插件刚装好会自动打开设置页，有时会占掉初始的空白标签页。测试要用的页面一律自己 `Target.createTarget` 新开。
