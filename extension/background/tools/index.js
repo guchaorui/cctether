@@ -174,7 +174,7 @@ const TOOLS = {
   network_requests: {
     kind: 'page',
     args: {
-      id: int(1), pattern: str(0, 500),
+      id: int(1), body: bool(), pattern: str(0, 500),
       type: oneOf('document', 'xhr', 'fetch', 'script', 'stylesheet', 'image', 'font', 'media', 'websocket', 'other'),
       failed: bool(), limit: int(1, 500), clear: bool(), tab: A.tab,
     },

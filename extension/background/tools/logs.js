@@ -6,6 +6,7 @@ import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
 import { CdpError } from '../debugger.js';
 import { tabSummary } from './browser.js';
 import { settle } from './input.js';
+import { safeHeaders, fmtExpiry } from '../netinfo.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -43,7 +44,7 @@ export async function consoleMessages({ tab, s }, args) {
 // ---- network_requests --------------------------------------------------------------------------
 
 const BODY_MAX = 20000;
-const HIDDEN_HEADERS = /^(cookie|set-cookie|authorization|proxy-authorization)$/i;
+const COOKIES_SHOWN = 50;
 
 function statusOf(e) {
   if (e.failed) return `FAILED ${e.errorText || ''}`.trim();
@@ -66,13 +67,40 @@ function listLine(e) {
   return `${bits.join(' ')}${extra.length ? ` (${extra.join(', ')})` : ''}`;
 }
 
+// Headers are redacted when recorded (netinfo.js); safeHeaders is a safety net.
 function headerLines(h) {
-  const entries = Object.entries(h ?? {});
+  const entries = Object.entries(safeHeaders(h));
   if (!entries.length) return ['  (none recorded)'];
-  return entries.map(([k, v]) => {
-    const val = HIDDEN_HEADERS.test(k) ? `[hidden by cctether, ${String(v).length} characters]` : clip(String(v).replace(/\n/g, ', '), 2000);
-    return `  ${k}: ${val}`;
-  });
+  return entries.flatMap(([k, v]) => String(v).split('\n').map((line) => `  ${k}: ${line}`));
+}
+
+/** Why only the provisional headers are known (dir: 'sent' or 'received'). */
+function provisionalWhy(e, dir) {
+  if (e.extraLost) return 'cctether couldn\'t match Chrome\'s report to this request (it saw only part of it, e.g. it started recording in the middle)';
+  if (e.fromServiceWorker) return 'a service worker answered it';
+  if (e.extraNone) return e.fromCache ? 'it came from the browser cache, so nothing went over the network' : 'Chrome says this hop didn\'t go to the network (e.g. an internal redirect)';
+  if (!e.finished) return `Chrome hasn't reported what was ${dir} yet`;
+  return `Chrome didn't report what was actually ${dir}`;
+}
+
+function cookieSection(e, now) {
+  if (e.type === 'websocket') return e.wireRequest || e.wsHandshake ? ['Cookies sent: Chrome gives no list for WebSocket handshakes (the cookie header above shows only its size).'] : [];
+  if (!e.wireRequest) {
+    if (e.extraNone && !e.fromServiceWorker) return ['Cookies sent: none (nothing went over the network).'];
+    return ['Cookies sent: unknown (the request headers above are provisional).'];
+  }
+  if (!e.cookies) return ['Cookies sent: Chrome gave no list for this request (the cookie header above shows only its size).'];
+  const out = [];
+  const part = (label, list, total) => {
+    if (!total) return;
+    const shown = list.slice(0, COOKIES_SHOWN);
+    out.push(`${label} (${total}${shown.length < total ? `, showing ${shown.length}` : ''}):`);
+    for (const c of shown) out.push(`  ${c.line} · ${fmtExpiry(c.expires, now)}${c.why ? ` · ${c.why}` : ''}`);
+  };
+  if (!e.cookies.total.sent) out.push('Cookies sent: none.');
+  part('Cookies sent', e.cookies.sent, e.cookies.total.sent);
+  part('Cookies Chrome considered but did not send', e.cookies.notSent, e.cookies.total.notSent);
+  return out;
 }
 
 const TEXT_MIME = /^text\/|json|javascript|ecmascript|xml|x-www-form-urlencoded|graphql|csv|svg|yaml|toml|x-ndjson/i;
@@ -89,12 +117,19 @@ function bodyText(label, body) {
   return [`${label} (showing the first ${BODY_MAX} of ${body.length} characters):`, `${body.slice(0, BODY_MAX)}…`];
 }
 
+/** Why there is no response body to show, or null. */
+function noResponseBody(e) {
+  if (e.type === 'websocket') return 'Response body: not available for WebSockets (frames are not recorded).';
+  if (!e.finished) return 'Response body: the request is still in progress.';
+  if (e.failed) return 'Response body: none (the request failed).';
+  if (e.redirectedTo) return `Response body: none (redirect to ${clip(e.redirectedTo, 300)}).`;
+  if (e.method === 'HEAD' || e.status === 204 || e.status === 304) return 'Response body: none.';
+  return null;
+}
+
 async function responseBody(s, e) {
-  if (e.type === 'websocket') return ['Response body: not available for WebSockets (frames are not recorded).'];
-  if (!e.finished) return ['Response body: the request is still in progress.'];
-  if (e.failed) return ['Response body: none (the request failed).'];
-  if (e.redirectedTo) return [`Response body: none (redirect to ${clip(e.redirectedTo, 300)}).`];
-  if (e.method === 'HEAD' || e.status === 204 || e.status === 304) return ['Response body: none.'];
+  const none = noResponseBody(e);
+  if (none) return [none];
   let r;
   try {
     r = await s.send('Network.getResponseBody', { requestId: e.requestId }, { timeoutMs: 8000 });
@@ -127,12 +162,13 @@ async function requestBody(s, e) {
   }
 }
 
-async function networkDetail(tab, s, id) {
+async function networkDetail(tab, s, id, withBodies) {
   const e = s.network.find((x) => x.id === id);
   if (!e) {
     throw new ToolError('not_found', `There is no request #${id} in tab ${tab.id}'s list. The list keeps the newest 500 requests and starts over when cctether re-attaches to the tab. Call network_requests to see the current numbers.`);
   }
-  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText ? ` ${e.statusText}` : ''}`];
+  const wire = e.wireStatus != null && e.wireStatus !== e.status ? ` (the server answered ${e.wireStatus})` : '';
+  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText ? ` ${e.statusText}` : ''}${wire}`];
   if (e.mimeType) info.push(`MIME: ${e.mimeType}`);
   if (e.size != null) info.push(`Transferred: ${fmtBytes(e.size)}`);
   const d = durationOf(e);
@@ -144,18 +180,26 @@ async function networkDetail(tab, s, id) {
   net.push(`From cache: ${e.fromCache ? 'yes' : 'no'}${e.fromServiceWorker ? ' (service worker)' : ''}`);
   const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · '), net.join(' · ')];
   if (e.redirectedTo) lines.push(`Redirected to: ${e.redirectedTo}`);
-  lines.push('', 'Request headers:', ...headerLines(e.requestHeaders));
-  const rb = await requestBody(s, e);
-  if (rb.length) lines.push(...rb);
-  lines.push('', 'Response headers:', ...(e.responseHeaders ? headerLines(e.responseHeaders) : ['  (no response yet)']));
-  lines.push(...(await responseBody(s, e)));
+  const reqHead = e.wireRequest || e.type === 'websocket' ? 'Request headers:' : `Request headers (provisional: as the page asked for them; Chrome adds cookies and other headers when sending, but ${provisionalWhy(e, 'sent')}):`;
+  lines.push('', reqHead, ...headerLines(e.requestHeaders), ...cookieSection(e, Date.now()));
+  if (withBodies) {
+    const rb = await requestBody(s, e);
+    if (rb.length) lines.push(...rb);
+  } else if (e.postData != null || e.hasPostData) lines.push('Request body: left out (body: false).');
+  let respHead = 'Response headers:';
+  if (e.responseHeaders && !e.wireResponse) respHead = `Response headers (as the page saw them, without Set-Cookie and some others: ${provisionalWhy(e, 'received')}):`;
+  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : ['  (no response yet)']));
+  lines.push(...(withBodies ? await responseBody(s, e) : [noResponseBody(e) ?? 'Response body: left out (body: false).']));
   return {
-    content: [text(`${untrusted(lines.join('\n'))}\nCookie, Set-Cookie and Authorization header values are hidden.`)],
+    content: [text(`${untrusted(lines.join('\n'))}\n${PRIVACY_NOTE}`)],
   };
 }
 
+const PRIVACY_NOTE = 'cctether never shows cookie values (in Cookie, Set-Cookie or the cookie lists), Authorization credentials, or the values of common token headers; cookie details are as Chrome reported them for this request. URLs, bodies and other headers are shown as they are and can still contain secrets.';
+
 export async function networkRequests({ tab, s }, args) {
-  if (args.id != null) return networkDetail(tab, s, args.id);
+  if (args.id != null) return networkDetail(tab, s, args.id, args.body !== false);
+  const ignored = args.body != null ? ' (`body` was ignored: it only applies with id.)' : '';
   const limit = args.limit ?? 50;
   const pat = args.pattern?.toLowerCase();
   let list = s.network;
@@ -166,17 +210,18 @@ export async function networkRequests({ tab, s }, args) {
   if (args.clear) {
     s.network = [];
     s.byRequestId = new Map();
+    s.extra.clear();
   }
   const filters = [pat && `URL containing ${q(args.pattern, 100)}`, args.type && `type ${args.type}`, args.failed && 'failed only'].filter(Boolean).join(', ');
   if (!shown.length) {
     const why = s.network.length || list !== s.network ? `No requests${filters ? ` match (${filters})` : ''}` : 'No requests recorded';
     return {
-      content: [text(`${why} in tab ${tab.id}. ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.${args.clear ? ' The list was cleared.' : ''}`)],
+      content: [text(`${why} in tab ${tab.id}. ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
     };
   }
   const head = `${shown.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first:`;
   return {
-    content: [text(`${head}\n${untrusted(shown.map(listLine).join('\n'))}\nCall network_requests with id for headers and body.${args.clear ? ' The list was cleared.' : ''}`)],
+    content: [text(`${head}\n${untrusted(shown.map(listLine).join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
   };
 }
 

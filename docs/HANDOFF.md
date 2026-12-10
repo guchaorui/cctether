@@ -1,6 +1,6 @@
 # 交接
 
-> 2026-12-02 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-11 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
@@ -10,6 +10,14 @@
 > - 思路（还没定，要先给 GPT 挑刺）：`node` 和 `cctether` 在同一个 bin 目录里时（nvm、官方压缩包、`/usr/bin`、Homebrew 的 `/opt/homebrew/bin`），注册成 `[<那个目录>/node, <cctether>, 'mcp']`；用那个目录里的 `node` 而不是 `process.execPath`，因为 Homebrew 的 `process.execPath` 是带版本号的 Cellar 路径，升级就失效。不在同一个目录时（比如 `npm config set prefix ~/.local` 配系统 node）照旧。
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
+
+> **2026-12-10～11：0.10.0，`network_requests` 只看头、cookie 给名字和过期时间**（做完，发布中）。起因是另一个项目的 Claude 的反馈：带 `id` 查一条请求只想看请求头里有没有 `cf_clearance`，却连带吐出 2 万字正文；Cookie 头连名字都看不到，也读不到 HttpOnly cookie 的名字和过期时间。规则在 SPEC §5.2「网络请求：只看头，cookie 给名字和过期时间」，实验在 §11 第 20 条，经过在 §13 v0.28。新窗口从这一段开始：
+> - **查出来的真相**：0.9.1 以前详情里的请求头是 Chrome 的「临时请求头」，根本没有 Cookie（也缺 Host、Sec-Fetch-* 这些），响应头里也没有 Set-Cookie；结尾那句固定的「Cookie 已隐藏」让那个 Claude 以为是被藏了。真正收发的头和 Chrome 的 cookie 清单在两个 ExtraInfo 事件里。
+> - **做了什么**：① 新参数 `body`：带 `id` 时 `body: false` 不给正文、也不向 Chrome 要。② 详情换成真正收发的头，新增「Cookies sent」「Cookies Chrome considered but did not send」两节：名字、domain/path、HttpOnly/Secure/SameSite/分区、过期时间（UTC 加还剩多久），没带上的写 Chrome 给的原因；Set-Cookie 一行一个，被拒的写原因。③ 值一律不存不给：cookie 的值、Authorization 的凭据（只给 Bearer、Basic 这类方式名）、`X-XSRF-TOKEN`、`X-API-Key` 这类令牌头只给长度；收到事件当场处理，插件内存里也没有。网址、正文、别的头照原样给，结尾那句说清楚了。④ 明细和每一跳的对应照 DevTools 的做法，对应状态和 500 条列表分开存，对不上宁可不给。没加新工具。
+> - **新文件**：`extension/background/netinfo.js`（脱敏、cookie 清单、对应，纯函数，不碰 `chrome`），单元测试 `server/test/netinfo.test.js`。端到端在 `test/e2e/tools.test.mjs` 的「headers as sent, cookie names and expiry」。测试钩子 `self.cctether` 多了 `existingSession`（测试用来查插件内存、监视调试命令）。
+> - **把关**（涉及凭据，GPT、Gemini 两家都审了）：GPT 方案挑刺 6 条「必须改」全采纳（最要紧的：对应状态不能跟着列表一起清，否则前一跳的明细会安到后一跳；Cookie 头不拆名字；Set-Cookie 属性校验后重写）；复审 3 条都改（挤掉的请求连正文留在内存、Signed Exchange 预取、Expires 解析太宽）；核验两轮，又指出 3 处（其中一处是这次改出来的泄漏：照搬 Chrome 的宽松日期解析，会把连在一起的下一个 cookie 的数字值当年份写出来），都改了，剩一种分不出来的连写不追（值恰好长成日期的无名 cookie）。Gemini 独立审改后的版本，没找到泄漏路径，提 3 处（放弃时误标、对应状态去留不一致、WebSocket 说明缺一句）都改了，核验确认，没有新问题。HTTP 认证质询的担心补了实验，对齐没问题。细节在 SPEC §13 v0.28。
+> - **主人要做的**：上传商店的新包 `dist/cctether-extension-0.10.0-store.zip`（插件改了）。过审以后可以请提反馈的那个项目再试一次 `cf_clearance`。
+> - **没做的**：「列出网站所有 cookie」的工具（理由在 SPEC：看相关请求就够，不想多一个能被拿去列别的网站 cookie 的工具）；响应体只给前 2 万字、没有翻页（以前就这样，没人提）；网址、正文里的密钥不管（承诺范围写清楚了；网址里的 `user:密码@` 记进第二节候选）。
 
 > **2026-12-02：0.9.1，截元素时按 2 倍出图，已发布**（npm、GitHub Release、主人的服务器；商店的新包等主人上传。起因：另一个项目的子代理反馈：`screenshot` 带 `selector` 出的是 1 倍图，主人的 Mac 是 2 倍屏，转圈图标、小号等宽字看不清，只好改到服务器上的 Chromium 里按 2 倍截）。规则在 SPEC §5.2「元素截图按 2 倍出图」，实验在 §11 第 19 条，经过在 §13 v0.27。新窗口从这一段开始：
 > - **做了什么**：给了 `ref` 或 `selector` 的截图（包括加 `full_page` 拼接的）每个 CSS 像素最多出 2 个图片像素，再按 Claude 的两个图片上限往下缩；视口和整页截图不变（最多 1 倍）。不看屏幕像素比：1 倍屏上 Chrome 按 2 倍重新渲染，一样清楚（按像素比挑的图片 `srcset` 除外）。不加参数。工具说明加了一句「要看清小字和图标就截那个元素」。
@@ -111,7 +119,7 @@
 1. 问主人这次想做什么。主人只说「继续优化」的话，把第二节的清单用大白话讲给主人，让主人选。清单里的事主人都还没同意做。
 2. 动手前先确认现状没变：`git status`、`npm view cctether version`、`cctether check`。
 3. 主人在用的服务就在这台开发机上。改代码不影响它，但试 setup 和起服务时要小心（见「坑」）。
-4. 改完照 `CLAUDE.md` 的规矩走：改需求、架构或协议先改 SPEC；界面要截图看；安全相关要配测试；提交后 push；发布前问主人。
+4. 改完照 `CLAUDE.md` 的规矩走：改需求、架构或协议先改 SPEC；界面要截图看；安全相关要配测试；提交后 push；做完（测试、复审、GitHub 上的测试都过）直接发布，发完汇报（主人 2026-11-26 授权）。
 
 ## 二、接下来可以优化的（候选清单，按 Claude 的建议排序）
 
@@ -145,6 +153,9 @@
 - **用户按 Esc 取消时，插件不知道。** 服务端收到 MCP 的取消通知不转给插件，10 分钟的 `wait_for` 会一直等到超时（只读页面，没有副作用）。要改协议。
 - **长的滚动区域截全以后字很小**，和整页截图一样（下面第 7 条）。
 - **截图上叠编号**（反馈里提的另一种做法）：没做，编号在 `read_page`/`find` 里已经有了。
+
+- **网址里的账号密码**（0.10.0 做实验时发现，以前就有）：网页用 XHR 带账号密码请求时，`network_requests` 列出的网址是 `http://user:pw@host/…`，密码照原样给。可以在所有给出网址的地方把密码换成 `[hidden]`。
+- **响应体翻页**：现在只给前 2 万字，没法看后面（`read_page` 有 offset 翻页，这里没有）。没人提过。
 
 **小事，顺手就能做：**
 

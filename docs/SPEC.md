@@ -526,6 +526,40 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 弹窗的「最近操作」里新工具显示「上传文件 / Uploaded files」；顺手补上了 0.7.0 漏掉的「拖拽 / Dragged」（原来显示英文工具名），并加了测试：每个工具两种语言都要有名字。
 - **测试计划**：服务端单元测试：上传目录的各种检查（链接、硬链接、父目录被换、文件变大、文件名）；协议分段（按字节的上限、乱序、重复、缺段、超限、中间夹消息、半条时断开再重连、慢传时心跳正常）；`info` 没到和读文件时连接换了；旧插件被拦。端到端：藏起来的输入框、原生 label、放置区、`accept`、`multiple`、超过大小、`origin` 对不上、同源 iframe 换了页面、上传中暂停或移出标签组、页面在 change 里马上清空输入框并发请求；选一个真实版本的 react-dropzone 试放置区。
 
+
+**网络请求：只看头，cookie 给名字和过期时间**（2026-12-10 定，0.10.0，实验在 §11 第 20 条）：
+
+起因是另一个项目的 Claude 的两条反馈：① `network_requests` 带 `id` 查一条请求，只想看请求头里有没有 `cf_clearance`，结果把响应正文前 2 万字也一起吐出来，没有「只看头」的选项；② Cookie 头整个被隐藏，连名字都看不到，也没有工具能读 HttpOnly cookie 的名字和过期时间，只好「带 cookie 和不带 cookie 各发一次」对比着猜。
+
+- **实验查出的真实情况**：`Network.requestWillBeSent` 里的请求头是渲染进程给的「临时请求头」（DevTools 里叫 Provisional headers），**根本不含 Cookie**，也缺 Host、Accept-Encoding、Sec-Fetch-* 这些；`responseReceived` 的响应头里也没有 Set-Cookie。真正发出去、收回来的头在 `requestWillBeSentExtraInfo`、`responseReceivedExtraInfo` 里（下面叫「明细」），插件经 `chrome.debugger` 照样收得到，还带着 Chrome 自己的 cookie 清单：这次请求带上的、考虑过但没带上的和原因（`associatedCookies`），响应想设但被拒的和原因（`blockedCookies`）。所以 0.9.1 以前给的请求头本来就不全，那个 Claude 看到的「Cookie 被隐藏」其实是根本没有，是结尾那句固定的「Cookie... values are hidden」让它以为被藏了。
+- **`body`**（新参数，布尔，默认 true）：带 `id` 时 `body: false` 不给请求体和响应体，也不向 Chrome 要（不发 `getResponseBody`、`getRequestPostData`），头和 cookie 照给。本来就没有正文的（重定向、失败、204 等）照旧说原因，不说「省略了」。没带 `id` 时给了 `body`：照常列表，末尾说一句被忽略了。旧插件不认识这个参数，会报 `bad_args`，服务照已有的做法附上「插件比服务旧，请更新」。
+- **头用真正收发的那份**：明细对上了就换上，临时的丢掉。没有明细的照旧给临时的，标题里说明是临时的、为什么：从缓存来的（没走网络）、Service Worker 答的、Chrome 说这一跳没走网络（比如内部重定向）、还没收到、对不上。
+  - 状态码分开给：缓存重验时页面看到 200、网络上其实是 304，写成 `Status: 200 OK (the server answered 304)`；判断有没有正文仍按页面看到的。
+  - WebSocket 没有明细（实验确认），握手请求头从 `webSocketWillSendHandshakeRequest` 拿，握手响应里带了真正发出去的 `requestHeaders` 就换上；cookie 清单 Chrome 不给，照实说。
+- **明细怎么对到每一跳**（照 DevTools 前端的 `ExtraInfoBuilder`，`front_end/core/sdk/NetworkManager.ts`，GPT 挑刺后加严）：
+  - 同一个 requestId 的明细按到达顺序排队，第 k 条对第 k 个「有明细」的跳；这一跳的 `hasExtraInfo`（响应事件里）或 `redirectHasExtraInfo`（下一跳的请求事件里）为 false 就跳过它；知道这一跳有明细才安上去。请求结束（`loadingFinished`/`loadingFailed`）时还不知道的，按「可能有」算，因为明细可能在结束以后才到（实验里 favicon 的响应明细就在 `loadingFinished` 之后），CORS 失败也只有明细、没有响应事件。
+  - **放弃的请求**：已知没走网络的跳保留原来的说法，别的跳标「对不上」；放弃了的请求在结束前仍算「进行中」，重复的开头照样忽略，结束时删掉。
+  - **对应状态和 500 条的列表分开存**：列表满了挤掉旧的、`clear` 清空列表，都不动还没结束的请求的对应状态，下一跳照样对得上（GPT 指出：原方案跟着列表一起清，清空时正在重定向的请求，前一跳迟到的明细会安到后一跳上）。离开列表的条目对应状态里不再引用，只留位置（GPT 复审指出：原来还引用着，挤掉的请求连同正文一直留在内存里）。`clear` 不删对应状态（已经结束、还在等迟到明细的也留着，免得迟到的明细自己开一条）。请求结束、每一跳都对完了才删；每个标签页最多存 500 个请求的，超了先删已经结束的，再删只有明细、没见过请求的，最后才删最旧的；还在进行的被删了，它还在列表里的跳标「对不上」。
+  - **宁可不给，不能给错**：看到重定向却没见过这个请求的开头（插件中途才开始记录，或对应状态被删了）、同一个 requestId 又从头来一次、一个请求超过 32 跳或排队的明细超过 32 条、Signed Exchange（DevTools 另有规则，这里不学；预取的 requestId 是空的（或不认识），照 DevTools 按网址找；在对应状态里找，`clear` 以后也找得到；同一网址还没结束的请求可能不止一个，就全部放弃，不猜），这个请求之后的明细一律丢掉，这些跳照旧给临时的头，说明「对不上」。
+  - 同一个 requestId、不是重定向的重复 `requestWillBeSent` 照 DevTools 忽略（原来会多记一条）；`clear` 以后，还在进行的请求重复来也认得出。
+- **敏感的值不留**：收到事件当场处理，cookie 的值、凭据不存进插件内存，更不进结果；带值的明细事件和 WebSocket 握手事件也不再转给插件里别的监听者。`headersText`、`requestHeadersText` 这类原文一律不存。头的名字按 ASCII 不分大小写。存下来的头带一个内部标记，显示时没有标记的（万一哪条路忘了处理）再处理一遍。
+  - `Cookie` 请求头：**只给长度**，`[values hidden by cctether, 50 characters]`，不从头里拆名字（GPT 指出：Chromium 发没名字、值里带 `=` 的 cookie 时写成 `a=b`，拆出来的「名字」其实是值的一部分）。名字从 Chrome 的结构化清单里拿（见下）。
+  - `Set-Cookie`：一行一个 cookie，`名字=[value hidden by cctether, N characters]`。属性**校验后重写，不原样回显**（GPT 指出：几条头被连在一起时，`Path=/, b=秘密` 会把别的 cookie 的值带出来）：Secure、HttpOnly、Partitioned 只给标志；SameSite、Priority 只认那几个值；Max-Age 只认整数（带 `+` 号的 Chrome 默认忽略，照实写）；Expires 照 Chrome 的规矩解析（要有月份名、日、时分秒、年，照搬 `net/cookies/cookie_util.cc` 的 `ParseCookieExpirationTime`），Chrome 不认的写「Chrome 不认、忽略了」（GPT 复审指出：原来用 JS 的 `Date.parse`，会把 Chrome 不认的 `2031-01-01` 写成有效日期，看起来像持久 cookie）；Chrome 认、而且整个值是常见的标准日期格式（RFC 1123、带横线的 RFC 850、asctime）才按标准格式重写给出，别的写「格式少见，不显示」（GPT 核验指出：Chrome 的解析很宽，几条头连在一起、前一条的日期缺年份时，会把后一个 cookie 的数字值当成年份，重写以后照样露出来）。剩下一种分不出来的（GPT 核验指出，不再追）：前一条的 Expires 只有星期名，后面连着一个没名字、值恰好长成「01 Jan 2031 00:00:00 GMT」的 cookie，连起来和一个正常日期一字不差；长成日期的值不会是凭据；Domain 只认主机名字符；Path 只认 `/` 开头的常见路径字符（不含逗号、空格）；不认得的写 `(unrecognized)` / `(not shown)`；未知属性只计数。名字里有空格、逗号、引号的（可能是几条连在一起）整行藏掉。没有 `=` 的按 Chrome 的规矩是「没名字」，写成 `(nameless)`。
+  - Chrome 拒绝设的（`blockedCookies`）、按例外放行的（`exemptedCookies`），按原文整行比对，在那一行后面写原因；同一行出现不止一次、或对不上任何一行的，处理后单独列出（不按名字匹配：同名 cookie 可以有不同的 domain、path）。
+  - `Authorization`、`Proxy-Authorization`：认证方式在白名单里（Basic、Bearer、Digest、Negotiate、NTLM、DPoP、Token、OAuth、HOBA、Mutual、AWS4-HMAC-SHA256、SAPISIDHASH 这类）、后面确实还有凭据时，按标准写法给方式名，`Bearer [hidden by cctether, N characters]`；否则整个藏起来（GPT 指出：原来「第一个词像单词就给」会把短的裸令牌当认证方式给出去）。
+  - 几个常见的令牌头只给长度：`X-XSRF-TOKEN`、`X-CSRF-Token` 这类（GPT 指出：Angular 会把 `XSRF-TOKEN` cookie 的值原样放进 `X-XSRF-TOKEN`），还有 `X-API-Key`、`X-Auth-Token`、`X-Access-Token`、`X-Amz-Security-Token`、`X-Goog-Api-Key`，以及老的 `Set-Cookie2`。
+  - 其余的头照旧原样给（每行最多 2000 字，控制字符换成 `?`），多个值分行给。
+  - **承诺的范围写清楚**（GPT 指出：正文、网址、别的头照样可能带同一个值，比如把 cookie 原样回显的接口，「任何情况下都不给值」做不到）：结尾那句改成「cctether 不给 cookie 的值（Cookie、Set-Cookie、cookie 清单里）、Authorization 的凭据和常见令牌头的值；网址、正文和别的头照原样给，可能仍含密钥」。
+- **「Cookies sent」和「Cookies Chrome considered but did not send」两节**（来自 `associatedCookies`，只取名字、domain、path、过期时间、HttpOnly、Secure、SameSite、是否分区，不取值）：每个 cookie 一行，过期时间写 UTC 加「还有多久」，或 session；按例外放行的写例外原因，没带上的写 Chrome 给的原因原文（`NotOnPath`、`SameSiteLax`、`ThirdPartyPhaseout` 这类）。每节最多列 50 个，标出总数；每条请求每节最多存 200 个，总数照记。几种情况分开说：「none」（Chrome 报了，确实没有）、没走网络的（none）、临时头（unknown）、Chrome 没给清单（老版本、WebSocket）。结尾那句说明这是 Chrome 在发这个请求时报告的。
+- **不加「列出网站所有 cookie」的工具**：要知道某个 cookie 有没有、什么时候过期，看这个网站相关的请求（没有记录就 reload 一下）；没带上的那一节能说明 path、SameSite 这类原因。一条请求里没看到某个名字，不能证明它不存在（比如 `credentials: 'omit'` 的请求清单是空的）。不加第 26 个工具，也不用考虑它被拿去列别的网站的 cookie。
+- **为什么能给名字**：cookie 的名字、属性、过期时间不是凭据，DevTools 也照常显示；凭据是值。值一个都不给，包括非 HttpOnly 的（`evaluate` 能读 `document.cookie`，但网络请求这边统一不给，免得网页里的提示词注入骗 Claude 把登录状态抄出去）。剩下的：极少数网站把秘密放在 cookie 名字里，会露出来；整段结果照旧在不可信内容块里。
+- **没采纳的**（GPT 的「可以考虑」）：没带上的 cookie 默认只给数量和原因、要显式展开才给名字。没采纳：「为什么 `cf_clearance` 没带上」正是这类排查最要的信息，要名字才看得出；这些都是这个网站自己的请求，用户把标签页交给了 Claude。
+- **工具说明**：`List network requests of a tab, newest last. With id: one request's headers as actually sent and received, the cookies sent or held back (names, expiry, flags, reasons; never values) and the bodies.`；`body` 的说明：`With id: false leaves out the request and response bodies (headers and cookies stay). Default true.`
+- **内存**：cookie 清单里一模一样的条目在请求之间共用（一张最多 5000 条的表，满了清空）；临时头收到真头以后丢掉。
+- **测试**：
+  - 服务端单元测试（`server/test/netinfo.test.js`，插件里的纯函数模块 `extension/background/netinfo.js`）：Cookie、Set-Cookie、Authorization、令牌头的各种写法（没名字、空值、引号、大小写、几条连在一起、乱写的属性、不认识的认证方式、裸令牌），每条断言假的秘密一个字都不出现；明细的对应：先到、后到、结束以后才到、带明细的重定向、没明细的内部重定向而下一跳的明细先到、缓存、CORS 失败、重定向中途 `clear`、没见过开头的重定向、重复的开头、超过上限、对应状态被挤掉、Signed Exchange。
+  - 端到端（`test/e2e/tools.test.mjs`）：测试服务器设几种 cookie（HttpOnly 带 Max-Age、SameSite=Lax、SameSite=None 没 Secure 被拒、只在子路径的、重定向那一跳设的），页面用 JS 再设一个，带 `X-XSRF-TOKEN` 和 `Authorization` 发请求；查真正发出去的头（有 Host）、三种 cookie 的名字、HttpOnly、过期时间、没带上的原因、被拒的原因、重定向那一跳自己的 Set-Cookie、下一跳带上了新 cookie；缓存重验的 304、缓存命中的临时头、WebSocket 握手；`body: false` 没有正文，并监视调试命令，确认没去要正文；所有结果和插件内存里都找不到任何一个假秘密。
+
 | 工具 | 做什么 |
 |---|---|
 | list_tabs | 列出 cctether 组里的标签页（id、标题、网址、是不是当前页、静音了没有、在不在出声），附上连接信息（浏览器版本、插件版本） |
@@ -868,6 +902,14 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
     - 做完后经插件在无界面和有界面（Xvfb）的 Chrome 里都跑了：元素截图出 2 倍、1 像素宽的黑白条纹出来是干净的 2 像素条纹（拉大的会有灰边，测试就查这个）、后台标签页不会被切到前台、页面的滚动位置和像素比不变、没收到 resize。
     - 顺带发现：别的调试客户端用 `Emulation.setDeviceMetricsOverride` 模拟的像素比，在 cctether 截一次带 `clip` 的图以后就没了（页面又报 1），要先 `clear` 再设才会重新生效；对着后台标签页反复这样设，下一次截图可能卡 8 秒，然后 cctether 只好把标签页切到前台重试。测试里把这部分放在前台标签页上测。
 
+20. **网络请求里的 cookie 和真正收发的头**（2026-12-10，Chrome for Testing 156 无界面，插件后台用 `chrome.debugger` 挂到一个普通标签页、`Network.enable`，测试服务器设了几种 cookie，页面再 fetch，含一次 302 重定向）：
+    - `requestWillBeSent` 的 `request.headers` 只有 Accept-Language、Referer、User-Agent、sec-ch-ua 这几个，没有 Cookie；`responseReceived` 的 `response.headers` 没有 Set-Cookie，重定向的 `redirectResponse.headers` 也没有。
+    - `requestWillBeSentExtraInfo` 的 `headers` 是真正发出去的全套（含 `Cookie: sid=…; pref=…; novalue; cf_clearance=…`、Host、Sec-Fetch-*），`associatedCookies` 列出带上的（`blockedReasons` 为空，带 name、domain、path、expires、httpOnly、secure、sameSite、session，也带 value）和没带上的（只在 `/sub` 的 cookie：`NotOnPath`）。`credentials: 'omit'` 的请求 `associatedCookies` 为空。没 `=` 的 `novalue` 被当成 name 为空、value 为 `novalue`。
+    - `responseReceivedExtraInfo` 的 `headers['set-cookie']` 是多行用 `\n` 连起来的原文；`blockedCookies` 给出被拒的原文 `cookieLine` 和原因（`Domain=other.com`：`InvalidDomain`；`SameSite=None` 没 Secure：`SameSiteNoneInsecure`）。`headersText` 是带值的原文。302 那一跳有自己的 `responseReceivedExtraInfo`（含它的 Set-Cookie），下一跳的 `requestWillBeSentExtraInfo` 已经带上刚设的 cookie。
+    - 顺序不固定（初稿写「重定向第一跳的明细先于请求事件到」，GPT 核对原始输出指出说反了，已改）：第一次跑，favicon 的 `requestWillBeSentExtraInfo` 先于它的 `requestWillBeSent` 到；第二次跑又是后到。响应明细先于 `responseReceived` 到的例子很多（`/set`、`/api?a=1` 等）。302 那条是：第一跳请求事件 → 第一跳请求明细 → 302 的响应明细 → 第二跳请求事件（带 `redirectResponse`）→ 第二跳请求明细 → 第二跳响应明细 → `responseReceived`。
+    - 第二次实验（同样的环境，逐个请求打出事件和标志）：每个走了网络的 `responseReceived` 都是 `hasExtraInfo: true`，重定向的 `redirectHasExtraInfo: true`；磁盘缓存命中的是 `hasExtraInfo: false`、`fromDiskCache: true`，没有任何明细。favicon 的 `responseReceivedExtraInfo` 在 `loadingFinished` **之后**才到。带 ETag 的第二次请求：响应明细是 `statusCode: 304`，`responseReceived` 却是 200。跨域请求缺 CORS 头：有请求明细和响应明细（`statusCode: 200`，那条 Set-Cookie 被拒），没有 `responseReceived`，最后是 `loadingFailed`（`MissingAllowOriginHeader`）。WebSocket 没有任何明细；`webSocketWillSendHandshakeRequest` 的 `request.headers` 已经含 Cookie，`webSocketHandshakeResponseReceived` 的 `response` 带 `requestHeaders`（含 Cookie）、`requestHeadersText`、`headersText`。脚本和输出没进仓库（`/tmp` 下）。
+    - HTTP 认证质询（Gemini 审查时问到）：XHR 带账号密码请求一个先回 401、带上认证再回 302 的地址。服务器先收到不带认证的一次（回 401），再收到带认证的一次（回 302）；Chrome 对这一跳只给一组明细：请求明细是第一次的（不带 Authorization），响应明细是最后的 302。所以按次序对应不会错位；只是这一跳给的请求头是第一次尝试的。另外请求网址里带着 `user:pw@`（网址照原样给，以前就这样，记进 HANDOFF 候选）。
+
 ## 12. 以后再说的，和不做的
 
 - **还没做，以后可以考虑**：录 GIF、下载、书签和历史、多个浏览器同时连、每个 Claude 会话各用一个标签组、Firefox 和 Safari；真正的手机模拟（触摸、UA、手机的视口规则）；别的媒体模拟（减少动画、打印样式）。候选清单和建议的先后在 HANDOFF 第二节，都要主人同意了才做。
@@ -1026,3 +1068,11 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 做完后 GPT 复审提了 3 条，都采纳了：① 插件更新了、`cctether mcp` 还是旧的时，大 PNG 照样丢（加了图片文件的上限，也顺带避开 Claude Code 自己重新压缩）；② 一整行超长、连同换行一起到达时不查长度；③ 第一次的图很小时纠正得不准，会比 2 倍多一像素（加了一次细调）。它另列了一条待验证的：缩了两次还超上限时照样返回（先没改，觉得造不出来）。
   - 核验一轮确认这 3 条修好了，又指出 3 处，都改了：① 这次让 `lineSplitter` 每行都查长度以后，服务因为超长行断开连接时，同一批数据里后面的请求还会被执行（比如一次点击，结果送不回去，Claude 重试就点两次）：服务断开以后不再派发（补了测试，拿掉修正会执行那次点击）；② 纠正加一次细调还可能多一像素（模拟 5 倍、4 像素的元素）：细调从一次加到两次；③ 按文件大小缩小重截的过程中像素比变了，最后一张可能超尺寸上限却照样返回（这也回答了上一轮待验证那条）：尺寸和文件大小合成一道最后的核对，不满足就不返回。还有一处措辞：缩完正好是 1 倍时不说原因，补上了。
   - 核验二轮确认这些修好了，又指出：细调可能来回摆，最后一张反而比 2 倍多一像素（模拟 3.6 倍、10 像素的元素：6、19、19、21）。改成留纠正过的几张里最接近的、宁小勿大，补了测试（真 Chrome 里拿掉这条会出 21×21）。测试的读像素工具原来在页面里用 `<img>` 的 `decode()`，读图的页面被挪到后台时偶尔卡住，改成 `createImageBitmap`。
+- v0.28（2026-12-10）：`network_requests` 加 `body`（带 `id` 时 `false` 不给正文），详情换成真正收发的头，cookie 给名字、属性、过期时间和没带上的原因，值一律不存不给（§5.2「网络请求：只看头，cookie 给名字和过期时间」，实验见 §11 第 20 条）。起因是另一个项目的 Claude 的反馈。版本 0.10.0，插件改了，商店要传新包。
+  - 实验查出 0.9.1 以前给的请求头是临时的、根本不含 Cookie，响应头里也没有 Set-Cookie；真正的头和 Chrome 的 cookie 清单在两个 ExtraInfo 事件里。
+  - 方案先给 GPT 挑了刺，6 条「必须改」都采纳了：① 对应状态和列表分开存，`clear`、挤掉旧条目不动还没结束的请求，对不上宁可不给（原方案跟着列表一起清，会把前一跳的明细安到后一跳）；② 失败、缓存、304、CORS、WebSocket、Signed Exchange 各自怎么处理、怎么显示；③ Cookie 头不拆名字，Set-Cookie 的属性校验后重写，认证方式只认白名单；④ 拒绝、例外的 cookie 只取原因，按原文整行比对，带值的事件不转给别的监听者；⑤ 承诺的范围写清楚（正文、网址、别的头照样可能带值），顺带藏了几个常见令牌头；⑥ 改正实验记录里一处说反了的顺序，补第二次实验，测试按它列的情况写。「可以考虑」里采纳了说明文字、几种「没有」分开说、删掉「看最近一条请求就够了」；没采纳「没带上的 cookie 默认不给名字」，理由在 §5.2。
+  - 做完后 GPT 复审提了 3 条，都改了：① 被挤出列表或 `clear` 掉的条目，对应状态还引用着，请求连同正文一直留在内存（改成离开列表就放手，只留位置）；② Signed Exchange 预取的事件 requestId 是空的，没放弃那个请求（照 DevTools 按网址找）；③ Expires 用 `Date.parse` 解析太宽（照搬 Chrome 的解析）。它列的待验证项（`clear` 以后同一请求重复的开头会多记一条、并让对应作废）也一起改了：对应状态里还在进行的请求，重复的开头照样忽略。
+  - 核验一轮确认内存和重复开头修好了，又指出 3 处，都改了：① 照搬 Chrome 的日期解析带来一个泄漏：几条 Set-Cookie 连在一起、前一条的 Expires 缺年份时，后一个 cookie 的数字值会被当成年份写出来（改成整个值是标准日期格式才给）；② 同一网址有几个请求时，按网址找 Signed Exchange 预取会放弃错的那个（改成同网址还没结束的都放弃）；③ `Max-Age=+3600` Chrome 默认忽略，原来照样给出（改成照实写）。
+  - 核验二轮确认这 3 处修好了，又指出：① 一种分不出来的连写（值恰好长成日期后半段的无名 cookie），不再追，理由在 §5.2；② 待验证：`clear` 以后才到的 Signed Exchange 预取事件，在列表里找不到那个请求。改成在对应状态里按网址找（每一跳记下网址），补了单元测试。这处是小改动，交给 Gemini 那一遍一起看。
+  - Gemini 独立审了改后的版本，没找到泄漏的路径，提了 3 处，都改了：① 放弃一个请求时，把已知没走网络的跳（比如内部重定向）也标成「对不上」，和下面「没走网络」的 cookie 说法自相矛盾；② 对应状态的去留不一致：`clear` 删掉还在进行、已放弃的请求，之后重复的开头会被当成新请求；放弃了的请求结束后不删；`loadingFinished` 和迟到的明细之间 `clear` 会留下一条没人收的；超上限时不分进行中和已结束（改成 `clear` 一律不删、放弃的请求结束时删、按「已结束 → 只有明细 → 最旧」的顺序删）；③ WebSocket 握手还没回应时，请求头里有 Cookie 却没有「Chrome 不给清单」的说明。它列的待验证项：Signed Exchange 的 requestId 不为空但不认识时，照 DevTools 也按网址找（改了）；HTTP 认证质询以后重试会不会多出一组明细：实测（§11 第 20 条）不会，对齐没问题。
+  - Gemini 核验确认这些都修好了，没有新问题；指出认证实验的说法（「Chrome 直接带上认证」）从输出里证明不了。补测记下服务器收到的请求，改正了说法（§11 第 20 条）。

@@ -14,6 +14,7 @@ import { withTimeout, sleep, q, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, restrictedMessage } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
+import { redactHeaders, cookieLists, ExtraInfoMatcher } from './netinfo.js';
 
 const PROTOCOL = '1.3';
 export const WORLD_NAME = 'cctether';
@@ -165,6 +166,8 @@ class TabSession {
     this.console = [];
     this.network = [];
     this.byRequestId = new Map();
+    /** Matches the headers actually sent and received, and the cookies, to request hops. */
+    this.extra = new ExtraInfoMatcher({ applyRequest: applyRequestInfo, applyResponse: applyResponseInfo });
     this.nextNetId = 1;
     this.dialog = null;
     this.contexts = new Map();
@@ -432,18 +435,55 @@ class TabSession {
       case 'Network.responseReceived': this.netResponse(p); break;
       case 'Network.loadingFinished': this.netFinished(p); break;
       case 'Network.loadingFailed': this.netFailed(p); break;
+      // These carry cookie values and credentials: redacted on arrival, kept only redacted, and
+      // not handed to the generic listeners below (netinfo.js).
+      case 'Network.requestWillBeSentExtraInfo':
+        this.extra.addRequestInfo(p.requestId, { headers: redactHeaders(p.headers), cookies: cookieLists(p.associatedCookies) });
+        return;
+      case 'Network.responseReceivedExtraInfo':
+        this.extra.addResponseInfo(p.requestId, {
+          headers: redactHeaders(p.headers, { blocked: p.blockedCookies, exempted: p.exemptedCookies }),
+          status: Number.isInteger(p.statusCode) ? p.statusCode : null,
+        });
+        return;
+      case 'Network.webSocketWillSendHandshakeRequest': {
+        const e = this.byRequestId.get(p.requestId);
+        if (e && !e.wireRequest) {
+          e.requestHeaders = redactHeaders(p.request?.headers);
+          e.wsHandshake = true;
+        }
+        return;
+      }
+      case 'Network.signedExchangeReceived': {
+        // DevTools matches these with its own rules; cctether doesn't try (SPEC §5.2). A prefetch
+        // comes with an empty (or unknown) requestId and only the URL tells which request it is,
+        // as in DevTools: give up on every running request to that URL rather than guess.
+        if (p.requestId && this.extra.chains.has(p.requestId)) this.extra.abandon(p.requestId);
+        else if (p.info?.outerResponse?.url) this.extra.abandonUrl(p.info.outerResponse.url);
+        break;
+      }
       case 'Network.requestServedFromCache': {
         const e = this.byRequestId.get(p.requestId);
         if (e) e.fromCache = true;
         break;
       }
       case 'Network.webSocketCreated':
-        this.netAdd({ requestId: p.requestId, url: p.url, method: 'GET', type: 'websocket', requestHeaders: {}, wallTime: Date.now(), startTs: null });
+        this.netAdd({ requestId: p.requestId, url: p.url, method: 'GET', type: 'websocket', requestHeaders: redactHeaders({}), wallTime: Date.now(), startTs: null });
         break;
       case 'Network.webSocketHandshakeResponseReceived': {
         const e = this.byRequestId.get(p.requestId);
-        if (e) { e.status = p.response.status; e.statusText = p.response.statusText; e.responseHeaders = p.response.headers; }
-        break;
+        if (e) {
+          e.status = p.response.status;
+          e.statusText = p.response.statusText;
+          e.responseHeaders = redactHeaders(p.response.headers);
+          e.wireResponse = true;
+          if (p.response.requestHeaders) {
+            // The handshake as sent. Chrome gives no cookie list for it.
+            e.requestHeaders = redactHeaders(p.response.requestHeaders);
+            e.wireRequest = true;
+          }
+        }
+        return;
       }
       case 'Network.webSocketClosed': {
         const e = this.byRequestId.get(p.requestId);
@@ -510,25 +550,28 @@ class TabSession {
     if (this.network.length > NETWORK_MAX) {
       const old = this.network.shift();
       if (this.byRequestId.get(old.requestId) === old) this.byRequestId.delete(old.requestId);
+      this.extra.forget(old.requestId, old);
     }
     return entry;
   }
 
   netRequest(p) {
     const prev = this.byRequestId.get(p.requestId);
-    if (prev && p.redirectResponse) {
+    // The same request again without a redirect (also after a clear): DevTools ignores these too.
+    if (!p.redirectResponse && (prev || this.extra.running(p.requestId))) return;
+    if (prev) {
       applyResponse(prev, p.redirectResponse);
       prev.finished = true;
       prev.endTs = p.timestamp;
       prev.redirectedTo = p.request.url;
     }
     const pd = p.request.postData;
-    this.netAdd({
+    const entry = this.netAdd({
       requestId: p.requestId,
       url: p.request.url,
       method: p.request.method,
       type: netType(p.type),
-      requestHeaders: p.request.headers ?? {},
+      requestHeaders: redactHeaders(p.request.headers),
       postData: pd ? (pd.length > POST_DATA_KEEP ? `${pd.slice(0, POST_DATA_KEEP)}… (${pd.length} chars)` : pd) : null,
       hasPostData: !!p.request.hasPostData,
       wallTime: p.wallTime ? p.wallTime * 1000 : Date.now(),
@@ -536,16 +579,21 @@ class TabSession {
       frameId: p.frameId,
       loaderId: p.loaderId,
     });
+    this.extra.request(p.requestId, entry, p.redirectResponse ? { hasExtraInfo: p.redirectHasExtraInfo } : null);
   }
 
   netResponse(p) {
     const e = this.byRequestId.get(p.requestId);
-    if (!e) return;
-    applyResponse(e, p.response);
-    if (p.type) e.type = netType(p.type);
+    if (e) {
+      applyResponse(e, p.response);
+      if (p.type) e.type = netType(p.type);
+    }
+    // Also after a clear: the request's later infos must still line up.
+    this.extra.response(p.requestId, p.hasExtraInfo);
   }
 
   netFinished(p) {
+    this.extra.ended(p.requestId);
     const e = this.byRequestId.get(p.requestId);
     if (!e) return;
     e.finished = true;
@@ -554,6 +602,7 @@ class TabSession {
   }
 
   netFailed(p) {
+    this.extra.ended(p.requestId);
     const e = this.byRequestId.get(p.requestId);
     if (!e) return;
     e.finished = true;
@@ -578,11 +627,26 @@ function applyResponse(e, r) {
   e.status = r.status;
   e.statusText = r.statusText ?? '';
   e.mimeType = r.mimeType ?? '';
-  e.responseHeaders = r.headers ?? {};
+  // The headers actually received (applyResponseInfo) are better; keep them if they came first.
+  if (!e.wireResponse) e.responseHeaders = redactHeaders(r.headers);
   e.fromCache ||= !!(r.fromDiskCache || r.fromPrefetchCache || r.fromServiceWorker);
   if (r.fromServiceWorker) e.fromServiceWorker = true;
   e.remote = r.remoteIPAddress ? `${r.remoteIPAddress}${r.remotePort ? `:${r.remotePort}` : ''}` : '';
   e.protocol = r.protocol ?? '';
+}
+
+/** Network.requestWillBeSentExtraInfo, matched to its hop: the headers actually sent and the cookies. */
+function applyRequestInfo(e, info) {
+  e.requestHeaders = info.headers;
+  e.wireRequest = true;
+  e.cookies = info.cookies;
+}
+
+/** Network.responseReceivedExtraInfo, matched to its hop: the headers actually received. */
+function applyResponseInfo(e, info) {
+  e.responseHeaders = info.headers;
+  e.wireResponse = true;
+  if (info.status != null) e.wireStatus = info.status;
 }
 
 // ---- attach / detach -------------------------------------------------------------------------

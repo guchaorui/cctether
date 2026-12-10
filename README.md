@@ -168,7 +168,7 @@ Claude gets these 25 tools:
 | `evaluate` | Runs JavaScript in the page and returns the result as JSON (a returned Promise is awaited). A long script can be saved once in cctether's scripts directory and then run by its file name. |
 | `upload_file` | Gives files to a file input on the page, or drops them on a drop zone. The files come from cctether's uploads folder on the computer that runs Claude Code (`~/.config/cctether/uploads`): Claude copies a file there first. Up to 20 MiB at a time. |
 | `console_messages` | Reads console messages and uncaught errors. |
-| `network_requests` | Lists network requests, or shows headers and body of one. |
+| `network_requests` | Lists network requests, or shows one in detail: the headers actually sent and received, the cookies sent (names, expiry, flags; never values) and the body. |
 | `handle_dialog` | Accepts or dismisses an alert, confirm or prompt. |
 | `list_extensions` | Lists installed browser extensions. |
 | `reload_extension` | Reloads an extension (useful when developing one). |

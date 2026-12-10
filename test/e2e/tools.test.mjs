@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { launchChrome } from './lib/chrome.js';
+import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs';
 
 const VERSION_RE = JSON.parse(readFileSync(new URL('../../extension/manifest.json', import.meta.url), 'utf8')).version.replace(/\./g, '\\.');
 
@@ -56,6 +57,10 @@ function startServer() {
       req.on('end', () => { res.setHeader('content-type', 'application/json'); res.end(b); });
       return;
     }
+    if (u.pathname.startsWith('/cookies/')) {
+      cookieRoute(u, req, res);
+      return;
+    }
     if (u.pathname.startsWith('/pages/')) {
       try {
         const data = await readFile(join(HERE, 'fixtures', u.pathname.replace(/\.\./g, '')));
@@ -68,7 +73,44 @@ function startServer() {
     res.setHeader('content-type', 'text/plain');
     res.end('not found');
   });
+  const wss = new WebSocketServer({ server: srv, path: '/cookies/ws' });
+  wss.on('connection', (ws) => ws.send('hi'));
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv)));
+}
+
+// Cookies for the network_requests test. Every value is a secret that must never come back.
+const COOKIE_SECRETS = ['SECRET_SID', 'SECRET_PREF', 'SECRET_NONE', 'SECRET_SUB', 'SECRET_HOP', 'SECRET_JS', 'SECRET_XSRF', 'SECRET_BEARER'];
+function cookieRoute(u, req, res) {
+  const p = u.pathname;
+  if (p === '/cookies/set') {
+    res.setHeader('set-cookie', [
+      'sid=SECRET_SID; HttpOnly; Path=/cookies; Max-Age=3600',
+      'pref=SECRET_PREF; Path=/cookies; SameSite=Lax',
+      'insecure=SECRET_NONE; Path=/cookies; SameSite=None', // refused: SameSite=None without Secure
+      'sub=SECRET_SUB; Path=/cookies/sub', // not sent to /cookies/redirect: NotOnPath
+    ]);
+    res.end('SET_BODY_MARKER');
+  } else if (p === '/cookies/redirect') {
+    res.statusCode = 302;
+    res.setHeader('location', '/cookies/echo');
+    res.setHeader('set-cookie', 'hop=SECRET_HOP; Path=/cookies');
+    res.end();
+  } else if (p === '/cookies/echo') {
+    res.end('ECHO_BODY_MARKER');
+  } else if (p === '/cookies/etag') {
+    if (req.headers['if-none-match'] === '"v1"') res.statusCode = 304;
+    else { res.setHeader('etag', '"v1"'); res.setHeader('cache-control', 'no-cache'); }
+    res.end(res.statusCode === 304 ? undefined : 'etag');
+  } else if (p === '/cookies/cached') {
+    res.setHeader('cache-control', 'max-age=600');
+    res.end('cached');
+  } else if (p === '/cookies/clear') {
+    res.setHeader('set-cookie', ['sid', 'pref', 'hop', 'jsonly'].map((n) => `${n}=; Path=/cookies; Max-Age=0`).concat('sub=; Path=/cookies/sub; Max-Age=0'));
+    res.end('cleared');
+  } else {
+    res.statusCode = 404;
+    res.end();
+  }
 }
 
 // ---- helpers ----------------------------------------------------------------------------------
@@ -563,7 +605,7 @@ test('network_requests: list, filters, details with body', async () => {
   assert.match(d1.text, /Response body \(\d+ characters\):\n\{"message":"hi","n":42\}/);
   const d2 = await ok('network_requests', { id: echoId });
   assert.match(d2.text, /Request body \(17 characters\):\n\{"hello":"world"\}/);
-  assert.match(d2.text, /authorization: \[hidden by cctether/);
+  assert.match(d2.text, /authorization: Bearer \[hidden by cctether, 12 characters\]/);
   assert.doesNotMatch(d2.text, /secret-token/);
   const d3 = await ok('network_requests', { id: nfId });
   assert.match(d3.text, /Status: 404 Not Found/);
@@ -574,6 +616,84 @@ test('network_requests: list, filters, details with body', async () => {
   assert.match(docs.text, /GET 200 document .*network\.html/);
   await ok('network_requests', { clear: true });
   assert.match((await ok('network_requests', {})).text, /No requests recorded/);
+  await ok('close_tab', { tab });
+});
+
+test('network_requests: headers as sent, cookie names and expiry, never values; body: false', async () => {
+  const tab = await openShared('/pages/network.html');
+  await ok('evaluate', { expression: `(async () => {
+    await fetch('/cookies/set');
+    document.cookie = 'jsonly=SECRET_JS; path=/cookies';
+    await fetch('/cookies/redirect', { headers: { 'X-XSRF-TOKEN': 'SECRET_XSRF', authorization: 'Bearer SECRET_BEARER' } });
+    await fetch('/cookies/etag'); await fetch('/cookies/etag');
+    await fetch('/cookies/cached'); await fetch('/cookies/cached');
+    await new Promise((resolve) => { const w = new WebSocket('ws://' + location.host + '/cookies/ws'); w.onmessage = () => { w.close(); resolve(); }; });
+    return 1;
+  })()` });
+  await new Promise((r) => setTimeout(r, 300));
+  // Spy on the CDP commands: body: false must not fetch bodies.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); s.sentLog = []; const send = s.send.bind(s); s.send = (m, ...a) => { s.sentLog.push(m); return send(m, ...a); }; return 1; })()`);
+  const list = await ok('network_requests', { pattern: '/cookies/' });
+  const idOf = (re) => Number(list.text.match(new RegExp(`#(\\d+) ${re}`))?.[1]);
+  const [setId, hopId, echoId] = [idOf('GET 200 fetch .*/cookies/set'), idOf('GET 302 fetch .*/cookies/redirect'), idOf('GET 200 fetch .*/cookies/echo')];
+  const etagIds = [...list.text.matchAll(/#(\d+) GET 200 fetch .*\/cookies\/etag/g)].map((m) => Number(m[1]));
+  const cachedIds = [...list.text.matchAll(/#(\d+) GET 200 fetch .*\/cookies\/cached/g)].map((m) => Number(m[1]));
+  const wsId = idOf('GET 101 websocket .*/cookies/ws');
+  assert.ok(setId && hopId && echoId && etagIds.length === 2 && cachedIds.length === 2 && wsId, list.text);
+  const outputs = [];
+  const detail = async (id, extra = {}) => { const r = await ok('network_requests', { id, body: false, ...extra }); outputs.push(r.text); return r.text; };
+
+  const set = await detail(setId);
+  assert.match(set, /\nRequest headers:\n/);
+  assert.match(set, /\n {2}Host: 127\.0\.0\.1:\d+\n/, 'the headers actually sent, not the provisional ones');
+  assert.match(set, /set-cookie: sid=\[value hidden by cctether, 10 characters\]; HttpOnly; Path=\/cookies; Max-Age=3600\n/);
+  assert.match(set, /set-cookie: insecure=\[value hidden by cctether, 11 characters\]; Path=\/cookies; SameSite=None {2}\(blocked by Chrome: SameSiteNoneInsecure\)/);
+  assert.match(set, /Response body: left out \(body: false\)\./);
+  assert.doesNotMatch(set, /SET_BODY_MARKER/);
+
+  const hop = await detail(hopId);
+  assert.match(hop, /\n {2}Cookie: \[values hidden by cctether, \d+ characters\]\n/);
+  assert.match(hop, /\n {2}X-XSRF-TOKEN: \[hidden by cctether, 11 characters\]\n/i);
+  assert.match(hop, /\n {2}authorization: Bearer \[hidden by cctether, 13 characters\]\n/i);
+  assert.match(hop, /Cookies sent \(3\):\n/);
+  assert.match(hop, /\n {2}sid · 127\.0\.0\.1\/cookies · HttpOnly · expires \d{4}-\d\d-\d\d \d\d:\d\d UTC \(in (59|60) min\)\n/);
+  assert.match(hop, /\n {2}pref · 127\.0\.0\.1\/cookies · SameSite=Lax · session\n/);
+  assert.match(hop, /\n {2}jsonly · 127\.0\.0\.1\/cookies · session\n/);
+  assert.match(hop, /Cookies Chrome considered but did not send \(1\):\n {2}sub · 127\.0\.0\.1\/cookies\/sub · session · not sent: NotOnPath/);
+  assert.match(hop, /set-cookie: hop=\[value hidden by cctether, 10 characters\]; Path=\/cookies/);
+  assert.doesNotMatch(hop, /Response body: left out/, 'a redirect has no body to leave out');
+
+  // The next hop: its own cookies (now with hop), not the redirect's.
+  const echo = await detail(echoId);
+  assert.match(echo, /Cookies sent \(4\):[\s\S]*\n {2}hop · /);
+  assert.doesNotMatch(echo, /set-cookie: hop=/);
+  assert.doesNotMatch(echo, /ECHO_BODY_MARKER/);
+  const withBody = await ok('network_requests', { id: echoId });
+  assert.match(withBody.text, /Response body \(16 characters\):\nECHO_BODY_MARKER/);
+
+  const sent = await sw.evaluate(`self.cctether.existingSession(${tab}).sentLog`);
+  assert.equal(sent.filter((m) => m === 'Network.getResponseBody').length, 1, `only the call with bodies fetched one: ${sent}`);
+  assert.equal(sent.filter((m) => m === 'Network.getRequestPostData').length, 0);
+
+  const revalidated = await detail(etagIds[1]);
+  assert.match(revalidated, /Status: 200 OK \(the server answered 304\)/);
+  const cached = await detail(cachedIds[1]);
+  assert.match(cached, /Request headers \(provisional: [^\n]*it came from the browser cache, so nothing went over the network\):/);
+  assert.match(cached, /Cookies sent: none \(nothing went over the network\)\./);
+  const ws = await detail(wsId);
+  assert.match(ws, /\n {2}Cookie: \[values hidden by cctether, \d+ characters\]\n/);
+  assert.match(ws, /Cookies sent: Chrome gives no list for WebSocket handshakes/);
+
+  for (const t of outputs) {
+    for (const secret of COOKIE_SECRETS) assert.ok(!t.includes(secret), `${secret} in:\n${t}`);
+    assert.match(t, /cctether never shows cookie values/);
+  }
+  // Nor kept in the extension's memory.
+  const kept = await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); delete s.send; return JSON.stringify(s.network) + JSON.stringify([...s.extra.chains.values()].map((c) => [c.req, c.resp])); })()`);
+  for (const secret of COOKIE_SECRETS) assert.ok(!kept.includes(secret), `${secret} kept in memory`);
+  // body is ignored for the list.
+  assert.match((await ok('network_requests', { body: false, limit: 1 })).text, /`body` was ignored: it only applies with id\./);
+  await ok('evaluate', { expression: 'fetch("/cookies/clear").then(() => 1)' });
   await ok('close_tab', { tab });
 });
 

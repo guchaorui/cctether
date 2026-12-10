@@ -383,11 +383,12 @@ export const TOOLS = [
   {
     name: 'network_requests',
     title: 'Network requests',
-    description: 'List network requests of a tab, newest last. With id: headers and body of one request.',
+    description: 'List network requests of a tab, newest last. With id: one request\'s headers as actually sent and received, the cookies sent or held back (names, expiry, flags, reasons; never values) and the bodies.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'integer', minimum: 1, description: 'Request number from the list.' },
+        body: { type: 'boolean', description: 'With id: false leaves out the request and response bodies (headers and cookies stay). Default true.' },
         pattern: { type: 'string', maxLength: 500, description: 'Only URLs containing this text.' },
         type: { type: 'string', enum: ['document', 'xhr', 'fetch', 'script', 'stylesheet', 'image', 'font', 'media', 'websocket', 'other'] },
         failed: { type: 'boolean', description: 'Only failed requests and HTTP errors (status >= 400).' },

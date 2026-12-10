@@ -168,7 +168,7 @@ Claude 能用这 25 个工具：
 | `evaluate` | 在页面里执行 JavaScript，结果以 JSON 返回（返回的是 Promise 时会等它）。长脚本可以在 cctether 的脚本目录里存一次，以后只传文件名。 |
 | `upload_file` | 把文件交给页面上的上传框，或者拖进一个放置区。文件来自运行 Claude Code 那台电脑上 cctether 的上传文件夹（`~/.config/cctether/uploads`）：Claude 先把文件复制进去。一次最多 20 MiB。 |
 | `console_messages` | 读控制台消息和没被捕获的错误。 |
-| `network_requests` | 列出网络请求，或查看某一条的请求头、响应头和响应体。 |
+| `network_requests` | 列出网络请求，或查看某一条的详情：真正收发的请求头和响应头、带上了哪些 cookie（名字、过期时间、属性，不给值）、正文。 |
 | `handle_dialog` | 接受或关闭 alert、confirm、prompt 弹框。 |
 | `list_extensions` | 列出浏览器里装的插件。 |
 | `reload_extension` | 重载某个插件（开发插件时有用）。 |
