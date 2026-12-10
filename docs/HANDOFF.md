@@ -11,12 +11,13 @@
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
 
-> **2026-12-10～11：0.10.0，`network_requests` 只看头、cookie 给名字和过期时间**（做完，发布中）。起因是另一个项目的 Claude 的反馈：带 `id` 查一条请求只想看请求头里有没有 `cf_clearance`，却连带吐出 2 万字正文；Cookie 头连名字都看不到，也读不到 HttpOnly cookie 的名字和过期时间。规则在 SPEC §5.2「网络请求：只看头，cookie 给名字和过期时间」，实验在 §11 第 20 条，经过在 §13 v0.28。新窗口从这一段开始：
+> **2026-12-10～11：0.10.0，`network_requests` 只看头、cookie 给名字和过期时间**（已发布：npm、GitHub Release、主人的服务器；商店的新包等主人上传）。起因是另一个项目的 Claude 的反馈：带 `id` 查一条请求只想看请求头里有没有 `cf_clearance`，却连带吐出 2 万字正文；Cookie 头连名字都看不到，也读不到 HttpOnly cookie 的名字和过期时间。规则在 SPEC §5.2「网络请求：只看头，cookie 给名字和过期时间」，实验在 §11 第 20 条，经过在 §13 v0.28。新窗口从这一段开始：
 > - **查出来的真相**：0.9.1 以前详情里的请求头是 Chrome 的「临时请求头」，根本没有 Cookie（也缺 Host、Sec-Fetch-* 这些），响应头里也没有 Set-Cookie；结尾那句固定的「Cookie 已隐藏」让那个 Claude 以为是被藏了。真正收发的头和 Chrome 的 cookie 清单在两个 ExtraInfo 事件里。
 > - **做了什么**：① 新参数 `body`：带 `id` 时 `body: false` 不给正文、也不向 Chrome 要。② 详情换成真正收发的头，新增「Cookies sent」「Cookies Chrome considered but did not send」两节：名字、domain/path、HttpOnly/Secure/SameSite/分区、过期时间（UTC 加还剩多久），没带上的写 Chrome 给的原因；Set-Cookie 一行一个，被拒的写原因。③ 值一律不存不给：cookie 的值、Authorization 的凭据（只给 Bearer、Basic 这类方式名）、`X-XSRF-TOKEN`、`X-API-Key` 这类令牌头只给长度；收到事件当场处理，插件内存里也没有。网址、正文、别的头照原样给，结尾那句说清楚了。④ 明细和每一跳的对应照 DevTools 的做法，对应状态和 500 条列表分开存，对不上宁可不给。没加新工具。
 > - **新文件**：`extension/background/netinfo.js`（脱敏、cookie 清单、对应，纯函数，不碰 `chrome`），单元测试 `server/test/netinfo.test.js`。端到端在 `test/e2e/tools.test.mjs` 的「headers as sent, cookie names and expiry」。测试钩子 `self.cctether` 多了 `existingSession`（测试用来查插件内存、监视调试命令）。
 > - **把关**（涉及凭据，GPT、Gemini 两家都审了）：GPT 方案挑刺 6 条「必须改」全采纳（最要紧的：对应状态不能跟着列表一起清，否则前一跳的明细会安到后一跳；Cookie 头不拆名字；Set-Cookie 属性校验后重写）；复审 3 条都改（挤掉的请求连正文留在内存、Signed Exchange 预取、Expires 解析太宽）；核验两轮，又指出 3 处（其中一处是这次改出来的泄漏：照搬 Chrome 的宽松日期解析，会把连在一起的下一个 cookie 的数字值当年份写出来），都改了，剩一种分不出来的连写不追（值恰好长成日期的无名 cookie）。Gemini 独立审改后的版本，没找到泄漏路径，提 3 处（放弃时误标、对应状态去留不一致、WebSocket 说明缺一句）都改了，核验确认，没有新问题。HTTP 认证质询的担心补了实验，对齐没问题。细节在 SPEC §13 v0.28。
 > - **主人要做的**：上传商店的新包 `dist/cctether-extension-0.10.0-store.zip`（插件改了）。过审以后可以请提反馈的那个项目再试一次 `cf_clearance`。
+> - **发布后在主人的环境里试过**（2026-12-11）：服务器升到 0.10.0，`cctether check` 全过；开着的会话不用重开就拿到了新的工具说明和 `body`。主人 Mac 上还是商店的 0.9.1 插件：带 `body: false` 会被插件拒绝，并附上「插件比服务旧，请更新」，不带 `body` 照旧能用。新的头和 cookie 清单要等商店 0.10.0 过审后在真 Mac 上再看一次（只在测试 Chrome 里看过）。
 > - **没做的**：「列出网站所有 cookie」的工具（理由在 SPEC：看相关请求就够，不想多一个能被拿去列别的网站 cookie 的工具）；响应体只给前 2 万字、没有翻页（以前就这样，没人提）；网址、正文里的密钥不管（承诺范围写清楚了；网址里的 `user:密码@` 记进第二节候选）。
 
 > **2026-12-02：0.9.1，截元素时按 2 倍出图，已发布**（npm、GitHub Release、主人的服务器；商店的新包等主人上传。起因：另一个项目的子代理反馈：`screenshot` 带 `selector` 出的是 1 倍图，主人的 Mac 是 2 倍屏，转圈图标、小号等宽字看不清，只好改到服务器上的 Chromium 里按 2 倍截）。规则在 SPEC §5.2「元素截图按 2 倍出图」，实验在 §11 第 19 条，经过在 §13 v0.27。新窗口从这一段开始：
