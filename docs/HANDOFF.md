@@ -17,7 +17,7 @@
 > - **生效看常驻服务**：`cctether mcp` 只转发，处理在常驻服务里，升级后要重启服务（照常的升级步骤就会重启）。
 > - **把关**（涉及凭据，GPT、Gemini 两家都审了）：GPT 方案挑刺找出两个漏口，都改了：插件在交给服务端之前就把长网址截短了（`@` 被截掉以后认不出，改成紧跟 `…` 的整段换掉），`Location: //user:pw@host` 不写协议的抓不到。复审又提 2 条：多一个斜杠的 `http:///` 抓不到（顺带补了反斜杠和不带斜杠的 `https:`）、错误信息没限长，都改了；改的时候自己发现并修了两处连带问题（连着的 `http:` 让扫描变成平方级；一段末尾的 `:` 吃掉下一个网址的开头会漏）。核验确认，只多出一处轻微误伤（第一层目录带 `@` 的路径），记进已知误伤。Gemini 独立复审只提一处：网站自己写的 `Location` 原始头里夹 Tab 会断开；没改代码，把「不保证」的范围写准（原始头是网站自己的原文，用户的账号密码出现在 Chrome 规整过的网址里），Gemini 核验认可这个取舍。细节在 SPEC §13 v0.29。
 > - **主人要做的**：没有必须做的。插件只改了一句文案，商店的包可以等下次插件有改动时一起传（`dist/` 里的 0.10.1 包或之后的版本都行）。
-> - **还没在真 Mac 上试**：服务器升到 0.10.1 后 `cctether check` 通过，但主人的浏览器当时没连着。下次连着时可以试：`open_tab` 打开 `https://cctuser:cctpw123@httpbin.org/basic-auth/cctuser/cctpw123`（httpbin 的公开测试页，账号密码是编的），看 `open_tab`、`list_tabs`、`network_requests` 里都是 `[login hidden by cctether]`，`cctpw123` 不出现。
+> - **在真 Mac 上试过**（2026-12-15，Chrome 158，商店的 0.10.0 插件 + 服务器 0.10.1）：`open_tab` 打开 `https://cctuser:cctpw123@httpbin.org/basic-auth/cctuser/cctpw123`（httpbin 的公开测试页，账号密码是编的；它要求把期望的账号密码也写在路径里，所以路径里本来就有这两个词）。页面回 `"authenticated": true`，Chrome 确实用这组账号密码登录了；`open_tab`、`list_tabs`、`network_requests` 列表和详情、`evaluate` 返回的 `document.URL`、`close_tab` 里，`@` 前面都是 `[login hidden by cctether]`。详情的请求头里没有 `Authorization`：和 §11 第 20 条一致，认证质询以后重试的那次，Chrome 给的还是第一次尝试的请求头。旧插件结尾那句还写着「shown as they are」，是预料中的（商店版 0.10.0）。
 > - **承诺的边界**（SPEC 里写清楚了）：`evaluate` 想读总能读到；编码过的、被分页切开的、截图里的不保证；`pattern` 仍按原文比对。
 
 > **2026-12-10～11：0.10.0，`network_requests` 只看头、cookie 给名字和过期时间**（已发布：npm、GitHub Release、主人的服务器、商店）。起因是另一个项目的 Claude 的反馈：带 `id` 查一条请求只想看请求头里有没有 `cf_clearance`，却连带吐出 2 万字正文；Cookie 头连名字都看不到，也读不到 HttpOnly cookie 的名字和过期时间。规则在 SPEC §5.2「网络请求：只看头，cookie 给名字和过期时间」，实验在 §11 第 20 条，经过在 §13 v0.28。新窗口从这一段开始：
