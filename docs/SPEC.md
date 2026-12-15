@@ -560,6 +560,27 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 服务端单元测试（`server/test/netinfo.test.js`，插件里的纯函数模块 `extension/background/netinfo.js`）：Cookie、Set-Cookie、Authorization、令牌头的各种写法（没名字、空值、引号、大小写、几条连在一起、乱写的属性、不认识的认证方式、裸令牌），每条断言假的秘密一个字都不出现；明细的对应：先到、后到、结束以后才到、带明细的重定向、没明细的内部重定向而下一跳的明细先到、缓存、CORS 失败、重定向中途 `clear`、没见过开头的重定向、重复的开头、超过上限、对应状态被挤掉、Signed Exchange。
   - 端到端（`test/e2e/tools.test.mjs`）：测试服务器设几种 cookie（HttpOnly 带 Max-Age、SameSite=Lax、SameSite=None 没 Secure 被拒、只在子路径的、重定向那一跳设的），页面用 JS 再设一个，带 `X-XSRF-TOKEN` 和 `Authorization` 发请求；查真正发出去的头（有 Host）、三种 cookie 的名字、HttpOnly、过期时间、没带上的原因、被拒的原因、重定向那一跳自己的 Set-Cookie、下一跳带上了新 cookie；缓存重验的 304、缓存命中的临时头、WebSocket 握手；`body: false` 没有正文，并监视调试命令，确认没去要正文；所有结果和插件内存里都找不到任何一个假秘密。
 
+**网址里的账号密码一律不给**（2026-12-15 定，0.10.1，实验在 §11 第 21 条）：
+- **起因**：0.10.0 做实验时发现，网页用账号密码发 XHR 时，`network_requests` 给的网址是 `http://user:pw@host/…`，旁边的 `Authorization` 头藏了，同一组账号密码却在网址里明着给。再做实验（§11 第 21 条）发现范围更大：页面本身用带账号密码的网址打开时（Claude 自己 `navigate` 过去，或用户这样打开后共享给 Claude），Chrome 在标签页地址、历史记录、`document.URL`、这个页面里每一个相对地址的请求（图片、脚本、XHR）、控制台消息的出处、报错堆栈里的网址、Chrome 自己的提示文字里都带着 `user:pw@`；WebSocket 地址、重定向的 `Location` 头、`window.open` 的地址也照原样带。只有 `location.href` 和 Referer 是 Chrome 自己去掉的。
+- **做法：在服务端统一处理，不挨个字段堵**。字段太多，挨个堵一定会漏（比如 Chrome 生成的报错堆栈和提示文字是一段话，不是网址字段）。插件交来的每一段文字结果（`sanitizeContent`）和插件报的错误信息（`errorResult`，以及 gateway 收错误时），交给 Claude 之前都过一遍（`server/src/logins.js`）：
+  - **找网址开头那段**：开头是 `:` 加一个以上的斜杠或反斜杠（`://`、多一个斜杠的 `http:///`、`http:\\`、JSON 里转义成 `:\/\/` 的；GPT 复审指出网址解析器会跳过多余的斜杠，http 网址里反斜杠等同于斜杠）；或者 `http:`、`https:`、`ws:`、`wss:`、`ftp:` 后面不带斜杠（从别的协议的页面跳过去时，`https:user:pw@host` 也会被解析出账号密码）；或者不写协议的两个以上斜杠（在开头、空白或 `" ' ( < = , [` 后面，比如 `Location: //user:pw@host/`、`src="//…"`）。从开头往后一直到第一个不算网址的字符。算网址的是可见的 ASCII 字符，除了 `/ ? # " < > \`，以及后面紧跟斜杠的 `:`（那是下一个网址的开头，留给它）（GPT 指出：原始的 `Location` 头没被 Chrome 规整过，密码里可能有 `[`、`^` 这类字符）；空白、中文、全角标点都不算（Chrome 报的网址里这些都编码过了；这样「网址，联系alice@…」这种紧挨着的中文句子不会被误伤）。
+  - 这段里有 `@`：最后一个 `@` 前面的（用户名和密码）换成 `[login hidden by cctether]`。例：`http://user:pw@host/a` → `http://[login hidden by cctether]@host/a`；`ws://`、`ftp://`、`blob:http://…` 一样；`@` 前面是空的不动；`/`、`?`、`#` 后面的 `@`（路径里的 `@user`、查询里的邮箱）不动。用户名也藏：GitHub 这类令牌常常就放在用户名的位置（`https://<令牌>@github.com/…`），没有冒号也一样。
+  - **这段紧跟着 `…`**（被截短了）：整段换成 `[cut off, hidden by cctether]`（GPT 指出：插件在交给服务端之前就截短了，标签页列表和请求列表每个网址 300 字、头 2000 字、控制台 4000 字，`@` 可能被截掉，剩下的半截分不出是主机名还是账号密码）。插件截短一律加 `…`；gateway 收错误时原来直接切到 4000 字，改成先换再截。正常的主机名最长 253 字，被截在这段里的几乎只有账号密码；行文里网址后面紧跟省略号的会被误伤，标记看得出。
+  - 先截到 200 万字（加 `…`，让截断处按上一条处理），再换，换完超长再截一次（换成标记会变长，最多大约 8 倍）。标记里有空格，再过一遍不变。
+  - 只扫一遍，不回头：每段整段拿下、不再从中间重扫（正则里用 `(?=(…))\2`，拿下的字符不会再还回去），所以 `http:http:http:…` 这种一个接一个的开头也是线性的；能从一段中间开始的开头（不带斜杠的 `https:`）只会在同一处结束，不会漏。恶意的长输入（大量 `://`、大量 `@`、超长一段没有 `@`、连着的 `http:`、超长的斜杠）单元测试里限时。
+  - 错误信息也照「先截、再换、再截」限长（GPT 复审指出：服务端自己的错误会把未知参数名原样写进去，换完能变长好几倍）；未知参数名最多回显 100 字。
+- **生效看常驻服务的版本**（GPT 指出）：`cctether mcp` 只是把常驻服务的回答原样转过来，处理在常驻服务里。服务升到 0.10.1 并重启以后生效，和插件是哪个版本无关；只升了 npm 包没重启服务，还是旧的。插件不用改（下面的文案除外），商店版不用等审核；插件和服务版本号照规矩一起加到 0.10.1，商店的包可以不急着传。
+- **页面内容也一起过**：`read_page`、`evaluate` 的结果、正文里出现的这种写法也会换掉（GPT 同意：`document.URL`、`responseURL`、Chrome 生成的报错文字都可能带同一组账号密码，按工具豁免会留下很自然的漏口）。代价是极少数页面文字会被改：单引号数组里网址和邮箱挨着（`'http://a.com','b@c.com'`）、英文逗号后紧跟邮箱（`https://a.com,bob@b.com`）、没空格的代码注释（`//TODO@bob`）、第一层目录带 `@` 的路径（`C:\alice@example.com\docs`、`file:///alice@example.com/p`，GPT 核验时指出）。换掉的地方都有标记，Claude 看得出。
+- **承诺的范围**（照 GPT 的建议分两层写）：
+  - Chrome 报来的网址（标签页地址、请求网址、重定向的下一跳、控制台出处、报错堆栈、WebSocket 地址）和插件报的错误信息里，网址的用户名和密码一律不给。这些都是 Chrome 规整过的网址。
+  - `Location` 这类原始头是网站自己写的原文，规整的写法（包括多余的斜杠、反斜杠、`//` 开头、密码里的 `[ ^` 这类字符）照样换；不规整的不保证：任何位置的空白和控制字符（插件把控制字符显示成 `?`；Gemini 复审指出 `http://<Tab>user:pw@host` 解析时 Tab 会被忽略，在这里却会断开），以及密码里的 `" < > \`、非 ASCII 字符。不追的理由：原始头里的账号密码是网站自己写进去的，网站要藏的东西它同样能放进正文和别的头；这条主要护的是用户自己的账号密码，而它们出现在 Chrome 规整过的网址里（重定向的下一跳网址也规整过，照样换）。
+  - 页面文字、`evaluate` 的返回值、正文里，能认出来的完整写法也会换掉；编码过的（`%3A%2F%2F`、HTML 实体、Base64）、转义的相对写法（`\/\/`）、没有 `//` 的（`git@github.com:…`）、被分页或 2 万字上限切开的、截图里看得到的，不保证。
+  - `evaluate` 想读总能读到（比如把 `document.URL` 拆开、编码后返回），和非 HttpOnly 的 cookie 一样，这条只保证 cctether 不在顺手给的结果里带出来。`network_requests` 和 `console_messages` 的 `pattern` 仍按原文比对（插件里存的是原样），用它一位一位地试出密码，不比 `evaluate` 更难，不另外处理。
+- **文案**：`network_requests` 详情结尾那句里的「网址、正文和别的头照原样给，可能仍含密钥」改成「网址、正文和别的头可能仍含密钥」：插件的文案不能假设服务端是哪个版本（商店版插件常常比服务新）。SECURITY.md 加一条说明 cctether 不给哪些值、从哪个版本起。
+- **测试**：
+  - 服务端单元测试（`server/test/logins.test.js`、`server/test/mcp.test.js`）：各种 scheme、`//` 开头、IPv6、端口、多个 `@`、空用户名、只有用户名、`:\/\/`、原始头里的特殊字符、路径和查询里的 `@`、邮箱、中文和全角标点、JSON、单引号的误伤、截短处的 `…`、200 万字截断的边界、换完变长、错误信息（含 `bad_args` 的版本说明）、gateway 的 4000 字、上传结果、文字和图片混合、再过一遍不变；用户名和密码用不同的假秘密分别断言不出现，主机、端口、路径、查询、行号照样在；恶意长输入限时。
+  - 端到端（`test/e2e/fullstack.test.mjs`，经 `cctether mcp` 走真服务）：用带账号密码的网址打开测试页（页面里有相对地址的图片、XHR、报错、WebSocket、302 到带账号密码的绝对地址、`//` 地址和带特殊字符的地址），`open_tab`、`list_tabs`、`navigate`、`network_requests`（列表和详情，含 `Location`）、`console_messages`（报错堆栈）、`evaluate('document.URL')` 的结果里都没有用户名和密码，有标记，主机和路径照样在。
+
 | 工具 | 做什么 |
 |---|---|
 | list_tabs | 列出 cctether 组里的标签页（id、标题、网址、是不是当前页、静音了没有、在不在出声），附上连接信息（浏览器版本、插件版本） |
@@ -910,6 +931,10 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
     - 第二次实验（同样的环境，逐个请求打出事件和标志）：每个走了网络的 `responseReceived` 都是 `hasExtraInfo: true`，重定向的 `redirectHasExtraInfo: true`；磁盘缓存命中的是 `hasExtraInfo: false`、`fromDiskCache: true`，没有任何明细。favicon 的 `responseReceivedExtraInfo` 在 `loadingFinished` **之后**才到。带 ETag 的第二次请求：响应明细是 `statusCode: 304`，`responseReceived` 却是 200。跨域请求缺 CORS 头：有请求明细和响应明细（`statusCode: 200`，那条 Set-Cookie 被拒），没有 `responseReceived`，最后是 `loadingFailed`（`MissingAllowOriginHeader`）。WebSocket 没有任何明细；`webSocketWillSendHandshakeRequest` 的 `request.headers` 已经含 Cookie，`webSocketHandshakeResponseReceived` 的 `response` 带 `requestHeaders`（含 Cookie）、`requestHeadersText`、`headersText`。脚本和输出没进仓库（`/tmp` 下）。
     - HTTP 认证质询（Gemini 审查时问到）：XHR 带账号密码请求一个先回 401、带上认证再回 302 的地址。服务器先收到不带认证的一次（回 401），再收到带认证的一次（回 302）；Chrome 对这一跳只给一组明细：请求明细是第一次的（不带 Authorization），响应明细是最后的 302。所以按次序对应不会错位；只是这一跳给的请求头是第一次尝试的。另外请求网址里带着 `user:pw@`（网址照原样给，以前就这样，记进 HANDOFF 候选）。
 
+21. **网址里的账号密码会出现在哪**（2026-12-15，Chrome for Testing 156 无界面，插件后台挂调试器，本机测试服务器；脚本和输出在 `/tmp` 下，没进仓库）：
+    - 用 `Page.navigate`、`chrome.tabs.update`、页面里给 `location.href` 赋值打开 `http://tu:tp@127.0.0.1:端口/top`，都照常打开（服务器没回 401，Chrome 也没发 Authorization）。之后带着 `tu:tp@` 的有：`chrome.tabs.get` 的 `url`、`Page.getNavigationHistory`、`Page.getFrameTree`、`Page.frameNavigated`、`document.URL`、`document.baseURI`、这个页面里相对地址的子请求（`/img.png` 记成 `http://tu:tp@…/img.png`）、`Runtime.consoleAPICalled` 和 `Log.entryAdded` 的 `url`、`Runtime.exceptionThrown` 的 `url` 和堆栈文字（`at http://tu:tp@…/top:1:94`）。`location.href` 不带，服务器收到的 Referer 也不带。
+    - 页面里：XHR 用 `open(…, user, password)` 或网址里带账号密码，请求网址都带；`fetch` 带账号密码的网址直接报错；`<img>`、`<iframe>` 明写账号密码的被拦（控制台提示 Subresource requests whose URLs contain embedded credentials are blocked），但请求事件里的网址仍带；`new WebSocket('ws://wu:wp@…')` 能连上，`webSocketCreated` 的网址和握手的 `requestHeadersText` 都带；服务器 302 到 `http://ru:rp@…/after`，XHR 跟着跳，`Location` 头和下一跳网址都带；`history.pushState` 换成别的账号密码被拒；`window.open` 被拦，但 `Page.windowOpen` 的网址带。
+
 ## 12. 以后再说的，和不做的
 
 - **还没做，以后可以考虑**：录 GIF、下载、书签和历史、多个浏览器同时连、每个 Claude 会话各用一个标签组、Firefox 和 Safari；真正的手机模拟（触摸、UA、手机的视口规则）；别的媒体模拟（减少动画、打印样式）。候选清单和建议的先后在 HANDOFF 第二节，都要主人同意了才做。
@@ -1076,3 +1101,8 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 核验二轮确认这 3 处修好了，又指出：① 一种分不出来的连写（值恰好长成日期后半段的无名 cookie），不再追，理由在 §5.2；② 待验证：`clear` 以后才到的 Signed Exchange 预取事件，在列表里找不到那个请求。改成在对应状态里按网址找（每一跳记下网址），补了单元测试。这处是小改动，交给 Gemini 那一遍一起看。
   - Gemini 独立审了改后的版本，没找到泄漏的路径，提了 3 处，都改了：① 放弃一个请求时，把已知没走网络的跳（比如内部重定向）也标成「对不上」，和下面「没走网络」的 cookie 说法自相矛盾；② 对应状态的去留不一致：`clear` 删掉还在进行、已放弃的请求，之后重复的开头会被当成新请求；放弃了的请求结束后不删；`loadingFinished` 和迟到的明细之间 `clear` 会留下一条没人收的；超上限时不分进行中和已结束（改成 `clear` 一律不删、放弃的请求结束时删、按「已结束 → 只有明细 → 最旧」的顺序删）；③ WebSocket 握手还没回应时，请求头里有 Cookie 却没有「Chrome 不给清单」的说明。它列的待验证项：Signed Exchange 的 requestId 不为空但不认识时，照 DevTools 也按网址找（改了）；HTTP 认证质询以后重试会不会多出一组明细：实测（§11 第 20 条）不会，对齐没问题。
   - Gemini 核验确认这些都修好了，没有新问题；指出认证实验的说法（「Chrome 直接带上认证」）从输出里证明不了。补测记下服务器收到的请求，改正了说法（§11 第 20 条）。
+- v0.29（2026-12-15）：服务端把交给 Claude 的文字结果和错误信息里，网址的用户名和密码一律换成 `[login hidden by cctether]`，被截短在网址开头那段的整段换掉（§5.2「网址里的账号密码一律不给」，实验见 §11 第 21 条）。起因是做 0.10.0 的实验时发现网址里的账号密码照原样给。版本 0.10.1，只改了服务端（插件只改了一句文案），商店的包可以不急着传。
+  - 方案先给 GPT 挑了刺。它同意在服务端统一处理、页面内容一起过，找出两个确定的漏口，都改了：① 插件在交给服务端之前就把长网址截短了（标签页和请求列表 300 字、头 2000 字、控制台 4000 字，gateway 收错误时 4000 字），`@` 被截掉以后服务端认不出，改成「紧跟 `…` 的网址开头整段换掉」，gateway 改成先换再截；② `Location: //user:pw@host` 这种不写协议的写法抓不到，原始头里的密码可能有 `[`、`^`，加了「`//` 开头」的规则，放宽了算网址的字符。另外采纳：保护看常驻服务的版本（`cctether mcp` 只转发），写进 SPEC 和 SECURITY.md；承诺分两层写（Chrome 报的网址保证，页面内容尽量）；换完变长再截一次；恶意长输入的单元测试；端到端覆盖重定向、WebSocket、报错堆栈；用户名、密码分别用不同的假秘密断言。它提的「中文紧挨着邮箱会被误伤」，改成中文和全角标点不算网址的字符。
+  - 做完后 GPT 复审提了 2 条，都改了：① `Location: http:///user:pw@host`、`///user:pw@host`（多一个斜杠）抓不到，网址解析器会跳过多余的斜杠；顺带补了反斜杠（http 网址里等同于斜杠）和 `https:user@host`（不带斜杠）；② 错误信息没限长，服务端自己的错误会把未知参数名原样写进去，换完能变长好几倍（35 万字的请求出了 210 万字）：错误也「先截、再换、再截」，未知参数名最多回显 100 字。改的时候发现两个连带问题，也改了：不带斜杠的 `https:` 能出现在一段中间，连着的 `http:http:…` 让扫描变成平方级（限时测试卡住了），改成每段整段拿下不再重扫；整段拿下以后，一段末尾的 `:` 会吃掉下一个网址的开头（`http://x:https://u:pw@h` 会漏），改成紧跟斜杠的 `:` 不算进这一段。端到端加了 `http:///` 和反斜杠两种重定向。
+  - 核验一轮确认这些修好了，「整段拿下不会漏」的推理成立，没有新的泄漏和平方级输入；指出一处新的轻微误伤（第一层目录带 `@` 的路径），记进已知误伤和测试。
+  - Gemini 独立审了改后的版本，确认出口都经过处理、截短不会留下半截、扫描是线性的、内存有上限；指出一处：`Location` 原始头里网址中间夹着 Tab（`http://<Tab>user:pw@host`），解析时 Tab 被忽略，插件却把它显示成 `?`，规则在这里断开。没改代码，把「不保证」的范围写准（理由见上面「承诺的范围」）。它另外指出膨胀最多约 8 倍（不是 6 倍），改了。

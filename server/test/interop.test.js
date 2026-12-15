@@ -32,6 +32,20 @@ test('tool errors come back as structured errors', async (t) => {
   ext.stop();
 });
 
+test('an error from the extension is cut to 4000 characters after logins are hidden', async (t) => {
+  const g = await startGateway();
+  t.after(() => g.gw.close());
+  const message = `${'x'.repeat(3980)} http://alice:S3CR3TPW@example.com/`;
+  const ext = makeExtension({ url: g.url, key: g.key, onCall: async () => ({ ok: false, error: { code: 'not_shared', message } }) });
+  ext.start();
+  await ext.waitFor((s) => s.conn === 'connected');
+  const r = await g.gw.call('click', {}, 2000);
+  assert.equal(r.error.message.length, 4000);
+  assert.ok(!/alice|S3C/.test(r.error.message), r.error.message.slice(3970));
+  assert.match(r.error.message, / http:\/\/\[/);
+  ext.stop();
+});
+
 test('large results arrive intact through fragments', async (t) => {
   const g = await startGateway();
   t.after(() => g.gw.close());

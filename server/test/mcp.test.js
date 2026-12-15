@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMcpSession, sanitizeContent, lineSplitter, compareVersions, minExtensionFor } from '../src/mcp.js';
+import { LOGIN_HIDDEN } from '../src/logins.js';
 import { GatewayError } from '../src/gateway.js';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
@@ -141,6 +142,56 @@ test('compareVersions and minExtensionFor', () => {
 test('sanitizeContent drops malformed items', () => {
   assert.deepEqual(sanitizeContent(undefined), [{ type: 'text', text: '(no output)' }]);
   assert.deepEqual(sanitizeContent([{ type: 'image', data: 'not base64!', mimeType: 'image/png' }, { type: 'image', data: 'AAAA', mimeType: 'text/html' }]), [{ type: 'text', text: '(no output)' }]);
+});
+
+test('logins in web addresses are hidden in results and errors, from any extension version', async () => {
+  const L = LOGIN_HIDDEN;
+  // As an older extension sends it, too: nothing is hidden there.
+  const page = 'Loaded http://tu:tp@127.0.0.1:1/top (HTTP 200)\n    at http://tu:tp@127.0.0.1:1/top:1:94';
+  const answers = {
+    navigate: { ok: true, data: { content: [{ type: 'text', text: page }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }, { type: 'text', text: '- tab 7: "x" https://alice:verylongsecr…' }] } },
+    close_tab: { ok: false, error: { code: 'not_shared', message: 'Tab 7 (http://eu:ep@h/) is not shared.' } },
+    click: { ok: false, error: { code: 'bad_args', message: '`x` must be a number (http://bu:bp@h/).' } },
+  };
+  const { out, send } = session({ call: async (tool) => answers[tool], status: () => ({ connected: true, info: { extension: '0.9.1' } }) });
+  await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'navigate', arguments: { action: 'reload' } } });
+  assert.deepEqual(out[0].result.content, [
+    { type: 'text', text: `Loaded http://${L}@127.0.0.1:1/top (HTTP 200)\n    at http://${L}@127.0.0.1:1/top:1:94` },
+    { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+    { type: 'text', text: '- tab 7: "x" https://[cut off, hidden by cctether]…' },
+  ]);
+  await send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'close_tab', arguments: { tab: 7 } } });
+  assert.deepEqual(out[1].result, { content: [{ type: 'text', text: `Tab 7 (http://${L}@h/) is not shared.` }], isError: true });
+  await send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'click', arguments: { x: 1, y: 2 } } });
+  assert.match(out[2].result.content[0].text, /^`x` must be a number \(http:\/\/\[login hidden by cctether\]@h\/\)\.\n\(The connected cctether browser extension is version 0\.9\.1/);
+  const all = JSON.stringify(out);
+  for (const s of ['tp@', 'tu:', 'alice', 'verylong', 'ep@', 'eu:', 'bp@', 'bu:']) assert.ok(!all.includes(s), s);
+});
+
+test('error texts are limited too, and unknown argument names are cut', async () => {
+  const { out, send } = session({ call: async () => ({ ok: true, data: { content: [] } }) });
+  // Within the 4 MiB line limit; hiding each "://a@" would make it 6 times longer.
+  await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_tabs', arguments: { ['://a@'.repeat(70_000)]: 1 } } });
+  const t = out[0].result.content[0].text;
+  assert.equal(out[0].result.isError, true);
+  assert.ok(t.length < 1000, t.length);
+  assert.match(t, /is not a known argument/);
+});
+
+test('sanitizeContent: the 2,000,000 character cut never leaves half a login', () => {
+  const MAX = 2_000_000;
+  for (const at of [MAX - 30, MAX - 20, MAX - 10, MAX - 3, MAX]) {
+    const text = 'x'.repeat(at) + 'https://alice:S3CR3TPW@example.com/p';
+    const [c] = sanitizeContent([{ type: 'text', text }]);
+    assert.ok(c.text.endsWith('\n…[truncated]'));
+    assert.ok(c.text.length <= MAX + '\n…[truncated]'.length);
+    assert.ok(!/alice|S3C|S3CR3TPW/.test(c.text.slice(MAX - 40)), c.text.slice(MAX - 40));
+  }
+  // Hiding makes it longer: cut again.
+  const dense = 'http://a@h/ '.repeat(200_000);
+  const [d] = sanitizeContent([{ type: 'text', text: dense }]);
+  assert.ok(d.text.endsWith('\n…[truncated]'));
+  assert.ok(!/\/\/a@/.test(d.text));
 });
 
 test('lineSplitter handles split chunks and overflow', () => {

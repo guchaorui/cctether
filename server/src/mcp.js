@@ -5,6 +5,7 @@ import { TOOLS, mcpToolList, toolTimeoutMs } from './tools.js';
 import { validate } from './schema.js';
 import { expandEvalFile } from './evalfile.js';
 import { readUploads, UploadError } from './uploads.js';
+import { hideAndLimit } from './logins.js';
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_TEXT = 2_000_000;
@@ -222,8 +223,10 @@ export function createMcpSession({
   };
 }
 
+// Errors can carry what the browser reported (a tab's address, say): logins in addresses are hidden.
 function errorResult(text) {
-  return { content: [{ type: 'text', text }], isError: true };
+  const { text: t, cut } = hideAndLimit(text, MAX_TEXT);
+  return { content: [{ type: 'text', text: cut ? `${t}\n…[truncated]` : t }], isError: true };
 }
 
 /** Compare dotted version numbers: < 0 if a is older than b. Non-numeric parts count as 0. */
@@ -259,13 +262,14 @@ function isUnknownToolAnswer(error) {
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-/** Pass through only well-formed text and image items. */
+/** Pass through only well-formed text and image items, with logins in web addresses hidden. */
 export function sanitizeContent(content) {
   const out = [];
   if (Array.isArray(content)) {
     for (const c of content) {
       if (c?.type === 'text' && typeof c.text === 'string') {
-        out.push({ type: 'text', text: c.text.length > MAX_TEXT ? c.text.slice(0, MAX_TEXT) + '\n…[truncated]' : c.text });
+        const { text, cut } = hideAndLimit(c.text, MAX_TEXT);
+        out.push({ type: 'text', text: cut ? `${text}\n…[truncated]` : text });
       } else if (c?.type === 'image' && typeof c.data === 'string' && IMAGE_TYPES.has(c.mimeType) && /^[A-Za-z0-9+/=]+$/.test(c.data)) {
         out.push({ type: 'image', data: c.data, mimeType: c.mimeType });
       }

@@ -195,7 +195,7 @@ async function networkDetail(tab, s, id, withBodies) {
   };
 }
 
-const PRIVACY_NOTE = 'cctether never shows cookie values (in Cookie, Set-Cookie or the cookie lists), Authorization credentials, or the values of common token headers; cookie details are as Chrome reported them for this request. URLs, bodies and other headers are shown as they are and can still contain secrets.';
+const PRIVACY_NOTE = 'cctether never shows cookie values (in Cookie, Set-Cookie or the cookie lists), Authorization credentials, or the values of common token headers; cookie details are as Chrome reported them for this request. URLs, bodies and other headers can still contain secrets.';
 
 export async function networkRequests({ tab, s }, args) {
   if (args.id != null) return networkDetail(tab, s, args.id, args.body !== false);

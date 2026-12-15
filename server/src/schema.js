@@ -49,7 +49,8 @@ export function validate(schema, value, path = 'arguments') {
         const err = validate(props[k], v, `${path}.${k}`);
         if (err) return err;
       } else if (schema.additionalProperties === false) {
-        return `${path}.${k} is not a known argument (known: ${Object.keys(props).join(', ') || 'none'})`;
+        const name = k.length > 100 ? `${k.slice(0, 99)}…` : k;
+        return `${path}.${name} is not a known argument (known: ${Object.keys(props).join(', ') || 'none'})`;
       }
     }
   }

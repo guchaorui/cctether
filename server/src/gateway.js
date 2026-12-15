@@ -12,6 +12,7 @@ import {
   proof, proofMatches, deriveSessionKeys, SessionCipher, TooLargeError,
 } from './protocol.js';
 import { FailureLimiter, clientIp } from './ratelimit.js';
+import { hideAndLimit } from './logins.js';
 
 /** Max size of one WebSocket frame in either direction. Bigger messages arrive as fragments. */
 export const MAX_FRAME = 1024 * 1024;
@@ -529,7 +530,8 @@ export class BrowserConnection extends EventEmitter {
             ok: false,
             error: {
               code: typeof e.code === 'string' ? e.code.slice(0, 40) : 'internal',
-              message: typeof e.message === 'string' ? e.message.slice(0, 4000) : 'The browser reported an error.',
+              // Hidden before cutting, so a cut can't leave half a login behind (SPEC §5.2).
+              message: typeof e.message === 'string' ? hideAndLimit(e.message, 4000).text : 'The browser reported an error.',
             },
           });
         }

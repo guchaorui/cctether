@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { launchChrome } from './lib/chrome.js';
+import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CLI = join(ROOT, 'server/bin/cctether.js');
@@ -97,7 +98,20 @@ before(async () => {
 
   http = createServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    if (req.url.startsWith('/form')) {
+    const at = (user) => `http://${user}@127.0.0.1:${http.address().port}`;
+    if (req.url.startsWith('/creds/top')) {
+      res.end(`<!doctype html><title>Creds page</title><img src="/creds/img.png">
+        <script>console.log('creds page'); setTimeout(() => { throw new Error('creds boom'); }, 10);</script>`);
+    } else if (req.url.startsWith('/creds/redir-')) {
+      // Absolute, scheme-relative, and raw characters Chrome would encode in a URL it writes.
+      const to = { abs: `${at('USERABS:PWABS')}/creds/after`, rel: `//USERREL:PWREL@127.0.0.1:${http.address().port}/creds/after`, odd: `${at('USERODD:PW[1]^ODD')}/creds/after`,
+        three: `http:///USERTHREE:PWTHREE@127.0.0.1:${http.address().port}/creds/after`, back: `http:\\\\USERBACK:PWBACK@127.0.0.1:${http.address().port}/creds/after` };
+      res.statusCode = 302;
+      res.setHeader('location', to[req.url.slice('/creds/redir-'.length)]);
+      res.end();
+    } else if (req.url.startsWith('/creds/')) {
+      res.end('ok');
+    } else if (req.url.startsWith('/form')) {
       res.end(`<!doctype html><title>Form page</title>
         <h1>Sign up</h1>
         <label>Email <input id="email" name="email"></label>
@@ -122,6 +136,7 @@ before(async () => {
       res.end('<!doctype html><title>Other</title><p>other page</p>');
     }
   });
+  new WebSocketServer({ server: http, path: '/creds/ws' }).on('connection', (ws) => ws.close());
   await new Promise((r) => http.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${http.address().port}`;
 
@@ -218,6 +233,51 @@ test('tools work end to end through MCP', async () => {
   // The popup's activity log saw these calls.
   const activity = await sw.evaluate('chrome.storage.session.get("activity").then(x => x.activity)');
   assert.ok(activity.some((a) => a.tool === 'click' && a.ok && a.tab?.id === tabId));
+});
+
+test('logins in web addresses never reach Claude: tabs, requests, redirects, console, evaluate', async () => {
+  const L = '[login hidden by cctether]';
+  const host = base.slice('http://'.length);
+  const top = `http://USERTOP:PWTOP@${host}/creds/top`;
+  const outputs = [];
+  const run = async (name, args) => {
+    const r = await mcp.call(name, args);
+    assert.ok(!r.isError, `${name}: ${text(r)}`);
+    outputs.push(text(r));
+    return text(r);
+  };
+
+  const opened = await run('open_tab', { url: top });
+  assert.ok(opened.includes(`http://${L}@${host}/creds/top`), opened);
+  const tab = Number(opened.match(/tab (\d+)/)[1]);
+  const ev = await run('evaluate', { expression: `(async () => {
+    const xhr = (url, ...login) => new Promise((done) => { const x = new XMLHttpRequest(); x.open('GET', url, true, ...login); x.onloadend = () => done(x.status); x.send(); });
+    await xhr('/creds/xhr', 'USERXHR', 'PWXHR');
+    for (const k of ['abs', 'rel', 'odd', 'three', 'back']) await xhr('/creds/redir-' + k);
+    await new Promise((done) => { const w = new WebSocket('ws://USERWS:PWWS@${host}/creds/ws'); w.onclose = w.onerror = done; setTimeout(done, 3000); });
+    return document.URL;
+  })()` });
+  assert.ok(ev.includes(`http://${L}@${host}/creds/top`), ev);
+  await run('list_tabs', {});
+  const list = await run('network_requests', { tab });
+  assert.ok(list.includes(`http://${L}@${host}/creds/img.png`), list);
+  assert.ok(list.includes(`ws://${L}@${host}/creds/ws`), list);
+  for (const id of [...list.matchAll(/^#(\d+) /gm)].map((m) => Number(m[1]))) await run('network_requests', { tab, id, body: false });
+  const details = outputs.join('\n');
+  assert.ok(details.includes(`location: http://${L}@${host}/creds/after`), 'absolute Location');
+  assert.ok(details.includes(`location: //${L}@${host}/creds/after`), 'scheme-relative Location');
+  const cons = await run('console_messages', { tab });
+  assert.match(cons, /creds boom/);
+  assert.ok(cons.includes(`http://${L}@${host}/creds/top:`), cons);
+  await run('navigate', { tab, action: 'reload' });
+  await run('close_tab', { tab });
+
+  const all = outputs.join('\n');
+  assert.ok(details.includes(`location: http:///${L}@${host}/creds/after`), 'Location with three slashes');
+  assert.ok(details.includes(`location: http:\\\\${L}@${host}/creds/after`), 'Location with backslashes');
+  for (const secret of ['USERTOP', 'PWTOP', 'USERXHR', 'PWXHR', 'USERABS', 'PWABS', 'USERREL', 'PWREL', 'USERODD', 'ODD', 'USERTHREE', 'PWTHREE', 'USERBACK', 'PWBACK', 'USERWS', 'PWWS']) {
+    assert.ok(!all.includes(secret), `${secret} reached Claude:\n${all.split('\n').filter((l) => l.includes(secret)).join('\n')}`);
+  }
 });
 
 test('upload_file: files from the uploads directory reach the page, in fragments over the real connection', async () => {
