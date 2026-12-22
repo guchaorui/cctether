@@ -248,6 +248,7 @@
 - 推了标签以后，如果 npm 那一步失败：标签已经在 GitHub 上了，别删了重推（改已经 push 的东西要先问主人）。先看失败原因；不用改代码的，重跑那次运行就行；要改代码的，加一个小版本号重新走。npm 上的版本号用过就不能再用。
 - `release.yml` 不能改名，发布这一步也不能挪到别的文件：npm 只认这个文件名。
 - 发布完要等一会儿，`npm view` 才看得到新版本：以前几十秒，2026-12-22 发 0.10.2 时等了几分钟（日志里写着「Your package is being processed and may take a few minutes」，发布那一步是成功的，等着就行，别重发）。
+- 发布后马上升级服务器时，`npm install -g cctether@latest` 可能用本机缓存的旧清单，报 `notarget`、什么也没装（2026-12-22 撞上，服务还是旧版，`cctether check` 照样全是勾）。加 `--prefer-online` 重装，并看 `cctether version` 是不是新版本号。
 - 手动跑的 `npm publish`、`npm trust` 都要有终端才会打出确认网址，所以用 `script -qfc` 放后台跑。`npm trust list` 也要登录。开发机上的 npm 登录已退出，要用时让主人 `! npm login`。
 - 商店报「无法访问隐私权政策链接」时，先用没登录的方式查（`curl`，或无痕窗口）。GitHub 故障时登录的人打得开、没登录的打不开（Google 的检查程序不登录），2026-11-09 就撞上过一次，恢复后重新提交就过了。2026-11-29 提交 0.9.0 时又报了一次，那时 GitHub 状态页全部正常、没登录也打得开，主人后来重新提交就过了，多半是 Google 那边临时没连上。查 `https://www.githubstatus.com/api/v2/incidents/unresolved.json`。
 - 想核对商店里的包：`curl -L "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=156.0.0.0&acceptformat=crx3&x=id%3Dmbkadoolgknacadjkfjjajldmllbkdib%26uc"` 下载 CRX，跳过文件头（4 字节 `Cr24` + 4 字节版本 + 4 字节头长度 + 头）后面就是 zip。正常情况下只有 manifest 不同（没有 `key`，商店加了 `update_url`），另外多了商店的签名文件 `_metadata/`。
