@@ -236,7 +236,7 @@ Your pairing is kept either way.
 ## Known limitations
 
 - Iframes from other sites, and sandboxed ones, can't be read or searched; their console messages and network requests aren't available either. Same-origin iframes work like the page itself, except that capturing all of what scrolls inside one in a single screenshot isn't supported yet, and iframes rotated, scaled or zoomed with CSS can be read but not clicked by position.
-- CSS selectors don't reach into shadow DOM. The interactive list from `read_page` and finding by text do see inside.
+- Closed shadow DOM can't be read. Open shadow DOM can: `read_page` (text and the interactive list), `wait_for` text and finding by text see inside. CSS selectors, and the HTML from `read_page`, don't reach into it.
 - `reload_extension` applies code changes, but not `manifest.json` changes. For those, click reload on `chrome://extensions` yourself.
 - Very long full-page screenshots are scaled down (to stay under the image size limit), so they come out narrow.
 - `resize_viewport` gives a narrow desktop viewport, not a phone emulation: the user agent, touch and pixel ratio stay as they are, so it checks the layout at that width, not everything a real phone does.

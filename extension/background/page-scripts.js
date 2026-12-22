@@ -248,9 +248,9 @@ export function cctetherPageLib() {
     return `${frameName(fe)}${src ? ` → ${src}` : ''} (${Math.round(b.right - b.left)}×${Math.round(b.bottom - b.top)})`;
   }
 
-  /** Does el, or an element around it in its document, rotate, scale, flip or zoom it? */
+  /** Does el, or an element it is rendered in within its document, rotate, scale, flip or zoom it? */
   function transformed(el) {
-    for (let p = el, i = 0; p && i < 300; p = parentOf(p), i++) {
+    for (let p = el, i = 0; p && i < 300; p = flatParent(p), i++) {
       const cs = getComputedStyle(p);
       if ((cs.rotate && cs.rotate !== 'none') || (cs.scale && cs.scale !== 'none')) return true;
       if (cs.zoom && cs.zoom !== '1' && cs.zoom !== 'normal') return true;
@@ -522,9 +522,177 @@ export function cctetherPageLib() {
     if (el.id) s += `#${clip(norm(el.id), 30)}`;
     const cls = [...(el.classList || [])].slice(0, 2).map((c) => clip(c, 30));
     if (cls.length) s += `.${cls.join('.')}`;
-    const t = clip(norm(el.innerText || el.textContent || ''), 40);
+    const t = clip(norm(textOf(el) || el.textContent || ''), 40);
     return t ? `${s} ${JSON.stringify(t)}` : s;
   }
+
+  // ---- visible text, shadow DOM included (SPEC §5.2) ---------------------------------------------
+  // innerText reads an element's own children: not its shadow root, nor what a <slot> shows.
+  // Elements with neither inside keep using it. The others are put together from the flat tree
+  // (what is rendered: a host's shadow tree, a slot's assigned nodes) by innerText's own rules,
+  // handing every part without shadow DOM back to innerText.
+
+  /** The elements of document d whose innerText isn't all they show: around open shadow roots and their slots. */
+  function patchwork(d) {
+    cache.patchwork ??= new Map();
+    let set = cache.patchwork.get(d);
+    if (set) return set;
+    set = new Set();
+    const mark = (n) => { for (; n && !set.has(n); n = n.parentNode || n.host) set.add(n); };
+    const scan = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) { mark(el); scan(el.shadowRoot); }
+        else if (root !== d && el.localName === 'slot') mark(el);
+      }
+    };
+    scan(d);
+    cache.patchwork.set(d, set);
+    return set;
+  }
+
+  /** The nodes rendered as node's children. */
+  function flatKids(node) {
+    if (node.shadowRoot) return node.shadowRoot.childNodes;
+    if (node.localName === 'slot') {
+      const given = node.assignedNodes();
+      if (given.length) return given;
+    }
+    if (node.localName === 'details' && !node.open) return [...node.children].filter((k) => k.localName === 'summary').slice(0, 1);
+    return node.childNodes;
+  }
+  /** The element node is rendered in: its slot, its parent, or its shadow root's host. */
+  const flatParent = (el) => el.assignedSlot || parentOf(el);
+
+  // Their children are not rendered, or not as ordinary ones: innerText knows what to do.
+  const OWN_RULES = new Set(['select', 'textarea', 'input', 'img', 'canvas', 'video', 'audio', 'object', 'embed', 'iframe', 'frame', 'meter', 'progress']);
+
+  /** Is el in the rendered tree (it may be empty, or have no box of its own: display: contents)? */
+  function inRendering(el) {
+    for (let p = el; p; p = flatParent(p)) {
+      const display = getComputedStyle(p).display;
+      if (!display || display === 'none') return false;
+      if (display !== 'contents') return p.checkVisibility();
+    }
+    return false;
+  }
+
+  /** 2 if a <p> begins (or, with atEnd, ends) the block, so that a blank line is due there, else 1. */
+  function edge(block, atEnd) {
+    const next = atEnd ? 'previousSibling' : 'nextSibling';
+    for (let n = block; n;) {
+      if (n.localName === 'p') return 2;
+      let k = atEnd ? n.lastChild : n.firstChild;
+      while (k && !(k.nodeType === 1 ? k.checkVisibility() : k.nodeType === 3 && k.data.trim())) k = k[next];
+      if (!k || k.nodeType === 3) return 1;
+      n = k;
+    }
+    return 1;
+  }
+
+  /** Does another row follow this one in its table? */
+  function rowFollows(row) {
+    const shown = (el) => getComputedStyle(el).display;
+    for (let p = row, i = 0; p && i < 3; p = flatParent(p), i++) {
+      for (let n = p.nextElementSibling; n; n = n.nextElementSibling) {
+        if (shown(n) === 'table-row' || (/^table-.*group$/.test(shown(n)) && n.firstElementChild)) return true;
+      }
+      const up = flatParent(p);
+      if (!up || /table$/.test(shown(up))) return false;
+    }
+    return false;
+  }
+
+  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots. */
+  function textOf(el) {
+    const mixed = patchwork(el.ownerDocument);
+    if (!mixed.has(el)) return el.innerText ?? '';
+    cache.texts ??= new Map();
+    if (cache.texts.has(el)) return cache.texts.get(el);
+    const out = [];
+    let last = '\n'; // what a text follows: a collapsible space after white space is dropped
+    let breaks = 0; // line breaks due before the next text
+    let space = false; // a space due before the next text, unless the line ends first
+    const put = (t) => {
+      if (!t) return;
+      if (breaks && out.length) out.push('\n'.repeat(breaks));
+      else if (space) out.push(' ');
+      breaks = 0;
+      space = false;
+      out.push(t);
+      last = t[t.length - 1];
+    };
+    const endLine = () => { space = false; last = '\n'; };
+    const line = (n) => { endLine(); if (out.length) breaks = Math.max(breaks, n); };
+    const putText = (node, cs, foreign) => {
+      if (cs.visibility !== 'visible') return;
+      let t = node.data;
+      if (foreign && t.trim()) { // SVG: a <title> or <defs> has no box
+        const r = node.ownerDocument.createRange();
+        r.selectNodeContents(node);
+        if (!r.getClientRects().length) return;
+      }
+      const keep = cs.whiteSpaceCollapse;
+      if (keep === 'collapse' || keep === 'preserve-breaks') {
+        t = keep === 'collapse' ? t.replace(/[ \t\n\r\f]+/g, ' ') : t.replace(/[ \t\r\f]*\n[ \t\r\f]*/g, '\n').replace(/[ \t\r\f]+/g, ' ');
+        if (t[0] === ' ' && /[ \t\n]/.test(last)) t = t.slice(1);
+      }
+      const tail = (keep === 'collapse' || keep === 'preserve-breaks') && t.endsWith(' ');
+      if (tail) t = t.slice(0, -1);
+      const hide = cs.webkitTextSecurity;
+      if (hide && hide !== 'none') t = t.replace(/[^\n]/gu, '•');
+      else if (cs.textTransform.includes('uppercase')) t = t.toUpperCase();
+      else if (cs.textTransform.includes('lowercase')) t = t.toLowerCase();
+      else if (cs.textTransform.includes('capitalize')) t = t.replace(/(^|[^\p{L}\p{N}\p{M}'’])(\p{L})/gu, (m, a, b) => a + b.toUpperCase());
+      put(t);
+      if (tail) { space = true; last = ' '; }
+    };
+    const kids = (node, cs) => {
+      const foreign = node.innerText === undefined;
+      for (const k of flatKids(node)) {
+        if (k.nodeType === 3) putText(k, cs, foreign);
+        else if (k.nodeType === 1) walk(k);
+      }
+    };
+    const walk = (node) => {
+      const cs = getComputedStyle(node);
+      // Not rendered (hidden, a <noscript>, inside a canvas...): innerText would give all its text.
+      if (cs.display !== 'contents' && !node.checkVisibility()) return;
+      if (node.localName === 'br') { endLine(); put('\n'); return; }
+      const own = OWN_RULES.has(node.localName);
+      const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(cs.display);
+      // Boxes in a line that have lines of their own inside; what comes after one follows a box.
+      const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(cs.display));
+      // An inline element with elements inside is walked too: on its own, innerText drops the line
+      // breaks a block in it makes at its edges.
+      const whole = node.innerText !== undefined && (own || (!mixed.has(node) && (!inline || !node.childElementCount)));
+      const around = node.localName === 'p' ? 2 : inline && node.localName !== 'select' ? 0 : 1;
+      const row = cs.display === 'table-row';
+      if (around && !row) line(whole ? edge(node, false) : around);
+      if (box) {
+        if (space) { out.push(' '); space = false; }
+        last = '\n';
+      }
+      if (whole) put(node.innerText);
+      else if (cs.contentVisibility !== 'hidden') kids(node, cs);
+      if (box) { space = false; last = '\ufffc'; }
+      if (row && rowFollows(node)) { endLine(); put('\n'); }
+      if (cs.display === 'table-cell') {
+        let next = node.nextElementSibling;
+        while (next && getComputedStyle(next).display !== 'table-cell') next = next.nextElementSibling;
+        if (next) put('\t');
+      }
+      if (around && !row) line(whole ? edge(node, true) : around);
+    };
+    const cs = getComputedStyle(el);
+    if (inRendering(el) && cs.contentVisibility !== 'hidden') kids(el, cs);
+    const text = out.join('');
+    cache.texts.set(el, text);
+    return text;
+  }
+  /** textOf, or for an element without innerText (SVG) all the text in it. */
+  const textIn = (el) => textOf(el) || (el.innerText === undefined ? el.textContent || '' : '');
+  /** Does el show exactly this (normalised) text, with or without what is in shadow DOM? */
+  const shows = (el, text) => norm(el.innerText || '') === text || norm(textOf(el)) === text;
 
   // ---- roles and accessible names --------------------------------------------------------------
   const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
@@ -572,20 +740,21 @@ export function cctetherPageLib() {
     const root = el.getRootNode();
     return ids.split(/\s+/).map((id) => {
       const n = (root.getElementById ? root.getElementById(id) : null) || el.ownerDocument.getElementById(id);
-      return n ? norm(n.innerText || n.textContent) : '';
+      return n ? norm(textOf(n) || n.textContent) : '';
     }).filter(Boolean).join(' ');
   }
 
   function labelText(label, control) {
-    let t = label.innerText || label.textContent || '';
+    let t = textOf(label) || label.textContent || '';
     if (label.contains(control)) {
-      const own = control.innerText || '';
+      const own = textOf(control);
       if (own) t = t.replace(own, '');
     }
     return norm(t);
   }
 
-  function accName(el) {
+  /** The name of el; `own`: the text it shows, which names it if nothing before that does. */
+  function accName(el, own = textOf(el)) {
     const lb = el.getAttribute('aria-labelledby');
     if (lb) { const t = textOfIds(el, lb); if (t) return t; }
     const al = el.getAttribute('aria-label');
@@ -607,7 +776,7 @@ export function cctetherPageLib() {
     if (tag === 'img' || tag === 'area') return norm(el.alt || el.title || '');
     if (tag === 'iframe' || tag === 'frame') return norm(el.title || el.name || '');
     if (el.isContentEditable) return norm(el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder') || '');
-    let t = norm(el.innerText || '');
+    let t = norm(own);
     if (!t) { const img = el.querySelector('img[alt]'); if (img) t = norm(img.alt); }
     if (!t) { const st = el.querySelector('svg title'); if (st) t = norm(st.textContent); }
     if (!t) t = norm(el.getAttribute('title') || '');
@@ -619,7 +788,7 @@ export function cctetherPageLib() {
     if (raw == null) return '';
     if (/^\s*javascript:/i.test(raw)) return 'javascript:…';
     let u;
-    try { u = new URL(el.href, location.href); } catch { return clip(raw, 100); }
+    try { u = new URL(raw, el.baseURI); } catch { return clip(raw, 100); }
     if (u.origin === location.origin) return clip(u.pathname + u.search + u.hash, 100);
     return clip(u.href, 100);
   }
@@ -667,7 +836,7 @@ export function cctetherPageLib() {
     const ph = el.getAttribute('placeholder');
     if (ph) out.push(norm(ph));
     // Icon-only controls: the name comes from an image's alt, an SVG title, or a title.
-    if (!norm(el.textContent)) out.push(accName(el));
+    if (!norm(el.textContent)) out.push(accName(el, ''));
     return out.filter(Boolean);
   }
 
@@ -675,17 +844,21 @@ export function cctetherPageLib() {
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'head']);
 
   /**
-   * Visible elements whose text or name matches `text`, best first: [{ el, tier }] (see tierOf).
+   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot }] (see
+   * tierOf; viaSlot: a control inside a component that matches by the text a slot shows).
    * Without a selector: the innermost elements whose visible text holds it, each replaced by the
    * nearest link/button/option around it that has the same text; and interactive elements whose
-   * name (aria-label, alt, placeholder...) matches. Open shadow roots are searched too. With a
-   * selector: the visible elements matching it whose text or name matches.
+   * name (aria-label, alt, placeholder...) matches. Goes through the flat tree, so open shadow
+   * roots are searched too, and a control inside a component whose text comes through a slot is
+   * found (only by its whole text). With a selector: the visible elements matching it whose text
+   * or name matches.
    */
   function textMatches(text, selector, docs = null) {
     const needle = norm(text);
     if (!needle) return ERR('bad_args', '`text` is empty.');
     const low = needle.toLowerCase();
     const found = new Map(); // Element -> best tier, in the order found
+    const viaSlot = new Set();
     const add = (el, tier) => {
       if (tier < 0 || isRootEl(el)) return;
       const had = found.get(el);
@@ -700,34 +873,52 @@ export function cctetherPageLib() {
           if (++n > 5000) break;
           if (!rendered(el)) continue;
           add(el, tierOf(norm(el.innerText || ''), needle, low));
-          add(el, bestTier([accName(el), ...attrNames(el)].map((x) => tierOf(x, needle, low))));
+          add(el, tierOf(norm(textOf(el)), needle, low));
+          add(el, bestTier([accName(el), accName(el, el.innerText || ''), ...attrNames(el)].map((x) => tierOf(x, needle, low))));
         }
       }
     } else {
       // Cheap necessary condition first: rendered text is a rearrangement of the text content
       // (line breaks for <br> and blocks, CSS case changes), so compare without spaces and case.
       const sq = squash(needle);
-      // Returns true if el or something inside it was added.
+      // Returns whether el or something inside it was added: 2 if by exactly that text or name, 1
+      // if by one containing it, else 0.
       const walk = (el) => {
-        if (SKIP_TAGS.has(el.localName)) return false;
-        let inner = false;
-        for (const k of kidsOf(el)) if (walk(k)) inner = true;
-        let hit = false;
-        if (kindOf(el)) {
+        if (SKIP_TAGS.has(el.localName)) return 0;
+        let inner = 0;
+        for (const k of flatKids(el)) if (k.nodeType === 1) inner = Math.max(inner, walk(k));
+        let hit = 0;
+        const got = (t) => { hit = Math.max(hit, t < 2 ? 2 : 1); };
+        const kind = kindOf(el);
+        if (kind) {
           const t = bestTier(attrNames(el).map((x) => tierOf(x, needle, low)));
-          if (t >= 0 && rendered(el)) { add(el, t); hit = true; }
+          if (t >= 0 && rendered(el)) { add(el, t); got(t); }
         }
+        // Around shadow DOM, a part that only contains the text (an icon named "Save draft") does
+        // not keep the component from being found by exactly its text.
+        const mixed = patchwork(el.ownerDocument).has(el);
         // Only the innermost holder of the text. Big containers are skipped: text spread over
         // a whole section names nothing in particular (and reading it all is slow).
-        if (!inner) {
+        if (!inner || (mixed && inner < 2)) {
           const tc = el.textContent || '';
           if (tc.length <= 3000 && squash(tc).includes(sq) && rendered(el)) {
             const own = norm(el.innerText || '');
             const t = tierOf(own, needle, low);
-            if (t >= 0) { add(lift(el, own), t); hit = true; }
+            if (t >= 0 && !(inner && t === 2)) {
+              const up = lift(el, own);
+              add(up, t);
+              if (up.getRootNode() !== el.getRootNode()) viaSlot.add(up);
+              got(t);
+            }
           }
         }
-        return inner || hit;
+        // <x-button>Save</x-button> with <button><slot></slot></button> in its shadow root.
+        if (kind && mixed && inner < 2 && hit < 2) {
+          const own = textOf(el);
+          const t = own.length <= 3000 ? tierOf(norm(own), needle, low) : -1;
+          if ((t === 0 || t === 1) && rendered(el)) { add(el, t); viaSlot.add(el); got(t); }
+        }
+        return Math.max(inner, hit);
       };
       // The page first, then the frames cctether can reach.
       for (const d of docs || allDocs()) {
@@ -735,17 +926,19 @@ export function cctetherPageLib() {
         if (top) walk(top);
       }
     }
-    return [...found].map(([el, tier]) => ({ el, tier })).sort((a, b) => a.tier - b.tier);
+    return [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el) })).sort((a, b) => a.tier - b.tier);
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
   function lift(el, own) {
     if (kindOf(el) || (el.localName === 'label' && labelled(el))) return el;
-    let p = parentOf(el);
-    for (let i = 0; p && i < 6; i++, p = parentOf(p)) {
+    let p = flatParent(el);
+    // Six levels; those inside a component (its shadow tree, slots) don't count, up to 30.
+    for (let i = 0, j = 0; p && i < 6 && j < 30; j++, p = flatParent(p)) {
       if (isRootEl(p)) break;
-      if (norm(p.innerText || '') !== own) break;
+      if (!shows(p, own)) break;
       if (kindOf(p) || (p.localName === 'label' && labelled(p))) return p;
+      if (p.getRootNode() === p.ownerDocument) i++;
     }
     return el;
   }
@@ -764,6 +957,18 @@ export function cctetherPageLib() {
     });
   }
 
+  /**
+   * <x-button tabindex="0" aria-label="Save">Save</x-button> with a <button> in its shadow root:
+   * both match, and they are one thing: keep the button. Only a component and the
+   * single such control in its own shadow tree; any other box with that name (a component further
+   * out too) may do something else, so both are kept.
+   */
+  function oneOfNested(ms) {
+    const inner = ms.filter((m) => m.viaSlot).map((m) => m.el);
+    if (!inner.length) return ms;
+    return ms.filter((m) => m.viaSlot || !m.el.shadowRoot || inner.filter((el) => el.getRootNode() === m.el.shadowRoot).length !== 1);
+  }
+
   /** A line about a candidate element, with where it is, for "which one?" lists. */
   function candidate(el, tier) {
     const r = topRect(el);
@@ -771,10 +976,10 @@ export function cctetherPageLib() {
     const w = where(el);
     if (w) s += ` ${w}`;
     // Some context to tell look-alikes apart, e.g. the table row an "Edit" button is in.
-    const own = norm(el.innerText || accName(el));
+    const own = norm(textOf(el) || accName(el));
     for (let p = parentOf(el), i = 0; p && i < 4; p = parentOf(p), i++) {
       if (p === el.ownerDocument.body) break;
-      const t = norm(p.innerText || '');
+      const t = norm(textOf(p));
       if (t.length > own.length + 2) { s += ` in ${tagDesc(p)} ${JSON.stringify(clip(t, 70))}`; break; }
     }
     if (tier === 2) s += ' (contains it)';
@@ -802,8 +1007,8 @@ export function cctetherPageLib() {
       const places = docs.has(document) ? `the page and ${docs.size - 1} of its frames (iframes)` : `${docs.size} frames (iframes)`;
       return ERR('ambiguous', `Elements${scope} in ${places} have the text ${want}, so cctether did not pick one. Pass the ref of the right one:`, candidates(exact));
     }
-    let pick = oneOfLabelled(all.filter((m) => m.tier === 0));
-    if (!pick.length) pick = oneOfLabelled(all.filter((m) => m.tier === 1));
+    let pick = oneOfNested(oneOfLabelled(all.filter((m) => m.tier === 0)));
+    if (!pick.length) pick = oneOfNested(oneOfLabelled(all.filter((m) => m.tier === 1)));
     // A page title and a button often say the same ("Create snapshot"): when exactly one of the
     // exact matches is a link, button, option... that is the one meant.
     if (pick.length > 1) {
@@ -839,7 +1044,7 @@ export function cctetherPageLib() {
     const tag = el.localName;
     if (kind === 'combobox' && tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
       // What it displays, which may be a placeholder: hence "shows", not "=".
-      const shown = norm(el.innerText || '');
+      const shown = norm(textOf(el));
       if (shown && shown !== norm(name)) parts.push(`shows ${JSON.stringify(clip(shown, 80))}`);
     }
     if (tag === 'input' && kind === 'textbox' && el.type !== 'text') parts.push(`type=${el.type}`);
@@ -895,7 +1100,7 @@ export function cctetherPageLib() {
   function readText(o) {
     const root = rootOf(o.selector);
     if (root.__error) return root;
-    let text = tidy(root.innerText ?? root.textContent ?? '');
+    let text = tidy(textIn(root));
     // Then each frame inside it, in order: its text, or why it can't be read.
     const parts = [];
     let n = 0;
@@ -905,7 +1110,7 @@ export function cctetherPageLib() {
       if (f.doc) {
         n++;
         const body = f.doc.body || f.doc.documentElement;
-        parts.push(`── ${frameLine(f.el)} ──\n${tidy(body.innerText ?? body.textContent ?? '') || '(no visible text)'}`);
+        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || '(no visible text)'}`);
       } else {
         blind++;
         const { open } = frameSrc(f.el);
@@ -935,16 +1140,22 @@ export function cctetherPageLib() {
     return lab.control && lab.control !== lab ? lab.control : null;
   }
 
+  /** The elements inside node, in document order; if there is shadow DOM in it, as rendered. */
+  function* allInside(node) {
+    if (!patchwork(node.ownerDocument).has(node)) { yield* node.querySelectorAll('*'); return; }
+    for (const k of flatKids(node)) if (k.nodeType === 1) { yield k; yield* allInside(k); }
+  }
+
   /**
    * The only interactive element inside `node`, if there is exactly one and it has node's text:
    * then a wrapper that is listed only for its pointer cursor or onclick adds nothing.
    */
   function soleControl(node) {
-    const text = norm(node.innerText || '');
+    const text = norm(textOf(node));
     if (!text || text.length > 200) return null;
     let found = null;
     let n = 0;
-    for (const d of node.querySelectorAll('*')) {
+    for (const d of allInside(node)) {
       if (++n > 300) return null;
       if (kindOf(d) && rendered(d)) {
         if (found) return null;
@@ -952,7 +1163,7 @@ export function cctetherPageLib() {
       }
     }
     if (!found) return null;
-    return norm(found.innerText || '') === text || accName(found) === text ? found : null;
+    return shows(found, text) || accName(found) === text ? found : null;
   }
 
   function isDialog(el) {
@@ -981,7 +1192,7 @@ export function cctetherPageLib() {
     const items = []; // { el, kind, at }
     const represented = new WeakSet(); // controls a <label> stands in for
     const reachableLabel = (c) => [...(c.labels || [])].some((l) => rendered(l) && composedContains(root, l));
-    // Iterative DFS in document order, piercing open shadow roots. `inside` = an ancestor is
+    // Iterative DFS in the order rendered, open shadow roots included. `inside` = an ancestor is
     // already listed (then cursor:pointer alone doesn't make a descendant interesting).
     const stack = [[root, false]];
     let entered = 0;
@@ -1012,7 +1223,8 @@ export function cctetherPageLib() {
           let heuristic = kind === 'clickable' || kind === 'focusable';
           if (!kind && !inside && !isRootEl(node)) {
             const cs = getComputedStyle(node);
-            if (cs.cursor === 'pointer' && (!node.parentElement || getComputedStyle(node.parentElement).cursor !== 'pointer')) {
+            const up = flatParent(node);
+            if (cs.cursor === 'pointer' && (!up || getComputedStyle(up).cursor !== 'pointer')) {
               kind = 'clickable';
               heuristic = true;
             }
@@ -1026,8 +1238,8 @@ export function cctetherPageLib() {
         }
         if (node.localName === 'select' || node.localName === 'iframe') continue;
       }
-      const kids = kidsOf(node);
-      for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], inside || listed]);
+      const kids = flatKids(node);
+      for (let i = kids.length - 1; i >= 0; i--) if (kids[i].nodeType === 1) stack.push([kids[i], inside || listed]);
     }
     // Without a selector: open dialogs first, then the main content, then the rest, navigation
     // last, so that a long sidebar doesn't push the content out of the first page of output.
@@ -1110,7 +1322,9 @@ export function cctetherPageLib() {
     }
     // Frames' documents are not in it: say so (a selector naming the frame shows its HTML).
     const inner = frames().filter((f) => f.doc && composedContains(root, f.el)).length;
-    return { title: document.title, url: location.href, html: clone.outerHTML, scripts, styles, attrs, frames: inner };
+    // Nor are shadow trees.
+    const shadows = [root, ...root.querySelectorAll('*')].filter((e) => e.shadowRoot).length;
+    return { title: document.title, url: location.href, html: clone.outerHTML, scripts, styles, attrs, frames: inner, shadows };
   }
 
   // ---- find ------------------------------------------------------------------------------------
@@ -1153,7 +1367,7 @@ export function cctetherPageLib() {
       const vis = rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden';
       let text = '';
       if (el.localName !== 'select' && el.localName !== 'input' && el.localName !== 'textarea') {
-        text = clip(norm(el.innerText ?? el.textContent ?? ''), 100);
+        text = clip(norm(textIn(el)), 100);
       }
       let tag = el.localName;
       if (el.id) tag += `#${clip(el.id, 40)}`;
@@ -1169,6 +1383,58 @@ export function cctetherPageLib() {
   }
 
   // ---- pointer targets -------------------------------------------------------------------------
+  /** May a ::before or ::after of el lie over it at (x, y), in its document's viewport? */
+  function drawnOver(el, x, y) {
+    const r = el.getBoundingClientRect();
+    return ['::before', '::after'].some((pseudo) => {
+      const cs = getComputedStyle(el, pseudo);
+      if (cs.content === 'none' || cs.display === 'none' || cs.pointerEvents === 'none' || !/absolute|fixed/.test(cs.position) || Number(cs.zIndex) < 0) return false;
+      const px = (...names) => names.reduce((sum, name) => sum + parseFloat(cs[name]), 0);
+      const left = r.left + el.clientLeft + px('left', 'marginLeft');
+      const top = r.top + el.clientTop + px('top', 'marginTop');
+      const w = px('width', 'paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth');
+      const h = px('height', 'paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth');
+      // Where it is can't be told: it may be.
+      if (cs.position === 'fixed' || getComputedStyle(el).position === 'static' || !Number.isFinite(left + top + w + h)
+        || [cs.transform, cs.translate, cs.scale, cs.rotate].some((v) => v && v !== 'none') || transformed(el)) return true;
+      return x >= left && x <= left + w && y >= top && y <= top + h;
+    });
+  }
+
+  /**
+   * Does a press at viewport point (x, y), where `hit` is on top, land in el? Also when el is
+   * inside a component and what is on top is shown in it by a <slot>, unless that is (or is in) a
+   * control of its own, or a blank layer over it (which may be one, by a listener).
+   */
+  function landsIn(el, hit, x, y) {
+    if (!hit) return false;
+    if (hit === el || composedContains(el, hit)) return true;
+    const shownIn = (n) => {
+      for (let i = 0; n && i < 5000; n = n.assignedSlot || upNode(n), i++) {
+        if (n === el) return true;
+        if (n.nodeType !== 1) continue;
+        if (kindOf(n) || n.localName === 'label') return false;
+        if (/absolute|fixed/.test(getComputedStyle(n).position) && !norm(textOf(n))) return false;
+      }
+      return false;
+    };
+    if (shownIn(hit)) return true;
+    // Bare text in a slot: the element on top is then the component the text was given to.
+    if (!hit.shadowRoot || !composedContains(hit, el)) return false;
+    // (Or something the component draws over itself.)
+    const o = docOffset(hit.ownerDocument);
+    if (drawnOver(hit, x - o.x, y - o.y)) return false;
+    const range = hit.ownerDocument.createRange();
+    for (const t of hit.childNodes) {
+      if (t.nodeType !== 3 || !t.assignedSlot || !shownIn(t.assignedSlot)) continue;
+      range.selectNodeContents(t);
+      for (const r of range.getClientRects()) {
+        if (x - o.x >= r.left && x - o.x <= r.right && y - o.y >= r.top && y - o.y <= r.bottom) return true;
+      }
+    }
+    return false;
+  }
+
   /** Scroll the element into view and pick the point a user would click. */
   function point(o) {
     const el = resolve(o);
@@ -1208,7 +1474,7 @@ export function cctetherPageLib() {
     const y = (box.top + box.bottom) / 2;
     const hit = deepElementFromPoint(x, y);
     let covered = null;
-    if (hit && hit !== el && !composedContains(el, hit)) {
+    if (hit && !landsIn(el, hit, x, y)) {
       const viaLabel = el.labels && [...el.labels].some((l) => composedContains(l, hit));
       if (!viaLabel) covered = shortDesc(hit) + inFrame(hit);
     } else if (!hit && framed) covered = 'nothing that cctether can see';
@@ -1227,7 +1493,7 @@ export function cctetherPageLib() {
     if (p.desc !== o.desc) return { why: `it changed (now ${p.desc})` };
     if (Math.abs(p.x - o.x) > 2 || Math.abs(p.y - o.y) > 2) return { why: 'it moved' };
     const hit = deepElementFromPoint(o.x, o.y);
-    const onIt = !!hit && (hit === el || composedContains(el, hit) || (!!el.labels && [...el.labels].some((l) => composedContains(l, hit))));
+    const onIt = !!hit && (landsIn(el, hit, o.x, o.y) || (!!el.labels && [...el.labels].some((l) => composedContains(l, hit))));
     if (!onIt) return { why: `${hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see'} came on top of it` };
     return { why: null };
   }
@@ -1688,7 +1954,7 @@ export function cctetherPageLib() {
     return out;
   }
 
-  const optionLabel = (el) => norm(el.innerText || '') || norm(el.getAttribute('aria-label') || '');
+  const optionLabel = (el) => norm(textOf(el)) || norm(el.getAttribute('aria-label') || '');
   const isOn = (el) => el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true';
 
   /**
@@ -1701,11 +1967,11 @@ export function cctetherPageLib() {
     if (roleOf(el) === 'listbox') return optionsIn(el, []).filter(isOn).map(optionLabel).join(', ');
     if (el.localName === 'input' || el.localName === 'textarea') return norm(el.value);
     const isList = (n) => n.nodeType === 1 && (OPTION_ROLES.has(roleOf(n)) || ['listbox', 'menu', 'tree', 'dialog'].includes(roleOf(n)));
-    if (!el.querySelector('[role]') || ![...el.querySelectorAll('[role]')].some(isList)) return norm(el.innerText || '');
+    if (!el.querySelector('[role]') || ![...el.querySelectorAll('[role]')].some(isList)) return norm(textOf(el));
     const text = (n) => {
       if (n.nodeType === 3) return n.data;
       if (n.nodeType !== 1 || isList(n) || !rendered(n)) return '';
-      if (![...n.querySelectorAll('[role]')].some(isList)) return ` ${n.innerText || ''} `;
+      if (![...n.querySelectorAll('[role]')].some(isList)) return ` ${textOf(n)} `;
       return [...n.childNodes].map(text).join(' ');
     };
     return norm([...el.childNodes].map(text).join(' '));
@@ -1813,7 +2079,7 @@ export function cctetherPageLib() {
     const same = !!opt && opt.ref === o.opt.ref && (opt.value ?? null) === (o.opt.value ?? null) && opt.label === o.opt.label && !opt.disabled;
     const el = refEl(o.opt.ref);
     const hit = deepElementFromPoint(o.x, o.y);
-    const onTop = !!el && !!hit && (hit === el || composedContains(el, hit));
+    const onTop = !!el && landsIn(el, hit, o.x, o.y);
     return { same, now: opt || null, selected: !!opt?.selected, multi: !!r.multi, onTop, hit: hit ? shortDesc(hit) : 'nothing' };
   }
 
@@ -1830,7 +2096,7 @@ export function cctetherPageLib() {
     let covered = false;
     if (x >= 0 && y >= 0 && x < vw() && y < vh()) {
       const hit = deepElementFromPoint(x, y);
-      covered = !!hit && !composedContains(d, hit) && !composedContains(hit, d);
+      covered = !!hit && !landsIn(d, hit, x, y) && !composedContains(hit, d);
     }
     return { shown: shownValue(d), expanded: d.getAttribute('aria-expanded') === 'true', covered };
   }
@@ -2042,7 +2308,7 @@ export function cctetherPageLib() {
         if (list.__error) return list;
         for (const el of list) {
           // Visible text only: a hidden "Ready" inside a visible box doesn't count.
-          if (rendered(el) && (!o.text || (el.innerText || '').includes(o.text))) {
+          if (rendered(el) && (!o.text || textOf(el).includes(o.text))) {
             found = true;
             desc = `[${ref(el)}] ${labelIn(el)}`;
             break outer;
@@ -2052,7 +2318,7 @@ export function cctetherPageLib() {
     } else {
       let where = null;
       for (const d of allDocs()) {
-        if ((d.body ? d.body.innerText : d.documentElement.textContent || '').includes(o.text)) { found = true; where = d; break; }
+        if ((d.body ? textOf(d.body) : d.documentElement.textContent || '').includes(o.text)) { found = true; where = d; break; }
       }
       // Located in the document the text was found in, not wherever something else matches.
       if (found && o.locate) {
@@ -2192,7 +2458,7 @@ export function cctetherPageLib() {
     if (el.disabled) bits.push('disabled');
     if (el.webkitdirectory) bits.push('folders');
     bits.push(rendered(el) ? 'visible' : 'hidden');
-    const lab = el.labels && [...el.labels].map((l) => norm(l.innerText || '')).find(Boolean);
+    const lab = el.labels && [...el.labels].map((l) => norm(textOf(l))).find(Boolean);
     if (lab) bits.push(`label ${JSON.stringify(clip(lab, 60))}`);
     return `[${ref(el)}] ${labelIn(el)}: ${bits.join(', ')}`;
   }

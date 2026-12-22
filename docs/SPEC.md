@@ -581,6 +581,29 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 服务端单元测试（`server/test/logins.test.js`、`server/test/mcp.test.js`）：各种 scheme、`//` 开头、IPv6、端口、多个 `@`、空用户名、只有用户名、`:\/\/`、原始头里的特殊字符、路径和查询里的 `@`、邮箱、中文和全角标点、JSON、单引号的误伤、截短处的 `…`、200 万字截断的边界、换完变长、错误信息（含 `bad_args` 的版本说明）、gateway 的 4000 字、上传结果、文字和图片混合、再过一遍不变；用户名和密码用不同的假秘密分别断言不出现，主机、端口、路径、查询、行号照样在；恶意长输入限时。
   - 端到端（`test/e2e/fullstack.test.mjs`，经 `cctether mcp` 走真服务）：用带账号密码的网址打开测试页（页面里有相对地址的图片、XHR、报错、WebSocket、302 到带账号密码的绝对地址、`//` 地址和带特殊字符的地址），`open_tab`、`list_tabs`、`navigate`、`network_requests`（列表和详情，含 `Location`）、`console_messages`（报错堆栈）、`evaluate('document.URL')` 的结果里都没有用户名和密码，有标记，主机和路径照样在。
 
+**读进 shadow DOM**（2026-12-22 定，0.10.2，实验在 §11 第 22 条）：
+- **起因**：另一个项目的 Claude 读 linen.ai 的评测页，两次 `read_page` 都说「no visible text」，截图里内容却是全的。整页都在开放的 shadow DOM 里（网页组件的写法，一个组件自带一棵外面看不见的元素树），而 cctether 取文字用的是浏览器的 `innerText`，它只读元素自己的子元素，不进 shadow DOM。同一个原因还造成：`wait_for` 等屏幕上明明有的文字一直等到超时；可交互清单里很多组件按钮没有名字（`<x-button>Save</x-button>` 这种，文字写在外面、经 `<slot>` 插进里面的 `<button>`，里面那个按钮的 `innerText` 是空的）。
+- **做法：页面库里加一个 `textOf(元素)`，读「画出来的那棵树」的文字**（组件换成它的 shadow DOM，`<slot>` 换成插进去的内容，一层层走，不跳过中间转发的 `<slot>`）：
+  - 元素里面（算上 shadow DOM）没有开放的 shadow root，也没有 shadow DOM 里的 `<slot>`：照旧用原生 `innerText`。普通网页的结果一个字都不变。哪些元素里面有，每次调用扫一遍页面记下来，只在这次调用里用（已有的元素随时可能加上 shadow root，不能记到下一次）。
+  - 有的：自己拼。拼到不含组件的块级子元素就又交给原生 `innerText`；行内元素里面还有元素的接着往下走（交给原生会丢掉里面的块前后的换行，两段字粘在一起）。
+  - **交给原生之前先用 `checkVisibility()` 问这个元素画没画**（GPT 指出，对比测试也撞上了）：没画出来的元素，原生会把里面全部的字都给出来。`<noscript>` 的计算样式看不出它没画，维基百科上就带出了里面的 HTML 源码。
+  - 规则照 `innerText` 的标准和 Chrome 的实际行为：`visibility: hidden` 的只跳过它自己的字、里面又显示出来的照给，`content-visibility: hidden` 的不要，关着的 `<details>` 只留标题，没插进任何 `<slot>` 的外层内容不要，`<slot>` 有没有分到内容在过滤隐藏内容之前判断（分到的是隐藏的，也不显示备用内容）；块级元素前后换行、`<p>` 前后空一行、表格单元格之间用制表符，空白按 `white-space` 合并，`text-transform` 照做，用 `-webkit-text-security` 遮成圆点的照样给圆点。SVG 里的 `<title>`、`<defs>` 没有矩形，不要。
+  - 和原生的差别只在空白：CSS 伪元素画出来的东西后面，原生可能多一个行首空格；下拉框前后可能少一个空行。
+- **用在哪**：`read_page` 文字模式（页面和 iframe）、`wait_for` 等文字、元素的名字（可交互清单、结果里怎么称呼元素、`find` 列出的文字）、自定义下拉框选项和已选值的文字。`<label>`、`aria-labelledby` 指的元素照旧可以是隐藏的（ARIA 允许）。
+- **按文字找元素**（`find`、`click` 等的 `text`）：
+  - 找的顺序改成照画出来的那棵树走，「最里面那个含这段文字的元素」才判断得对；文字相同时往外找按钮、链接也照这棵树找，`<x-button><span>Save</span></x-button>` 找到的是里面真正的 `<button>`（组件里面的层数不算在六层以内）。
+  - 靠插进来的文字得名的控件，只有完全相同才算匹配，并且里面没有别的元素完全相同时才算，免得「可聚焦的外壳 + 里面唯一的按钮」变成两个匹配、反而不敢点。
+  - 组件自己就匹配（比如 `<x-button tabindex="0" aria-label="Save">`），它的 shadow DOM 里正好有一个按钮因为插进来的文字也匹配：是同一个东西，选里面的按钮（GPT 指出，不然原来能点的变成不明确）。有两个以上这样的按钮，或者匹配的外层不是组件自己（比如外面另有一个 `role="button"` 的盒子）：不猜，列出候选（GPT 复审和核验指出，外层可能是另一个操作，正中间也可能是别的按钮）。`find` 都列。
+  - 原来按原生文字、`title`、`alt` 能匹配的照旧能匹配。两个真正不同的按钮文字一样，照旧不点、列出候选，哪怕其中一个是这次才看得见的：宁可不明确，也不点错。
+- **点击前「上面是不是它」的检查认得 `<slot>`**（GPT 指出，测试也撞上了）：按里面的 `<button>` 时，最上面的是插进来的 `<span>`，或者（插的是裸文字时）是外面的组件本身，原来会当成被挡住。改成：最上面的元素画在它里面，就算点得到；最上面是组件本身的，要求那个点正好在插进它里面的那段字上。不放行的（GPT 复审和核验指出）：插进来的东西自己就是控件或 `<label>`；插进来的是盖在上面的空白浮层（绝对或固定定位、没有文字，可能用脚本接了点击）；组件自己用 `::before`/`::after` 画的东西盖住了那个点。别的东西挡着照旧拒绝。
+- **可交互清单**也照画出来的树走；只因为鼠标是手形、`onclick`、`tabindex` 才列出来的外壳，里面（算上 shadow DOM）只有一个文字相同的控件时不列，和普通网页里的规则一样（点里面的控件，外壳照样收得到）。顺带修好 SVG 里的链接地址显示成 `[object SVGAnimatedString]`（linen.ai 的图表上就是）。
+- **不做的**：
+  - 封闭的 shadow DOM（`mode: "closed"`）读不了，cctether 用的隔离环境里没有能进去的接口。页面一个字都没读到时，结果里说明可能的原因（画在图片或 canvas 里、在封闭的 shadow DOM 里），让 Claude 照截图来（这句对普通的空白页也会出现）。
+  - CSS 选择器照旧不进 shadow DOM。html 模式给的还是元素自己的 HTML，里面有 shadow DOM 时说明有几处没包括、怎么看。
+- **测试**（`test/e2e/tools.test.mjs` 里「shadow DOM: …」四条）：
+  - `shadow.html` 整页都在 shadow DOM 里，覆盖嵌套组件、命名插槽换顺序、多层转发、备用内容、没插进去的内容、各种隐藏（要求结果里不出现带 GONE 的字）、表格、空白、大小写、圆点；按文字和按编号点击真的点到、只点到一次；同名的不猜；被挡住的不点；晚到的文字 `wait_for` 等得到；选项文字靠插槽的下拉框选得上。
+  - `plain.html` 不含组件：先读一遍（走的是原生 `innerText`），再给页面里的元素加上只有一个 `<slot>` 的 shadow DOM（画面不变），全部加、只加外层、只加最里层、隔两个加一个，读出来的文字和清单都要和原来一样。
+
 | 工具 | 做什么 |
 |---|---|
 | list_tabs | 列出 cctether 组里的标签页（id、标题、网址、是不是当前页、静音了没有、在不在出声），附上连接信息（浏览器版本、插件版本） |
@@ -935,6 +958,14 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
     - 用 `Page.navigate`、`chrome.tabs.update`、页面里给 `location.href` 赋值打开 `http://tu:tp@127.0.0.1:端口/top`，都照常打开（服务器没回 401，Chrome 也没发 Authorization）。之后带着 `tu:tp@` 的有：`chrome.tabs.get` 的 `url`、`Page.getNavigationHistory`、`Page.getFrameTree`、`Page.frameNavigated`、`document.URL`、`document.baseURI`、这个页面里相对地址的子请求（`/img.png` 记成 `http://tu:tp@…/img.png`）、`Runtime.consoleAPICalled` 和 `Log.entryAdded` 的 `url`、`Runtime.exceptionThrown` 的 `url` 和堆栈文字（`at http://tu:tp@…/top:1:94`）。`location.href` 不带，服务器收到的 Referer 也不带。
     - 页面里：XHR 用 `open(…, user, password)` 或网址里带账号密码，请求网址都带；`fetch` 带账号密码的网址直接报错；`<img>`、`<iframe>` 明写账号密码的被拦（控制台提示 Subresource requests whose URLs contain embedded credentials are blocked），但请求事件里的网址仍带；`new WebSocket('ws://wu:wp@…')` 能连上，`webSocketCreated` 的网址和握手的 `requestHeadersText` 都带；服务器 302 到 `http://ru:rp@…/after`，XHR 跟着跳，`Location` 头和下一跳网址都带；`history.pushState` 换成别的账号密码被拒；`window.open` 被拦，但 `Page.windowOpen` 的网址带。
 
+22. **`innerText` 和 shadow DOM**（2026-12-22，Chrome for Testing 156 无界面；脚本在 `/tmp` 下，没进仓库）：
+    - linen.ai/evals：`<body>` 里只有两个组件，全在开放的 shadow DOM 里（22 个 shadow root），`document.body.innerText` 长度是 0。改完以后读出来的分数、价格、图表标签和整页截图逐项对得上。
+    - 元素没画出来时，直接取它的 `innerText` 得到的是 `textContent`（`display: none`、没插进 `<slot>` 的、`<noscript>`）。`<noscript>` 的 `getComputedStyle().display` 是 `inline`，`checkVisibility()` 才说得准。`content-visibility: hidden` 的里面取出来是空的，但 `Range.getClientRects()` 仍有矩形，关着的 `<details>` 里的裸文字也是，所以矩形不能当「看得见」用。
+    - 插进 `<slot>` 的裸文字上，`elementFromPoint` 给的是外面的组件，进到它的 shadow root 里再问，给的还是它。
+    - `Page.createIsolatedWorld` 建的隔离环境里没有 `chrome.dom`，进不了封闭的 shadow root。
+    - 真实网页对比（英文维基、中文维基、Hacker News、GOV.UK、Node 文档、W3C 的 css-text）：给页面里两百到三千个元素加上只有 `<slot>` 的 shadow DOM，前后文字除空白外相同（中文维基自己会变），清单相同。旧版和新版插件在不含 shadow DOM 的 9 个页面上，`read_page` 三种方式、`find`、`wait_for`、`click` 的结果逐字相同；`wait_for` 每查一次，在很大的页面上多花 2–8 毫秒。
+    - **顺带发现、没改的**：`content-visibility: auto`（浏览器先不画屏幕外的内容）的部分在屏幕外时，`innerText` 是空的，`read_page` 读不到，也不提示。记在 HANDOFF 第二节。
+
 ## 12. 以后再说的，和不做的
 
 - **还没做，以后可以考虑**：录 GIF、下载、书签和历史、多个浏览器同时连、每个 Claude 会话各用一个标签组、Firefox 和 Safari；真正的手机模拟（触摸、UA、手机的视口规则）；别的媒体模拟（减少动画、打印样式）。候选清单和建议的先后在 HANDOFF 第二节，都要主人同意了才做。
@@ -1106,3 +1137,7 @@ cctether 由一个浏览器插件和一个常驻服务组成，常驻服务跑�
   - 做完后 GPT 复审提了 2 条，都改了：① `Location: http:///user:pw@host`、`///user:pw@host`（多一个斜杠）抓不到，网址解析器会跳过多余的斜杠；顺带补了反斜杠（http 网址里等同于斜杠）和 `https:user@host`（不带斜杠）；② 错误信息没限长，服务端自己的错误会把未知参数名原样写进去，换完能变长好几倍（35 万字的请求出了 210 万字）：错误也「先截、再换、再截」，未知参数名最多回显 100 字。改的时候发现两个连带问题，也改了：不带斜杠的 `https:` 能出现在一段中间，连着的 `http:http:…` 让扫描变成平方级（限时测试卡住了），改成每段整段拿下不再重扫；整段拿下以后，一段末尾的 `:` 会吃掉下一个网址的开头（`http://x:https://u:pw@h` 会漏），改成紧跟斜杠的 `:` 不算进这一段。端到端加了 `http:///` 和反斜杠两种重定向。
   - 核验一轮确认这些修好了，「整段拿下不会漏」的推理成立，没有新的泄漏和平方级输入；指出一处新的轻微误伤（第一层目录带 `@` 的路径），记进已知误伤和测试。
   - Gemini 独立审了改后的版本，确认出口都经过处理、截短不会留下半截、扫描是线性的、内存有上限；指出一处：`Location` 原始头里网址中间夹着 Tab（`http://<Tab>user:pw@host`），解析时 Tab 被忽略，插件却把它显示成 `?`，规则在这里断开。没改代码，把「不保证」的范围写准（理由见上面「承诺的范围」）。它另外指出膨胀最多约 8 倍（不是 6 倍），改了。
+- v0.30（2026-12-22）：`read_page` 文字模式、`wait_for`、元素的名字、按文字找元素能读开放的 shadow DOM 里的文字和经 `<slot>` 插进组件的文字（§5.2「读进 shadow DOM」，实验见 §11 第 22 条）。起因是另一个项目的 Claude 的反馈：linen.ai 的评测页读出来是「no visible text」。版本 0.10.2，插件改了，商店要传新包。
+  - 方案先给 GPT 挑了刺，8 条「必须改」。采纳的：没画出来的不交给原生、插槽一层层走、拼接要处理块边界和空白、匹配分「完全相同」和「只是包含」、外壳和里面的按钮同名时不变成不明确、点击前的遮挡检查要认得 `<slot>`、名字和匹配来源分开、扫描结果只在一次调用里用。没采纳的一条：它建议清单去重只限手形外壳，这里和普通网页里原有的规则保持一致。它指出的「普通空白页的结果也会多一句说明」属实，写明了。
+  - 做完后 GPT 复审提了 5 条，都改了：① 遮罩文字结尾带空格时漏出明文；② 同名的外层盒子把里面几个独立的按钮都去掉、点到正中间别的按钮；③ 插进来的链接盖在按钮上也放行；④ 普通网页里 SVG 的隐藏文字开始参与命名和匹配；⑤ 带选择器时按 `title` 匹配失效。
+  - 核验三轮，又指出并改了：外层盒子和里面的按钮可能是两个操作（只有组件自己和它自己 shadow DOM 里的按钮才算一个）；用脚本接点击的空白浮层；组件自己画的装饰小点没盖住也拒绝；有缩放时遮挡算小了（组件自己、外层、插槽外面那层）。一直没改的一处：插进来的绝对定位元素有文字时仍放行，它是按钮文字的一部分（浮动标签）。

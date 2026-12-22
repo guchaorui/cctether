@@ -2385,6 +2385,155 @@ const centreOf = (text) => {
   return { x: x + w / 2, y: y + h / 2 };
 };
 
+// ---- shadow DOM (SPEC §5.2, 0.10.2) -------------------------------------------------------------
+
+const content = (r) => r.text.match(/<untrusted-page-content>\n([\s\S]*)\n<\/untrusted-page-content>/)[1];
+const pageText = async (tab, args = {}) => content(await ok('read_page', { tab, ...args })).replace(/^Title: .*\nURL: .*\n(?:The text of .*\n)?\n/, '');
+
+test('shadow DOM: read_page reads what is shown, in the order shown, and nothing hidden', async () => {
+  const tab = await openShared('/pages/shadow.html');
+  const t = await pageText(tab);
+  assert.equal(t, `Model evals 2026
+
+First paragraph, wrapped.
+
+Second
+line two
+
+LOUD
+Two Words
+Block one
+Block two
+after the link
+Given title: Given body Fallback foot
+a1\ta2
+b1\tb2
+keep
+  this
+Axis
+shown again
+Closed summary
+••••••••••• ••••••••••••••••• •••••••••••••
+beside a slot
+A-B FORWARDED! nothing given shown nothing to show
+Save Create
+Create
+Only action
+Berlin×
+Your name Delete row Remove Archive Archive
+ConfirmDeleteConfirm
+Publish
+Send now
+Keep
+Store Covered Bin
+Point
+Red
+
+── frame "inner" → inline content (srcdoc) (300×60) ──
+Frame text`);
+  // One component by selector; a host given by selector in html mode says what is missing.
+  assert.match((await ok('read_page', { tab, selector: 'x-page' })).text, /\nSelector: x-page\n[^\n]*\n\nModel evals 2026\n/);
+  const h = await ok('read_page', { tab, mode: 'html', selector: 'x-page' });
+  assert.match(h.text, /The shadow DOM of 1 element in it is not included: mode "text" and "interactive" read it/);
+  // Nothing to read (a closed shadow root): says so, and why that may be.
+  await pageEval(tab, `(() => { document.body.innerHTML = '<x-c></x-c>'; document.querySelector('x-c').attachShadow({ mode: 'closed' }).innerHTML = 'secret'; return 1; })()`);
+  assert.match(await pageText(tab), /^\(no visible text\. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root/);
+  await ok('close_tab', { tab });
+});
+
+test('shadow DOM: controls get the names slots give them, once; clicks by text and ref reach the inner button', async () => {
+  const tab = await openShared('/pages/shadow.html');
+  const list = (await ok('read_page', { tab, mode: 'interactive' })).text;
+  const names = list.split('\n').filter((l) => /^\[\d+\]/.test(l)).map((l) => l.replace(/^\[\d+\] /, '').replace(/ [↑↓←→]$/, ''));
+  for (const n of ['button "Save"', 'button "Create"', 'button "Only action"', 'button "Remove"', 'link → /pages/plain.html?svg', 'textbox "Your name"']) {
+    assert.equal(names.filter((x) => x === n).length, 1, `${n} once in:\n${list}`);
+  }
+  assert.ok(!names.some((n) => /^(button|clickable|focusable|link)$/.test(n)), `a control without a name in:\n${list}`);
+  const did = () => pageEval(tab, 'window.did.splice(0).join()');
+  // Text given to a slot bare, and in an element; a heading says the same; a focusable box around it.
+  for (const [text, what, desc] of [['Save', 'save', 'button "Save"'], ['Create', 'create', 'button "Create"'], ['Only action', 'only', 'button "Only action"'],
+    ['Berlin', 'chip', 'x-chip'], ['Delete row', 'row', 'button "Delete row"'], ['Remove', 'old', 'button "Remove"'], ['Discard', 'old', 'button "Remove"']]) {
+    const c = await ok('click', { tab, text });
+    assert.ok(c.text.startsWith(`Clicked ${desc}`), `${text}: ${c.text}`);
+    assert.equal(await did(), what, text);
+  }
+  await ok('click', { tab, ref: refOf(list, /button "Save"/) });
+  assert.equal(await did(), 'save');
+  // Two different buttons: not guessed.
+  await fails('click', { tab, text: 'Archive' }, 'ambiguous');
+  assert.equal(await did(), '');
+  const part = await fails('click', { tab, text: 'Sav' }, 'no_element');
+  assert.match(part.message, /one contains it/);
+  // The same in a box with that name: not the box, whose middle is another button.
+  await fails('click', { tab, text: 'Confirm' }, 'ambiguous');
+  // A link of its own given to a slot over the button, or something the component draws over it.
+  assert.match((await fails('click', { tab, text: 'Publish' }, 'no_element')).message, /is on top of button "Publish"/);
+  await fails('click', { tab, text: 'Send now' }, 'no_element');
+  await fails('click', { tab, text: 'Covered' }, 'no_element');
+  // A box around the component, not the component itself, may do something else.
+  await fails('click', { tab, text: 'Keep' }, 'ambiguous');
+  await fails('click', { tab, text: 'Store' }, 'ambiguous');
+  assert.equal(await did(), '');
+  await ok('click', { tab, text: 'Bin' });
+  assert.equal(await did(), 'trash');
+  // Hidden text is not found either.
+  for (const text of ['GONE masked', 'GONE slotted mask', 'GONE noscript', 'GONE fallback', 'GONE hidden slot', 'GONE closed']) await fails('click', { tab, text }, 'no_element');
+  // Where a component drawn larger has its cover can't be worked out from its styles: not clicked.
+  await pageEval(tab, `(() => { const x = document.querySelector('x-page').shadowRoot.querySelector('x-lid'); x.style.cssText = 'transform: scale(3); transform-origin: top left'; return 1; })()`);
+  await fails('click', { tab, text: 'Covered' }, 'no_element');
+  await pageEval(tab, `(() => { const x = document.querySelector('x-page').shadowRoot.querySelector('x-lid'); x.style.cssText = ''; const w = document.createElement('x-wrap'); x.before(w); w.append(x);
+    w.attachShadow({ mode: 'open' }).innerHTML = '<div style="transform: scale(3); transform-origin: top left"><slot></slot></div>'; return 1; })()`);
+  await fails('click', { tab, text: 'Covered' }, 'no_element');
+  assert.equal(await did(), '');
+  // Something over the button is still noticed.
+  await pageEval(tab, `(() => { const d = document.createElement('div'); d.id = 'lid'; d.textContent = 'Lid'; d.style.cssText = 'position: fixed; inset: 0; background: #fff'; document.body.append(d); return 1; })()`);
+  assert.match((await fails('click', { tab, text: 'Save' }, 'no_element')).message, /div#lid "Lid" is on top of/);
+  assert.equal(await did(), '');
+  await ok('close_tab', { tab });
+});
+
+test('shadow DOM: wait_for finds text that arrives in a shadow root; a dropdown whose options get their text from slots', async () => {
+  const tab = await openShared('/pages/shadow.html?late=700');
+  const w = await ok('wait_for', { tab, text: 'Late news', timeout_ms: 5000 });
+  assert.match(w.text, /Late news/);
+  await ok('wait_for', { tab, selector: 'x-page', text: 'Late news', timeout_ms: 1000 });
+  await fails('wait_for', { tab, text: 'GONE', timeout_ms: 300 }, 'timeout');
+  const list = (await ok('read_page', { tab, mode: 'interactive' })).text;
+  const s = await ok('select_option', { tab, ref: refOf(list, /combobox "Colour" shows "Red"/), value: 'Green' });
+  assert.match(s.text, /Green/);
+  assert.equal(await pageEval(tab, 'document.querySelector("x-page").shadowRoot.querySelector("x-shown").textContent'), 'Green');
+  await ok('close_tab', { tab });
+});
+
+test('shadow DOM: a <slot> added to elements of an ordinary page changes nothing that is read', async () => {
+  // Chrome's own innerText of the untouched page is what the result is compared with.
+  const picks = { all: 'true', outer: 'e === document.body || e.parentElement === document.body', leaf: '!e.childElementCount', third: 'i % 3 === 0' };
+  // SVG: only text that shows, as before.
+  const one = await openShared('/pages/plain.html');
+  await fails('wait_for', { tab: one, selector: '#chart', text: 'SVG secret', timeout_ms: 200 }, 'timeout');
+  const svg = (await ok('read_page', { tab: one, mode: 'interactive' })).text;
+  assert.match(svg, /link → \/chart\?svg/);
+  assert.doesNotMatch(svg, /SVG secret/);
+  // A title still names a button whose icon got a text of its own.
+  await pageEval(one, `(() => { const b = document.createElement('button'); b.id = 'iconic'; b.title = 'Trash'; b.innerHTML = '<x-icon><span hidden>metadata</span></x-icon>';
+    b.onclick = () => { document.title = 'trashed'; }; b.firstChild.attachShadow({ mode: 'open' }).innerHTML = 'Bin'; document.body.prepend(b); return 1; })()`);
+  await ok('click', { tab: one, selector: '#iconic', text: 'Trash' });
+  assert.equal(await pageEval(one, 'document.title'), 'trashed');
+  await ok('close_tab', { tab: one });
+  await Promise.all(Object.entries(picks).map(async ([name, pick]) => {
+    const tab = await openShared('/pages/plain.html');
+    const read = async () => [await pageText(tab), content(await ok('read_page', { tab, mode: 'interactive' }))];
+    const before = await read();
+    assert.doesNotMatch((await ok('read_page', { tab, mode: 'html' })).text, /shadow DOM of/);
+    assert.ok(before[0].includes('Title with stress and code') && !/locked|fallback|closed content|masked/.test(before[0]));
+    const n = await pageEval(tab, `[...document.querySelectorAll('blockquote,body,div,footer,h1,h2,header,main,nav,p,section,span')]
+      .filter((e, i) => ${pick}).map((e) => { e.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; }).length`);
+    assert.ok(n > 3, `${name}: ${n}`);
+    assert.deepEqual(await read(), before, name);
+    await ok('close_tab', { tab });
+  }));
+});
+
 test('frames: read_page and find see into same-origin frames; other frames are described', async () => {
   const tab = await openShared('/pages/frames.html');
   const t = await ok('read_page', {});

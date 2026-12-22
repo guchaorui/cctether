@@ -140,6 +140,8 @@ export async function navigate(ctx, args) {
 
 // ---- read_page ---------------------------------------------------------------------------------
 
+const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
+
 export async function readPage({ s }, args) {
   const mode = args.mode ?? 'text';
   const offset = args.offset ?? 0;
@@ -152,7 +154,7 @@ export async function readPage({ s }, args) {
     const r = await s.lib('readText', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}` : ''}`;
     if (r.frames || r.blind) header += `\n${frameNote(r)}`;
-    body = r.text || '(no visible text)';
+    body = r.text || NO_TEXT;
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
@@ -167,7 +169,8 @@ export async function readPage({ s }, args) {
     const removed = [r.scripts && `${r.scripts} inline <script> bodies`, r.styles && `${r.styles} <style> bodies`, r.attrs && `${r.attrs} long attribute values`]
       .filter(Boolean);
     header = `Title: ${r.title}\nURL: ${r.url}\nHTML of ${sel || 'body'} (${r.html.length} characters)${removed.length ? `; shortened: ${removed.join(', ')}` : ''}.`
-      + `${r.frames ? ` The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`;
+      + `${r.frames ? ` The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`
+      + `${r.shadows ? ` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
     body = r.html;
   }
   const p = page(body, offset, max);

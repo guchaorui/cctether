@@ -236,7 +236,7 @@ Claude 能用这 25 个工具：
 ## 已知的限制
 
 - 别的网站的 iframe、加了 sandbox 的 iframe 读不到也搜不到，里面的控制台消息和网络请求也拿不到。同源 iframe 和页面本身一样能用，只是还不能把 iframe 里滚动的内容一次截全；用 CSS 旋转、缩放过的 iframe 能读，但不能按位置点。
-- CSS 选择器进不了 shadow DOM。`read_page` 的可交互元素清单和按文字找元素能看到里面的。
+- 封闭的 shadow DOM 读不了。开放的可以：`read_page`（正文文字和可交互元素清单）、`wait_for` 等文字、按文字找元素都能看到里面的；CSS 选择器和 `read_page` 给的 HTML 进不去。
 - `reload_extension` 能让代码改动生效，但 `manifest.json` 的改动不行，那种要你自己在 `chrome://extensions` 点重新加载。
 - 很长的整页截图会被缩小（为了不超过图片尺寸上限），所以会很窄。
 - `resize_viewport` 模拟的是「窄的桌面视口」，不是手机：UA、触摸、像素比都不变，所以能检查这个宽度下的布局，不能代替真手机上的效果。

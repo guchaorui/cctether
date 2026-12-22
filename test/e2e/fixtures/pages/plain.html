@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Plain page</title>
+<style>
+  body { font: 14px sans-serif; } .flex { display: flex; gap: 8px } .grid { display: grid; grid-template-columns: 1fr 1fr } .contents { display: contents }
+  .up { text-transform: uppercase } .cap { text-transform: capitalize } .line { white-space: pre-line } .off { display: none } .ghost { visibility: hidden }
+  .float { float: right } .ib { display: inline-block } .abs { position: absolute; right: 0 } .mask { -webkit-text-security: disc } .t { display: table } .r { display: table-row } .c { display: table-cell }
+</style>
+<!-- No shadow DOM. A test compares what is read here before and after every element that can have a
+     shadow root gets one holding only a <slot>, which changes nothing on the screen. -->
+<header><nav class="flex"><a href="#a">Home</a> <a href="#b"><span>Docs</span> <span>v2</span></a> <span role="button" tabindex="0">Menu</span></nav></header>
+<main>
+  <h1>Title with <em>stress</em> and <code>code</code></h1>
+  <p>One   sentence
+    over lines, <a href="https://example.com/x">a link</a>, <b> spaced </b> <i>words</i>.</p><p>Next<br><br>after breaks <span>inline <div>block inside</div> tail</span> end</p>
+  <div>loose text <div>nested <div>deeper</div></div> trailing text</div>
+  <section><h2>中文标题</h2><p>第一行
+    第二行，<span>没有空格</span>的<strong>文字</strong>。</p></section>
+  <div class="up">upper straße</div><div class="cap">big-world o'neil 3d été</div><div class="line">kept
+    breaks   here</div><pre>pre
+  <span>formatted</span>	tab</pre>
+  <div class="flex"><div>flex 1</div><span>flex 2</span>bare</div><div class="grid"><span>g1</span><span>g2</span></div>
+  <div class="contents">contents <p>inside contents</p> more</div>
+  <div>a<span class="float">floated</span>b<span class="ib">in<div>line</div>block</span>c<span class="abs">placed</span>d</div>
+  <table><caption>Caption</caption><thead><tr><th>H1<th>H2</thead><tbody><tr><td><div>c1</div><td><p>c2</p><tr><td><td>c4</table>
+  <div class="t"><div class="r"><div class="c">x1</div><div class="c">x2</div></div><div class="r"><div class="c">y1</div><div class="c"><span>y2</span></div></div></div>
+  <div class="off">not displayed</div><div class="ghost">ghost <span style="visibility: visible">visible part</span></div>
+  <div style="content-visibility: hidden">locked <p>locked too</p></div><div class="mask">masked words</div>
+  <details><summary>More</summary><div>closed content</div></details><details open><summary>Less</summary><div>open content</div></details>
+  <ul><li>one<li>two <ul><li>two a</ul></ul><dl><dt>term<dd>def</dl><blockquote>quote</blockquote>
+  <form><label>Name <input value="typed"></label><select><option>first<option>second</select><textarea>area</textarea><button><span>Send</span> it</button><label><input type="checkbox" checked> <span>Agree</span></label></form>
+  <div><svg width="80" height="20"><title>hint</title><text y="15">Chart <tspan>label</tspan></text></svg></div>
+  <div><svg width="80" height="20"><a id="chart" href="/chart?svg"><text y="15">Seen</text><text y="15" display="none">SVG secret</text></a></svg></div>
+  <div><canvas width="5" height="5">canvas fallback</canvas><video width="20">video fallback</video><img alt="picture" width="10" height="10"></div>
+  <div style="cursor: pointer"><span>Card</span></div><div style="cursor: pointer"><button>Inner</button></div><p>&nbsp;nbsp&nbsp; x&shy;y <span> </span> z</p>
+</main>
+<footer><p>End</p></footer>
+</html>

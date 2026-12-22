@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shadow DOM</title>
+<style>body { margin: 8px; font: 14px sans-serif; } x-page { display: block; }</style>
+<!-- Everything is in open shadow roots (declarative), as on pages built from web components. -->
+<x-page>
+  <p>Unslotted light text</p>
+  <template shadowrootmode="open">
+    <style>.up { text-transform: uppercase } .cap { text-transform: capitalize } [hidden] { display: none }</style>
+    <h1>Model <x-badge><template shadowrootmode="open"><em>evals</em></template></x-badge> 2026</h1>
+    <p>First   paragraph,
+      wrapped.</p><p>Second<br>line two</p>
+    <div class="up">loud</div><div class="cap">two words</div>
+    <a href="#card"><div>Block one</div><div>Block two</div><x-dot><template shadowrootmode="open"></template></x-dot></a>after the link
+    <x-slots><b slot="title">Given title</b>Given body<i slot="nowhere">Slotted nowhere</i>
+      <template shadowrootmode="open"><section><slot name="title">Fallback title</slot>: <slot></slot> <slot name="foot">Fallback foot</slot></section></template></x-slots>
+    <table><tr><td>a1<td><x-cell><template shadowrootmode="open">a2</template></x-cell><tr><td>b1<td>b2</table>
+    <x-pre><template shadowrootmode="open"><pre>keep
+  this</pre></template></x-pre>
+    <svg width="60" height="20"><title>svg title</title><text y="15">Axis</text></svg>
+    <div hidden>GONE display</div>
+    <div style="visibility: hidden">GONE visibility <span style="visibility: visible">shown again</span></div>
+    <div style="content-visibility: hidden">GONE locked</div>
+    <details><summary>Closed summary</summary>GONE loose <p>GONE para</p><x-in><template shadowrootmode="open">GONE inner</template></x-in></details>
+    <x-mask><template shadowrootmode="open"><span style="-webkit-text-security: disc">GONE masked</span><slot></slot></template></x-mask>
+    <x-mask2>GONE slotted mask<template shadowrootmode="open"><span style="-webkit-text-security: disc"><slot></slot></span></template></x-mask2>
+    <x-mask3>GONE trailing <template shadowrootmode="open"><span style="-webkit-text-security: disc"><slot></slot></span></template></x-mask3>
+    <x-side><b>beside a slot</b><template shadowrootmode="open"><div><span hidden>GONE beside</span><slot></slot></div></template></x-side>
+    <x-order><i slot="b">B</i><i slot="a">A</i><template shadowrootmode="open"><slot name="a"></slot>-<slot name="b"></slot></template></x-order>
+    <x-fwd>forwarded<template shadowrootmode="open"><x-fwd2><slot></slot><template shadowrootmode="open"><span class="up" style="text-transform: uppercase"><slot></slot>!</span></template></x-fwd2></template></x-fwd>
+    <x-hid>GONE hidden slot<template shadowrootmode="open"><x-hid2><slot style="display: none"></slot><template shadowrootmode="open"><slot>GONE fallback</slot>nothing given shown</template></x-hid2></template></x-hid>
+    <x-blank><span hidden>GONE given</span><template shadowrootmode="open"><slot>GONE fallback</slot>nothing to show</template></x-blank>
+    <noscript>GONE noscript</noscript>
+    <input type="password" value="GONE password"><textarea>GONE typed</textarea>
+    <canvas width="10" height="10">GONE canvas</canvas>
+    <hr>
+    <x-button id="save">Save<template shadowrootmode="open"><button onclick="out('save')"><slot name="icon"></slot><slot></slot></button></template></x-button>
+    <x-button id="create"><span>Create</span><template shadowrootmode="open"><style>:host { cursor: pointer }</style><button onclick="out('create')"><slot></slot></button></template></x-button>
+    <h2>Create</h2>
+    <x-scroll><button onclick="out('only')">Only action</button><template shadowrootmode="open"><div tabindex="0"><slot></slot></div></template></x-scroll>
+    <x-chip>Berlin<template shadowrootmode="open"><div role="option" onclick="out('chip')"><slot></slot><span>×</span></div></template></x-chip>
+    <x-label><template shadowrootmode="open"><span id="n">Your name</span><input aria-labelledby="n"></template></x-label>
+    <x-row tabindex="0" aria-label="Delete row">Delete row<template shadowrootmode="open"><style>:host { position: relative; display: inline-block } :host::after { content: ""; position: absolute; top: 0; right: 0; width: 4px; height: 4px; background: red }</style><button onclick="out('row')"><slot></slot></button></template></x-row>
+    <x-old>Remove<template shadowrootmode="open"><button title="Discard" onclick="out('old')"><slot></slot></button></template></x-old>
+    <x-two>Archive<template shadowrootmode="open"><button onclick="out('two1')"><slot></slot></button></template></x-two>
+    <x-two>Archive<template shadowrootmode="open"><button onclick="out('two2')"><slot></slot></button></template></x-two>
+    <div id="group" tabindex="0" aria-label="Confirm"><x-two>Confirm<template shadowrootmode="open"><button onclick="out('yes1')"><slot></slot></button></template></x-two><button onclick="out('delete')">Delete</button><x-two>Confirm<template shadowrootmode="open"><button onclick="out('yes2')"><slot></slot></button></template></x-two></div>
+    <x-over><a slot="more" href="#elsewhere" style="position: absolute; inset: 0"></a><template shadowrootmode="open"><button style="position: relative" onclick="out('over')">Publish<slot name="more"></slot></button></template></x-over>
+    <x-over><span id="layer" slot="more" style="position: absolute; inset: 0"></span><template shadowrootmode="open"><button style="position: relative" onclick="out('over2')">Send now<slot name="more"></slot></button></template></x-over>
+    <div role="button" aria-label="Keep" onclick="out('draft')"><x-two>Keep<template shadowrootmode="open"><button onclick="event.stopPropagation(); out('final')"><slot></slot></button></template></x-two></div>
+    <x-panel role="button" aria-label="Store" onclick="out('draft')"><template shadowrootmode="open"><x-two>Store<template shadowrootmode="open"><button onclick="event.stopPropagation(); out('final')"><slot></slot></button></template></x-two></template></x-panel>
+    <x-lid>Covered<template shadowrootmode="open"><style>:host { position: relative; display: inline-block } :host::after { content: ""; position: absolute; inset: 0 }</style><button onclick="out('lid')"><slot></slot></button></template></x-lid>
+    <button id="iconic" title="Trash" onclick="out('trash')"><x-icon><span hidden>metadata</span><template shadowrootmode="open">Bin</template></x-icon></button>
+    <svg width="60" height="20"><a href="/pages/plain.html?svg"><text y="15">Point</text></a></svg>
+    <div id="cb" role="combobox" tabindex="0" aria-label="Colour" aria-controls="lb" aria-expanded="false"><x-shown>Red<template shadowrootmode="open"><b><slot></slot></b></template></x-shown></div>
+    <div id="lb" role="listbox" hidden><x-opt>Red<template shadowrootmode="open"><div role="option"><slot></slot></div></template></x-opt><x-opt>Green<template shadowrootmode="open"><div role="option"><slot></slot></div></template></x-opt></div>
+    <iframe title="inner" width="300" height="60" srcdoc="<x-f><template shadowrootmode=open><p>Frame text</p></template></x-f>"></iframe>
+    <x-closed><template shadowrootmode="closed">GONE closed</template></x-closed>
+    <x-late></x-late>
+  </template>
+</x-page>
+<script>
+  const page = document.querySelector('x-page').shadowRoot;
+  page.getElementById('layer').addEventListener('click', (e) => { e.stopPropagation(); window.out('layer'); });
+  window.did = [];
+  window.out = (t) => { window.did.push(t); };
+  const cb = page.getElementById('cb');
+  const lb = page.getElementById('lb');
+  const open = (yes) => { lb.hidden = !yes; cb.setAttribute('aria-expanded', String(yes)); };
+  cb.addEventListener('click', () => open(lb.hidden));
+  for (const o of lb.children) o.addEventListener('click', () => { cb.querySelector('x-shown').textContent = o.textContent; open(false); });
+  // Text that arrives in a shadow root later (?late=ms).
+  const ms = Number(new URLSearchParams(location.search).get('late'));
+  if (ms) setTimeout(() => { page.querySelector('x-late').attachShadow({ mode: 'open' }).innerHTML = '<p>Late <b>news</b></p>'; }, ms);
+</script>
+</html>
