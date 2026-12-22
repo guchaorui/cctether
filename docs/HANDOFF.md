@@ -1,6 +1,6 @@
 # 交接
 
-> 2026-12-17 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-22 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
@@ -10,6 +10,14 @@
 > - 思路（还没定，要先给 GPT 挑刺）：`node` 和 `cctether` 在同一个 bin 目录里时（nvm、官方压缩包、`/usr/bin`、Homebrew 的 `/opt/homebrew/bin`），注册成 `[<那个目录>/node, <cctether>, 'mcp']`；用那个目录里的 `node` 而不是 `process.execPath`，因为 Homebrew 的 `process.execPath` 是带版本号的 Cellar 路径，升级就失效。不在同一个目录时（比如 `npm config set prefix ~/.local` 配系统 node）照旧。
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
+
+> **2026-12-22：0.10.2，能读开放的 shadow DOM 了**（已发布：npm、GitHub Release、主人的服务器；商店等主人上传）。起因：另一个项目的 Claude 读 linen.ai 的评测页，两次 `read_page` 都是「no visible text」，最后靠截图看数字。规则在 SPEC §5.2「读进 shadow DOM」，实验在 §11 第 22 条，经过在 §13 v0.30。
+> - **原因**：取文字用的是浏览器的 `innerText`，它不进 shadow DOM，也看不到经 `<slot>` 插进组件的字。所以 `wait_for` 等不到屏幕上有的字，组件里的按钮在清单里没有名字。
+> - **做法**：页面库加了 `textOf()`，有 shadow DOM 的那几层自己照 `innerText` 的规则拼，其余照旧用原生。普通网页的结果和 0.10.1 逐字相同（比过）。按文字找元素、可交互清单、点击前「有没有被挡住」的检查，也都照画出来的树走。
+> - **改这块要知道的**：`flatKids` / `flatParent` 是画出来的树的下一层 / 上一层，`kidsOf` / `parentOf` 是 DOM 里的，别混用；没画出来的元素直接取 `innerText` 会得到里面全部的字（`<noscript>` 就是），要先用 `checkVisibility()` 问。
+> - **怎么验证改没改坏**：`plain.html` 那条测试的办法很好用，给普通网页的元素加上只有一个 `<slot>` 的 shadow DOM，画面不变，读出来的字也应该不变。真实网站也能这样比。
+> - **主人要做的**：到商店上传 0.10.2 的 `-store.zip`（插件改了，不传就用不上）。
+> - 过审以后在真 Mac 上试：`read_page` 读 https://linen.ai/evals ，应该能看到各个模型的分数。
 
 > **2026-12-15：0.10.1，结果里网址的账号密码一律换掉**（已发布：npm、GitHub Release、主人的服务器；商店不用传）。起因：做 0.10.0 的实验时发现，网页用 XHR 带账号密码请求时，请求网址里的 `user:pw@` 照原样给，旁边的 `Authorization` 头却藏了。规则在 SPEC §5.2「网址里的账号密码一律不给」，实验在 §11 第 21 条，经过在 §13 v0.29。
 > - **查出来的范围**：页面本身用带账号密码的网址打开时（Claude 自己 `navigate` 过去，或用户这样打开后共享），Chrome 在标签页地址、历史、`document.URL`、页面里每个相对地址的请求、控制台出处、报错堆栈里都带着 `user:pw@`；WebSocket 地址、重定向的 `Location` 头也照原样带。只有 `location.href` 和 Referer 是 Chrome 自己去掉的。
@@ -167,6 +175,8 @@
 
 - **响应体翻页**：现在只给前 2 万字，没法看后面（`read_page` 有 offset 翻页，这里没有）。没人提过。
 
+- **`content-visibility: auto` 的内容在屏幕外时读不到**（2026-12-22 做 0.10.2 时发现，原来就有）：有些长页面让浏览器先不画屏幕外的部分，`innerText` 对那部分返回空，`read_page` 会少一截，也不提示。滚到那里再读就有。要修的话，可以在 `textOf` 里对这种容器一直拼到文字节点，难点是怎么便宜地找出它们（计算样式要逐个元素问）。
+
 **小事，顺手就能做：**
 
 9. **打开 Dependabot 安全提醒。** 仓库现在是关着的。依赖只有 `ws` 一个，开了也不吵。这是改仓库设置，先问主人。
@@ -215,7 +225,7 @@
 
 - 别的网站的 iframe、加了 sandbox 的 iframe 里的元素、控制台和网络请求拿不到（会写出它声明的地址）。同源 iframe 一页最多跟 20 个、5 层；旋转、缩放过的 iframe 能读不能按位置点；iframe 里滚动的内容不能一次截全。
 - `evaluate` 的 `file` 只读 cctether 的脚本目录；这个目录是链接、或者别人有权限时，`file` 不能用。
-- CSS 选择器进不了 shadow DOM（`read_page` 的可交互元素清单能看到里面的）。
+- 封闭的 shadow DOM 读不了（隔离环境里没有能进去的接口）。开放的能读文字、列元素、按文字找；CSS 选择器和 html 模式进不去。
 - `reload_extension` 只能让代码改动生效，manifest 改了要用户手动在 chrome://extensions 点重载（SPEC §11 第 2 条）。
 - 截整页时，很长的页面会被缩得很窄（为了不超过图片尺寸上限）。
 - `resize_viewport` 模拟的是窄的桌面视口，不是手机（UA、触摸、像素比不变）；标签页 5 分钟没操作或暂停后模拟自动结束，Claude 下次操作时会收到一次提醒。
@@ -237,7 +247,7 @@
 
 - 推了标签以后，如果 npm 那一步失败：标签已经在 GitHub 上了，别删了重推（改已经 push 的东西要先问主人）。先看失败原因；不用改代码的，重跑那次运行就行；要改代码的，加一个小版本号重新走。npm 上的版本号用过就不能再用。
 - `release.yml` 不能改名，发布这一步也不能挪到别的文件：npm 只认这个文件名。
-- 发布完要等几十秒，`npm view` 才看得到新版本。
+- 发布完要等一会儿，`npm view` 才看得到新版本：以前几十秒，2026-12-22 发 0.10.2 时等了几分钟（日志里写着「Your package is being processed and may take a few minutes」，发布那一步是成功的，等着就行，别重发）。
 - 手动跑的 `npm publish`、`npm trust` 都要有终端才会打出确认网址，所以用 `script -qfc` 放后台跑。`npm trust list` 也要登录。开发机上的 npm 登录已退出，要用时让主人 `! npm login`。
 - 商店报「无法访问隐私权政策链接」时，先用没登录的方式查（`curl`，或无痕窗口）。GitHub 故障时登录的人打得开、没登录的打不开（Google 的检查程序不登录），2026-11-09 就撞上过一次，恢复后重新提交就过了。2026-11-29 提交 0.9.0 时又报了一次，那时 GitHub 状态页全部正常、没登录也打得开，主人后来重新提交就过了，多半是 Google 那边临时没连上。查 `https://www.githubstatus.com/api/v2/incidents/unresolved.json`。
 - 想核对商店里的包：`curl -L "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=156.0.0.0&acceptformat=crx3&x=id%3Dmbkadoolgknacadjkfjjajldmllbkdib%26uc"` 下载 CRX，跳过文件头（4 字节 `Cr24` + 4 字节版本 + 4 字节头长度 + 头）后面就是 zip。正常情况下只有 manifest 不同（没有 `key`，商店加了 `update_url`），另外多了商店的签名文件 `_metadata/`。
