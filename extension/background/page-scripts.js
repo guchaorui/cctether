@@ -553,7 +553,7 @@ export function cctetherPageLib() {
     return set;
   }
 
-  // The most common elements, not asked when there is only text in them: nobody leaves out a single word.
+  // The most common elements, not asked when there is only text in them: nobody puts off drawing a few words.
   const INLINE = new Set(['a', 'b', 'cite', 'code', 'em', 'i', 'label', 'option', 'small', 'span', 'strong', 'sub', 'sup']);
 
   /**
@@ -569,10 +569,12 @@ export function cctetherPageLib() {
     const laidOut = (k) => k.checkVisibility({ contentVisibilityAuto: true });
     // Everything in a box is left out, or nothing: the first element shown in it answers for all.
     const leavesOut = (box) => {
+      if (OWN_RULES.has(box.localName)) return false;
+      let shown;
       for (let k = (box.shadowRoot || box).firstElementChild; k; k = k.nextElementSibling) {
         if (laidOut(k)) return false;
         if (k.checkVisibility()) return true;
-        if (!box.checkVisibility()) return false;
+        if (!(shown ??= box.checkVisibility())) return false;
       }
       return !!box.firstChild && !INLINE.has(box.localName) && getComputedStyle(box).contentVisibility === 'auto' && !box.innerText;
     };
@@ -1018,6 +1020,7 @@ export function cctetherPageLib() {
       // Cheap necessary condition first: rendered text is a rearrangement of the text content
       // (line breaks for <br> and blocks, CSS case changes), so compare without spaces and case.
       const sq = squash(needle);
+      const boxTexts = new Map(); // what the box around an SVG picture shows; for all the texts in it
       // Returns whether el or something inside it was added: 2 if by exactly that text or name, 1
       // if by one containing it, else 0.
       const walk = (el) => {
@@ -1043,10 +1046,11 @@ export function cctetherPageLib() {
             if (SVG_TEXT.has(el.localName) && squash(tc).includes(sq) && rendered(el)) {
               let box = el;
               while (box && !isHtml(box)) box = flatParent(box);
+              if (box && !isRootEl(box) && !boxTexts.has(box)) boxTexts.set(box, norm(textOf(box)));
               for (const own of drawnText(el)) {
                 const t = tierOf(own, needle, low);
                 // A box that shows nothing else is found by its own text.
-                if (t >= 0 && !(box && !isRootEl(box) && shows(box, own))) { add(el, t); got(t); }
+                if (t >= 0 && boxTexts.get(box) !== own) { add(el, t); got(t); }
               }
             }
           } else if ((tc.length <= 3000 ? squash(tc).includes(sq) : holdsText(el, low)) && rendered(el)) {
