@@ -81,7 +81,9 @@ async function fakeService(dir, tools) {
 
 /** An MCP client talking to the shim over stdio. */
 function shimClient(dir) {
-  const p = spawn(process.execPath, [ENTRY, dir, String(GRACE)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  // Its own XDG folder: if it ever wonders whether systemd restarts the service, it finds no unit.
+  const env = { ...process.env, XDG_CONFIG_HOME: join(dir, 'xdg') };
+  const p = spawn(process.execPath, [ENTRY, dir, String(GRACE)], { stdio: ['pipe', 'pipe', 'inherit'], env });
   const lines = [];
   let nextId = 1;
   p.stdout.setEncoding('utf8');

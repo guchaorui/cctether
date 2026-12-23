@@ -45,7 +45,9 @@ function cli(home, ...args) {
 
 /** Talk MCP to `cctether mcp` over stdio. */
 function mcpClient(home) {
-  const p = spawn(process.execPath, [CLI, 'mcp'], { env: { ...process.env, CCTETHER_HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] });
+  // Its own XDG folder: if it ever wonders whether systemd restarts the service, it finds no unit.
+  const env = { ...process.env, CCTETHER_HOME: home, XDG_CONFIG_HOME: join(home, 'xdg') };
+  const p = spawn(process.execPath, [CLI, 'mcp'], { env, stdio: ['pipe', 'pipe', 'inherit'] });
   let buf = '';
   const waiting = new Map();
   p.stdout.setEncoding('utf8');
