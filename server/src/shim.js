@@ -13,7 +13,6 @@ import { createMcpSession, lineSplitter } from './mcp.js';
 import { createListWatch, completeList, NOTE_GRACE_MS } from './listwatch.js';
 import { MAX_FROM_EXTENSION } from './protocol.js';
 
-const PREAMBLE = JSON.stringify({ cctether: 1, mode: 'mcp' }) + '\n';
 const LOG_MAX = 1024 * 1024;
 const CHECK_TIMEOUT_MS = 5000;
 // A tool result can be as large as what the extension may send (MAX_FROM_EXTENSION, e.g. a PNG
@@ -57,6 +56,8 @@ export async function connectOrStart(P, cliPath, { waitMs = 6000 } = {}) {
 
 export async function runShim({ dir, version, cliPath, stdin = process.stdin, stdout = process.stdout, noteGraceMs = NOTE_GRACE_MS }) {
   const P = paths(dir);
+  // The same session id after every reconnect: the extension keeps a current tab for it (SPEC §4.5).
+  const preamble = JSON.stringify({ cctether: 1, mode: 'mcp', session: randomUUID() }) + '\n';
   const writeOut = (line) => stdout.write(line + '\n');
 
   let sock = await connectOrStart(P, cliPath);
@@ -108,7 +109,7 @@ export async function runShim({ dir, version, cliPath, stdin = process.stdin, st
     sock = s;
     connected = true;
     s.setEncoding('utf8');
-    s.write(PREAMBLE);
+    s.write(preamble);
     if (attached++ > 0) {
       // A reconnect: the service may be a new version with other tools (SPEC §4.5).
       watch.reconnected();

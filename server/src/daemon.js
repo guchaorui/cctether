@@ -4,9 +4,10 @@ import { loadConfig, initConfig, paths, trustProxy, WS_PATH } from './config.js'
 import { keyFingerprint } from './pairing.js';
 import { Gateway } from './gateway.js';
 import { startControl, adminRequest, AlreadyRunningError } from './control.js';
-import { createMcpSession, lineSplitter } from './mcp.js';
+import { createMcpSession, isSessionId, lineSplitter } from './mcp.js';
 import { scriptsDir, ensureScriptsDir } from './evalfile.js';
 import { uploadsDir, ensureUploadsDir, uploadsDirStatus } from './uploads.js';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 /**
@@ -45,18 +46,21 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
   const uploadDir = uploadsDir(P.dir);
   ensureUploadsDir(uploadDir);
   const uploads = { busy: false }; // one upload at a time, across all sessions
+  const lastCalls = new Map(); // session id → when it last called the browser (mcp.js)
   let sessions = 0;
   let control;
   try {
     control = await startControl({
       socketPath: P.socket,
       log,
-      onMcp(socket, rest) {
+      onMcp(socket, rest, preamble) {
         sessions++;
+        // A `cctether mcp` older than 0.11.0 names none: its connection counts as a session.
+        const sessionId = isSessionId(preamble.session) ? preamble.session : randomUUID();
         const write = (line) => { if (!socket.destroyed) socket.write(line + '\n'); };
         ensureScriptsDir(scripts); // again here: it may have been deleted meanwhile
         ensureUploadsDir(uploadDir);
-        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads });
+        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads, sessionId, lastCalls });
         const feed = lineSplitter((line) => {
           // Not after hanging up on an over-long line: requests that came in the same chunk
           // would run (a click, say) with nobody to get the result, and be retried.

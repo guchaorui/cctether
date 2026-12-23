@@ -142,10 +142,10 @@ export class Gateway extends EventEmitter {
   }
 
   /**
-   * Run a tool in the browser.
+   * Run a tool in the browser. `session`: which client session it comes from, for the extension.
    * @returns {Promise<{ ok: true, data: any } | { ok: false, error: { code: string, message: string } }>}
    */
-  call(tool, args, timeoutMs, { connection, fragments = false, signal } = {}) {
+  call(tool, args, timeoutMs, { session, connection, fragments = false, signal } = {}) {
     if (!this.#browser) {
       return Promise.reject(new GatewayError('no_browser', 'No browser is connected.'));
     }
@@ -153,7 +153,7 @@ export class Gateway extends EventEmitter {
     if (connection !== undefined && connection !== this.#browser) {
       return Promise.reject(new GatewayError('disconnected', 'The browser connection changed while cctether was preparing the call, so nothing was run.'));
     }
-    return this.#browser.call(tool, args, timeoutMs, { fragments, signal });
+    return this.#browser.call(tool, args, timeoutMs, { session, fragments, signal });
   }
 
   async close() {
@@ -339,12 +339,12 @@ export class BrowserConnection extends EventEmitter {
    * not sent (or, part sent, the connection is dropped); after, the extension is told, and the
    * answer says whether it stopped in time.
    */
-  call(tool, args, timeoutMs, { fragments = false, signal } = {}) {
+  call(tool, args, timeoutMs, { session, fragments = false, signal } = {}) {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       if (this.#closed) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
       if (signal?.aborted) return reject(cancelledError());
-      const text = JSON.stringify({ t: 'call', id, tool, args });
+      const text = JSON.stringify({ t: 'call', id, tool, args, session });
       let plain = null;
       let slices = null;
       try {

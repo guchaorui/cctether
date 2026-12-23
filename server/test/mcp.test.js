@@ -284,7 +284,7 @@ test('evaluate file: the call goes only to the browser connection there was when
   assert.match(out[1].result.content[0].text, /connection changed/);
   // A plain expression is not pinned.
   await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'evaluate', arguments: { expression: '1' } } }));
-  assert.equal(seen.at(-1), undefined);
+  assert.equal(seen.at(-1).connection, undefined);
 });
 
 test('upload_file: the service reads the files and sends their contents, in fragments, to the connection it checked', async (t) => {

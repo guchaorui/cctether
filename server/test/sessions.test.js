@@ -1,0 +1,152 @@
+// Which client session a call comes from (SPEC §4.5, §5.2 "每个会话一个当前标签页"): the extension keeps
+// a current tab for each, and an extension that can't is not given a call that could go astray.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runDaemon } from '../src/daemon.js';
+import { loadConfig, paths } from '../src/config.js';
+import { connectSocket } from '../src/control.js';
+import { createMcpSession, isSessionId, lineSplitter, INSTRUCTIONS } from '../src/mcp.js';
+import { rawBrowser, until } from './helpers.js';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const roots = [];
+after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
+
+/** The service itself, with a browser made by hand. */
+async function service(t, info) {
+  const root = mkdtempSync(join(tmpdir(), 'cct-sess-'));
+  roots.push(root);
+  const dir = join(root, 'h');
+  const logs = [];
+  const d = await runDaemon({ dir, version: '0.11.0', log: (m) => logs.push(m), port: 0, exitOnSignal: false });
+  t.after(() => d.shutdown('test over'));
+  const browser = await rawBrowser(d.port, loadConfig(dir).key, { info });
+  await until(() => d.gateway.status().info);
+  return { dir, logs, browser };
+}
+
+/** A client on the control socket, as `cctether mcp` is one; `preamble`: what it says first. */
+async function client(t, dir, preamble = {}) {
+  const s = await connectSocket(paths(dir).socket);
+  t.after(() => s.destroy());
+  s.setEncoding('utf8');
+  const replies = [];
+  s.on('data', lineSplitter((l) => replies.push(JSON.parse(l))));
+  s.write(JSON.stringify({ cctether: 1, mode: 'mcp', ...preamble }) + '\n');
+  let id = 0;
+  return async (name, args = {}) => {
+    const mine = ++id;
+    s.write(JSON.stringify({ jsonrpc: '2.0', id: mine, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    const r = (await until(() => replies.find((m) => m.id === mine))).result;
+    return { text: r.content[0].text, isError: r.isError === true };
+  };
+}
+
+test('the session id goes to the extension with every call, and into no log', async (t) => {
+  const s = await service(t);
+  const session = 'a1b2c3d4-0000-4000-8000-abcdefABCDEF';
+  const call = await client(t, s.dir, { session });
+  await call('list_tabs');
+  await call('click', { ref: 1 });
+  writeFileSync(join(s.dir, 'scripts', 'a.js'), '1');
+  await call('evaluate', { file: 'a.js' });
+  writeFileSync(join(s.dir, 'uploads', 'a.bin'), Buffer.alloc(40_000)); // goes in fragments
+  assert.equal((await call('upload_file', { files: ['a.bin'], tab: 1, origin: 'https://example.com', ref: 1 })).text, 'ok');
+  assert.deepEqual(s.browser.calls.map((c) => c.tool), ['list_tabs', 'click', 'evaluate', 'upload_file']);
+  for (const c of s.browser.calls) assert.equal(c.session, session, c.tool);
+  assert.ok(s.browser.inbox.some((m) => m.t === 'frag'), 'the upload went in fragments');
+  assert.equal(s.logs.join('\n').includes(session), false);
+
+  // The same id again after a reconnect is the same session.
+  const again = await client(t, s.dir, { session });
+  await again('list_tabs');
+  assert.equal(s.browser.calls.at(-1).session, session);
+});
+
+test('no session id, or a malformed one: the service makes one for the connection', async (t) => {
+  const s = await service(t);
+  const seen = new Set();
+  for (const session of [undefined, 'short', 'x'.repeat(65), 'white space', 'line\nbreak1', 'under_score', 12345678, null, ['a1b2c3d4e5']]) {
+    const call = await client(t, s.dir, { session });
+    await call('list_tabs');
+    await call('list_tabs');
+    const [a, b] = s.browser.calls.slice(-2).map((c) => c.session);
+    assert.match(a, UUID, JSON.stringify(session));
+    assert.equal(a, b, 'the same for all its calls');
+    seen.add(a);
+  }
+  assert.equal(seen.size, 9, 'another one for each connection');
+  for (const id of ['abcdefgh', 'A-1-b-2-', 'x'.repeat(64)]) assert.equal(isSessionId(id), true, id);
+});
+
+test('two sessions and an extension that has one current tab for all: what acts must name its tab', async (t) => {
+  const s = await service(t, { extension: '0.10.2' });
+  const a = await client(t, s.dir, { session: 'session-a' });
+  const b = await client(t, s.dir, { session: 'session-b' });
+  // Alone: nothing changes.
+  assert.equal((await a('read_page')).isError, false);
+  assert.equal((await a('click', { ref: 1 })).isError, false);
+  // b comes: its click could land on the page a is reading.
+  const r = await b('click', { ref: 1 });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^Nothing was done: another cctether session has used the browser .*version 0\.10\.2.*Pass `tab` \(ids from list_tabs\)\.$/);
+  assert.deepEqual(s.browser.calls.map((c) => `${c.session} ${c.tool}`), ['session-a read_page', 'session-a click'], 'nothing was sent for b');
+  // With `tab`, what only looks, and what has no tab: as always.
+  for (const [tool, args] of [['click', { ref: 1, tab: 5 }], ['read_page', {}], ['console_messages', {}], ['list_tabs', {}], ['open_tab', {}], ['list_extensions', {}], ['reload_extension', { id: 'a'.repeat(32) }]]) {
+    assert.equal((await b(tool, args)).isError, false, tool);
+  }
+  // Now that b is there, the same goes for a, and for every tool that acts.
+  for (const [tool, args] of [
+    ['click', { ref: 1 }], ['type', { text: 'x' }], ['press_key', { key: 'Enter' }], ['scroll', { direction: 'down' }], ['hover', { ref: 1 }],
+    ['drag', { from: { ref: 1 }, to: { ref: 2 } }], ['select_option', { ref: 1, value: 'x' }], ['evaluate', { expression: '1' }],
+    ['navigate', { url: 'https://example.com' }], ['mute_tab', {}], ['resize_viewport', { width: 500 }],
+    ['set_color_scheme', { scheme: 'dark' }], ['handle_dialog', { accept: true }],
+    ['console_messages', { clear: true }], ['network_requests', { clear: true }],
+  ]) {
+    assert.match((await a(tool, args)).text, /^Nothing was done: another cctether session/, tool);
+  }
+});
+
+test('the guard: only for older extensions, and only for half an hour after the other session\'s last call', async () => {
+  let time = 1_000_000;
+  let status = { connected: true, info: { extension: '0.10.2' } };
+  const sent = [];
+  const browser = {
+    status: () => status,
+    async call(tool, args, ms, opts) { sent.push(opts.session); return { ok: true, data: { content: [{ type: 'text', text: 'ok' }] } }; },
+  };
+  const lastCalls = new Map();
+  const mk = (sessionId) => {
+    const out = [];
+    const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.11.0', sessionId, lastCalls, now: () => time });
+    return async (name, args) => {
+      await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }));
+      return out.at(-1).result.isError === true ? 'refused' : 'sent';
+    };
+  };
+  const a = mk('session-a');
+  const b = mk('session-b');
+  await a('read_page', {});
+  time += 30 * 60_000;
+  assert.equal(await b('click', { ref: 1 }), 'refused');
+  assert.deepEqual(sent, ['session-a'], 'a refused call is no call to the browser');
+  time += 1;
+  assert.equal(await b('click', { ref: 1 }), 'sent', 'the other session is long done');
+  assert.equal(await a('click', { ref: 1 }), 'refused', 'now it is the other way round');
+  // The extension keeps them apart itself from 0.11.0 on; before it has said its version, it may be an old one.
+  for (const [extension, expected] of [['0.11.0', 'sent'], ['0.12.3', 'sent'], ['1.0', 'sent'], ['0.9.1', 'refused'], [null, 'refused']]) {
+    status = { connected: true, info: extension && { extension } };
+    assert.equal(await a('click', { ref: 1 }), expected, String(extension));
+    await b('read_page', {});
+  }
+  // No browser: that is what the client is told, not this.
+  status = { connected: false };
+  assert.equal(await a('click', { ref: 1 }), 'sent');
+});
+
+test('the client is told that its own agents share a current tab', () => {
+  assert.match(INSTRUCTIONS, /several agents of one session .* passes `tab`/);
+});

@@ -35,6 +35,7 @@ const V1 = [tool('click', { ref: { type: 'string' } }), tool('evaluate', { expre
 /** A stand-in for the resident service: answers MCP on the control socket with the given tools. */
 async function fakeService(dir, tools) {
   const seen = [];
+  const sessions = []; // the session ids its clients named
   const answer = (socket, m) => {
     const reply = (result) => socket.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\n');
     if (m.method === 'initialize') {
@@ -56,7 +57,8 @@ async function fakeService(dir, tools) {
   const ctl = await startControl({
     socketPath: paths(dir).socket,
     onAdmin: async () => ({ ok: true }),
-    onMcp(socket, rest) {
+    onMcp(socket, rest, preamble) {
+      sessions.push(preamble.session);
       const feed = lineSplitter((line) => { const m = JSON.parse(line); seen.push(m); answer(socket, m); });
       socket.on('data', feed);
       if (rest) feed(rest);
@@ -64,6 +66,7 @@ async function fakeService(dir, tools) {
   });
   return {
     seen,
+    sessions,
     close: () => ctl.close(),
     /** The tools/list the shim sent on its own after reconnecting, once it arrives. */
     async ownCheck(ms = 3000) {
@@ -154,6 +157,19 @@ test('the shim says it reports tool list changes; nothing happens if the list di
   assert.deepEqual(r.result.content, [{ type: 'text', text: 'click:ok' }], 'no note');
   assert.equal(s.c.listChanged(), 0);
   assert.equal(s.c.lines.some((m) => String(m.id).startsWith('cctether-shim-')), false, 'the shim\'s own replies stay inside');
+});
+
+test('the shim names its session: the same one after a reconnect, another one for another client', async (t) => {
+  const s = await setup(t);
+  const [id] = s.svc.sessions;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  s.svc = await restart(s.dir, s.svc, V1);
+  assert.deepEqual(s.svc.sessions, [id]);
+  const other = shimClient(s.dir);
+  t.after(() => other.close());
+  await other.handshake();
+  assert.equal(s.svc.sessions.length, 2);
+  assert.notEqual(s.svc.sessions[1], id);
 });
 
 test('a new tool: the client is told once, and gets no note after it fetched the list', async (t) => {
