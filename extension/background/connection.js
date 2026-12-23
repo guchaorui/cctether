@@ -20,8 +20,11 @@ const SLOW_ERRORS = new Set(['server_auth_failed', 'auth_rejected', 'origin_reje
 const SERVER_ERRORS = new Set(['auth_rejected', 'origin_rejected', 'update_extension', 'update_server', 'rate_limited']);
 /** States where "the network is back" must not trigger a reconnect. */
 const NO_AUTO_RECONNECT = new Set(['replaced', 'insecure_url', ...SLOW_ERRORS]);
-/** Messages above this many characters are sent as fragments (frames must stay under 1 MB). */
-const FRAG_CHARS = 120_000;
+/**
+ * Messages above this many characters are sent as fragments. Frames must stay under 1 MB; small
+ * ones also show the service, on a slow line, that a big result is still on its way.
+ */
+const FRAG_CHARS = 32_000;
 const MAX_MESSAGE_BYTES = 30 * 1024 * 1024;
 
 // What the server may send (SPEC §4.4): frames of at most 1 MiB. A bigger message comes as
@@ -34,6 +37,8 @@ const MAX_FRAGMENTED = 32 * 1024 * 1024;
 const FRAG_TIME_MS = 5 * 60_000;
 /** Frames waiting to be decrypted, in bytes: more than one fragmented message's worth is wrong. */
 const MAX_QUEUED = MAX_FRAGMENTED + 2 * MAX_FRAME;
+/** What counts as the id of a client session in a call (docs/PROTOCOL.md). */
+const SESSION_ID = /^[A-Za-z0-9-]{8,64}$/;
 /** For tests: must equal the service's (server/src/protocol.js). */
 export const FRAGMENT_LIMITS = Object.freeze({ MAX_FRAGMENTS, MAX_FRAGMENTED, MAX_FRAME });
 const utf8Length = (text) => (text.length * 3 <= MAX_MESSAGE_BYTES ? text.length : new TextEncoder().encode(text).length);
@@ -43,9 +48,10 @@ const CLOSE_CODE_ERRORS = { 4401: 'auth_rejected', 4403: 'origin_rejected', 4409
 /**
  * @typedef {object} ConnectionOptions
  * @property {(patch: object) => void} onStatus   receives partial Status updates (see shared/contract.js)
- * @property {(tool: string, args: object, ctx: { live: () => boolean, cancelled: () => boolean }) => Promise<{ok: true, data: any}|{ok: false, error: {code: string, message: string}}>} onCall
+ * @property {(tool: string, args: object, ctx: { live: () => boolean, cancelled: () => boolean, session: string|null }) => Promise<{ok: true, data: any}|{ok: false, error: {code: string, message: string}}>} onCall
  *   ctx.live(): whether the connection the call came on is still up (else its result can't be sent);
- *   ctx.cancelled(): whether the server said the client cancelled it
+ *   ctx.cancelled(): whether the server said the client cancelled it;
+ *   ctx.session: the client session the call comes from, or null if the server didn't say
  * @property {() => object} getInfo               { extension, browser, platform } sent after connecting
  * @property {(connected: boolean) => void} [onConnectedChange]
  * @property {(url: string) => any} [createSocket]
@@ -114,6 +120,7 @@ export class Connection {
     const server = displayServer(pairing.url);
     if (resume.replaced) {
       this.#phase = 'down';
+      this.#downCode = 'replaced'; // else "the network is back" would take the place back
       this.#o.onStatus({ conn: 'replaced', server, error: null, retryAt: null });
       return;
     }
@@ -296,12 +303,15 @@ export class Connection {
       return this.#down(gen, 'protocol_error');
     }
     if (sn.length !== 32 || sp.length !== 32) return this.#down(gen, 'protocol_error');
-    this.#keys ??= await importSharedKey(key);
+    // Kept only once it is sure that this is still the connection: during any of these awaits the
+    // user may pair with another server, and its handshake must not use this one's key.
+    const keys = this.#keys ?? await importSharedKey(key);
     // D8: the server must prove it knows the key before we do anything it says.
-    if (!(await verifyServerProof(this.#keys, cn, sn, sp))) return this.#down(gen, 'server_auth_failed');
-    const cp = await clientProof(this.#keys, cn, sn);
-    const cipher = await createSessionCipher(this.#keys, cn, sn);
+    if (!(await verifyServerProof(keys, cn, sn, sp))) return this.#down(gen, 'server_auth_failed');
+    const cp = await clientProof(keys, cn, sn);
+    const cipher = await createSessionCipher(keys, cn, sn);
     if (gen !== this.#gen) return;
+    this.#keys = keys;
     this.#cipher = cipher;
     this.#phase = 'auth';
     this.#ws.send(JSON.stringify({ t: 'auth', cp: bytesToBase64url(cp) }));
@@ -415,6 +425,7 @@ export class Connection {
         result = await this.#o.onCall(m.tool, m.args, {
           live: () => gen === this.#gen && this.#phase === 'connected',
           cancelled: () => gen === this.#gen && this.#cancelled.has(m.id),
+          session: typeof m.session === 'string' && SESSION_ID.test(m.session) ? m.session : null,
         });
       } catch (e) {
         result = { ok: false, error: { code: 'internal', message: `Unexpected extension error: ${e?.message ?? e}` } };
