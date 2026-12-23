@@ -616,6 +616,21 @@ export function cctetherPageLib() {
     return false;
   }
 
+  /**
+   * Does the user see nothing of el, wherever they scroll: hidden itself, by what is around it, or
+   * with its frame? (Not if it is only empty or see-through, or something in it is shown.)
+   */
+  function isHidden(el) {
+    if (!inRendering(el)) return true;
+    for (let d = el.ownerDocument, i = 0; d !== document && i <= MAX_DEPTH; i++) {
+      const fe = hostFrame(d);
+      if (!fe) break;
+      if (!rendered(fe)) return true;
+      d = fe.ownerDocument;
+    }
+    return getComputedStyle(el).visibility !== 'visible' && ![...allInside(el)].some(rendered);
+  }
+
   /** 2 if a <p> begins (or, with atEnd, ends) the block, so that a blank line is due there, else 1. */
   function edge(block, atEnd) {
     const next = atEnd ? 'previousSibling' : 'nextSibling';
@@ -644,6 +659,13 @@ export function cctetherPageLib() {
 
   /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots or not laid out yet. */
   function textOf(el) {
+    // Not rendered, an element's innerText is all the text in it, scripts too. That is good for a name
+    // taken from something hidden, not for what a page shows that hides its body until it is ready.
+    // (In a hidden frame no body is rendered; it is read only when asked for by name.)
+    if (el === el.ownerDocument.body && !inRendering(el)) {
+      const fe = hostFrame(el.ownerDocument);
+      if (!fe || rendered(fe)) return '';
+    }
     const shadows = patchwork(el.ownerDocument);
     const later = notLaidOut(el);
     const mixed = (n) => shadows.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
@@ -1236,7 +1258,7 @@ export function cctetherPageLib() {
       if (f.doc) {
         n++;
         const body = f.doc.body || f.doc.documentElement;
-        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || '(no visible text)'}`);
+        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || (isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)')}`);
       } else {
         blind++;
         const { open } = frameSrc(f.el);
@@ -1244,7 +1266,7 @@ export function cctetherPageLib() {
       }
     }
     if (parts.length) text = [text || '(no visible text in the page itself)', ...parts].join('\n\n');
-    return { title: document.title, url: location.href, text, frames: n, blind, capped: !!cache.capped };
+    return { title: document.title, url: location.href, text, frames: n, blind, capped: !!cache.capped, hidden: isHidden(root) };
   }
 
   /**
@@ -1418,7 +1440,7 @@ export function cctetherPageLib() {
     }
     return {
       title: document.title, url: location.href, lines, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
-      frames: entered, blind: frames().filter((f) => !f.doc && composedContains(root, f.el)).length,
+      frames: entered, blind: frames().filter((f) => !f.doc && composedContains(root, f.el)).length, hidden: !items.length && isHidden(root),
     };
   }
 

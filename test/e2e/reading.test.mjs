@@ -610,3 +610,56 @@ test('text drawn in an SVG picture is found and can be clicked; titles, definiti
   }
   await close(tab);
 });
+
+// ---- hidden things -----------------------------------------------------------------------------
+
+const SCRIPT = '<script>const states = { ok: "Order confirmed" };</script>';
+
+test('read_page with the selector of something hidden keeps the text and says that it is hidden', async () => {
+  const tab = await open(page(`<h1>Shop</h1><div id="modal" style="display:none"><h2>Delete account?</h2><button>Yes</button></div>
+    <div id="unseen" style="visibility:hidden"><p>Unseen</p><button>B</button></div><details><summary>More</summary><div id="closed">In details</div></details>
+    <dialog id="dialog"><p>Closed dialog</p></dialog><script id="data" type="application/json">{"a":1}</script>
+    <iframe id="frame" style="display:none" srcdoc="<p>Hidden frame</p>"></iframe>
+    <div id="contents" style="display:contents"><p>Shown 1</p></div><div id="flat" style="height:0"><p>Shown 2</p></div><div id="faint" style="opacity:0">Shown 3</div>
+    <div id="back" style="visibility:hidden"><p style="visibility:visible">Shown 4</p></div><div id="icon" style="visibility:hidden"><button style="visibility:visible">Shown 5</button></div><div id="empty"></div>`, 'Hidden'));
+  const read = async (selector, mode = 'text') => content(await ok('read_page', { tab, selector, mode }));
+  const note = 'this element is hidden';
+  for (const [selector, text] of [['#modal', 'Delete account?'], ['#dialog', 'Closed dialog'], ['#data', '{"a":1}'], ['#frame', 'Hidden frame']]) {
+    const t = await read(selector);
+    assert.ok(t.includes(`Selector: ${selector} (${note})\n`) && t.split('\n\n')[1].startsWith(text), t);
+  }
+  for (const selector of ['#unseen', '#closed']) {
+    const t = await read(selector);
+    assert.ok(t.includes(`Selector: ${selector} (${note})\n\n(`), t);
+    assert.doesNotMatch(t, /canvas|screenshot/, 'the reason is known');
+  }
+  for (const selector of ['#modal', '#unseen', '#frame']) assert.match(await read(selector, 'interactive'), /\(no interactive elements found: this element is hidden\)/);
+  // Not hidden: without a box of its own, without height, see-through, hidden but for its content, or just empty.
+  for (const [selector, n] of [['#contents', 1], ['#flat', 2], ['#faint', 3], ['#back', 4], ['#icon', 5]]) {
+    const t = await read(selector);
+    assert.ok(t.endsWith(`Selector: ${selector}\n\nShown ${n}`), t);
+  }
+  assert.doesNotMatch(await read('#empty') + await read('#contents', 'interactive') + await read('h1'), /hidden/);
+  await close(tab);
+});
+
+test('a page that hides its body shows no text, and read_page and wait_for go by that', async () => {
+  for (const css of ['body{display:none}', 'html{display:none}', 'body{visibility:hidden}']) {
+    const tab = await open(page(`<style>${css}</style><p>Order confirmed</p><button>Go</button>${SCRIPT}`));
+    const t = content(await ok('read_page', { tab }));
+    assert.match(t, /\n\n\([^\n]*<body> is hidden[^\n]*\)$/, css);
+    assert.doesNotMatch(t, /Order|const/);
+    assert.match(await ok('read_page', { tab, mode: 'interactive' }), /\(no interactive elements found: [^\n]*<body> is hidden/);
+    await fails('wait_for', { tab, text: 'Order confirmed', timeout_ms: 300 }, 'timeout');
+    // Shown later: found then.
+    await inPage(tab, "setTimeout(() => { document.querySelector('style').remove(); }, 300)");
+    assert.match(await ok('wait_for', { tab, text: 'Order confirmed', timeout_ms: 5000 }), /^Found the text/);
+    assert.match(content(await ok('read_page', { tab })), /\n\nOrder confirmed\n\nGo$/);
+    await close(tab);
+  }
+  const tab = await open(page(`<p>Page</p><iframe srcdoc="<style>body{display:none}</style><p>Not ready</p>${SCRIPT.replaceAll('"', '&quot;')}"></iframe><iframe srcdoc="<p>Ready</p>"></iframe>`));
+  const t = content(await ok('read_page', { tab }));
+  assert.match(t, /──\n\(no visible text: its <body> is hidden\)\n\n── [^\n]* ──\nReady$/);
+  await fails('wait_for', { tab, text: 'Not ready', timeout_ms: 300 }, 'timeout');
+  await close(tab);
+});

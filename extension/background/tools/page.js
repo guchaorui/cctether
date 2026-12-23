@@ -141,6 +141,7 @@ export async function navigate(ctx, args) {
 // ---- read_page ---------------------------------------------------------------------------------
 
 const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
+const BODY_HIDDEN = 'the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot';
 
 export async function readPage({ s }, args) {
   const mode = args.mode ?? 'text';
@@ -152,9 +153,9 @@ export async function readPage({ s }, args) {
   let after = '';
   if (mode === 'text') {
     const r = await s.lib('readText', [{ selector: sel }]);
-    header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}` : ''}`;
+    header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
     if (r.frames || r.blind) header += `\n${frameNote(r)}`;
-    body = r.text || NO_TEXT;
+    body = r.text || (!r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
@@ -162,7 +163,7 @@ export async function readPage({ s }, args) {
       + `${r.grouped ? ' Grouped: open dialogs first, then the main content, then the rest of the page, navigation last.' : ''}`
       + `${r.frames ? ' Elements inside frames (iframes) are listed where the frame is, after a "── in frame … ──" line; they work like the others.' : ''}`
       + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`;
-    body = r.lines.join('\n') || '(no interactive elements found)';
+    body = r.lines.join('\n') || `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
     after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates or reloads.';
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
