@@ -6,7 +6,7 @@ import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
 import { CdpError, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
 import { tabSummary } from './browser.js';
 import { settle } from './input.js';
-import { safeHeaders, fmtExpiry } from '../netinfo.js';
+import { safeHeaders, fmtExpiry, readableBody } from '../netinfo.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -145,9 +145,10 @@ function decodeBase64Utf8(b64) {
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-function bodyText(label, body) {
-  if (body.length <= BODY_MAX) return [`${label} (${body.length} characters):`, body];
-  return [`${label} (showing the first ${BODY_MAX} of ${body.length} characters):`, `${body.slice(0, BODY_MAX)}…`];
+/** total: how long the body is, if this is only the start of it. */
+function bodyText(label, body, total = body.length) {
+  if (total <= BODY_MAX) return [`${label} (${total} characters):`, body];
+  return [`${label} (showing the first ${BODY_MAX} of ${total} characters):`, `${body.slice(0, BODY_MAX)}…`];
 }
 
 /** Why there is no response body to show, or null. */
@@ -185,14 +186,27 @@ async function responseBody(s, e) {
 }
 
 async function requestBody(s, e) {
-  if (e.postData != null) return bodyText('Request body', e.postData);
-  if (!e.hasPostData) return [];
+  if (e.postData == null && !e.hasPostData) return [];
+  // Kept when it was sent, if it is short enough and has no files.
+  let b = e.postData == null ? null : readableBody(e.postData, false);
+  if (b?.text != null) return bodyText('Request body', e.postData, e.postDataLength);
   try {
+    const type = Object.entries(e.requestHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
     const r = await s.send('Network.getRequestPostData', { requestId: e.requestId }, { timeoutMs: 5000 });
-    return bodyText('Request body', r.postData ?? '');
+    b = readableBody(r.postData ?? '', r.base64Encoded, type);
   } catch {
-    return ['Request body: present but not available.'];
+    if (!b) return ['Request body: present but not available.'];
+    b.bytes = e.postDataLength;
   }
+  if (b.text == null) return [`Request body: binary (${b.bytes} bytes), not shown.`];
+  if (!b.binary && !b.files) return bodyText('Request body', b.text);
+  const cut = b.text.length > BODY_MAX;
+  const about = [
+    b.files ? "without the contents of files, which Chrome doesn't report" : `${b.bytes} bytes`,
+    b.binary && 'parts that are not text are only named',
+    cut && `showing the first ${BODY_MAX} characters`,
+  ].filter(Boolean).join('; ');
+  return [`Request body (${about}):`, cut ? `${b.text.slice(0, BODY_MAX)}…` : b.text];
 }
 
 async function networkDetail(tab, s, id, withBodies) {
@@ -200,8 +214,10 @@ async function networkDetail(tab, s, id, withBodies) {
   if (!e) {
     throw new ToolError('not_found', `There is no request #${id} in tab ${tab.id}'s list. The list keeps the newest 500 requests and starts over when cctether re-attaches to the tab. Call network_requests to see the current numbers.`);
   }
-  const wire = e.wireStatus != null && e.wireStatus !== e.status ? ` (the server answered ${e.wireStatus})` : '';
-  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText ? ` ${e.statusText}` : ''}${wire}`];
+  // A request can fail after its status came; then the status is what the server said, not how it went.
+  const answered = e.wireStatus ?? (e.failed ? e.status : null);
+  const wire = answered != null && (e.failed || answered !== e.status) ? ` (the server answered ${answered})` : '';
+  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText && !e.failed ? ` ${e.statusText}` : ''}${wire}`];
   if (e.mimeType) info.push(`MIME: ${e.mimeType}`);
   if (e.size != null) info.push(`Transferred: ${fmtBytes(e.size)}`);
   const d = durationOf(e);
@@ -221,7 +237,7 @@ async function networkDetail(tab, s, id, withBodies) {
   } else if (e.postData != null || e.hasPostData) lines.push('Request body: left out (body: false).');
   let respHead = 'Response headers:';
   if (e.responseHeaders && !e.wireResponse) respHead = `Response headers (as the page saw them, without Set-Cookie and some others: ${provisionalWhy(e, 'received')}):`;
-  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : ['  (no response yet)']));
+  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : [e.finished ? '  (none)' : '  (no response yet)']));
   lines.push(...(withBodies ? await responseBody(s, e) : [noResponseBody(e) ?? 'Response body: left out (body: false).']));
   return {
     content: [text(`${untrusted(lines.join('\n'))}\n${PRIVACY_NOTE}`)],

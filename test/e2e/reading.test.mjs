@@ -324,3 +324,106 @@ test('console: a long address is clipped when shown, with its line number, and s
   assert.match(await ok('console_messages', { tab, pattern: 'tail=needle' }), /^1 of 1 console message/);
   await close(tab);
 });
+
+// ---- network_requests -------------------------------------------------------------------------
+
+/** The number of the request that `re` finds in the list. */
+const idOf = (list, re) => {
+  const line = list.split('\n').find((l) => l.startsWith('#') && re.test(l));
+  assert.ok(line, `${re} not in:\n${list}`);
+  return Number(/\d+/.exec(line)[0]);
+};
+const drain = (req, res) => { req.resume(); req.on('end', () => res.end('ok')); };
+
+test('network: requests pushed out by newer ones are counted; one answer has a size limit', async () => {
+  routes.set('/many', drain);
+  const tab = await open(page(''));
+  await ok('network_requests', { tab, clear: true });
+  await inPage(tab, `(async () => { await fetch('/many?first'); for (let k = 0; k < 8; k++) await Promise.all(Array.from({ length: 65 }, (_, i) => fetch('/many?n=' + (k * 65 + i) + '&' + 'p'.repeat(400)))); return 1; })()`);
+  const list = await until('network_requests', { tab, limit: 500 }, (t) => /of 500 requests/.test(t) && !/pending/.test(t));
+  const lines = content(list).split('\n');
+  assert.ok(list.length < 32000, `${list.length} characters`);
+  assert.match(list, new RegExp(`^${lines.length} of 500 requests in tab \\d+, oldest first\\. ${500 - lines.length} older ones were left out, because one answer holds about 30,000 characters: use pattern, type or failed to see them\\. The list keeps the newest 500: 21 older ones are gone\\.`));
+  assert.match(await ok('network_requests', { tab, limit: 1 }), /^1 of 500 requests in tab \d+, oldest first\. The list keeps the newest 500: 21 older ones are gone\.\n/);
+  const none = await ok('network_requests', { tab, pattern: '?first' });
+  assert.match(none, /^No requests match \(URL containing "\?first"\) in tab \d+\. The list keeps the newest 500: 21 older ones are gone, and what you are looking for may have been among them\. To catch it, clear the list \(clear: true\), repeat the step/);
+  assert.match(await ok('network_requests', { tab, limit: 2, clear: true }), /The list was cleared, also of the 498 requests not shown here\.$/);
+  assert.match(await ok('network_requests', { tab }), /^No requests recorded in tab \d+\. .*To capture the page's requests from the start, reload it/);
+  await close(tab);
+});
+
+test('network: request bodies are readable, with their true length', async () => {
+  routes.set('/up', drain);
+  const tab = await open(page('<form id="f"><input name="who" value="Ann"><input id="doc" name="doc" type="file" multiple></form>'));
+  await inPage(tab, `(async () => {
+    const bin = new Uint8Array(3000).map((_, i) => i % 256);
+    const post = (name, body, headers = {}) => fetch('/up?' + name, { method: 'POST', body, headers });
+    const fd = new FormData();
+    fd.append('name', 'Ann 你好'); fd.append('photo', new File([bin], 'p.png', { type: 'image/png' })); fd.append('notes', new File(['plain é text'], 'n.txt', { type: 'text/plain' })); fd.append('last', 'after the files');
+    await post('photo', fd);
+    const big = new FormData(); big.append('zip', new File([new Uint8Array(100000)], 'z.zip', { type: 'application/zip' })); big.append('last', 'still here');
+    await post('zip', big);
+    const plain = new FormData(); plain.append('only', 'text');
+    await post('plain', plain);
+    await post('json', JSON.stringify({ start: 1, rows: 'r'.repeat(15000), end: 2 }));
+    await post('long', 'L'.repeat(50000));
+    await post('longer', 'M'.repeat(200000));
+    await post('raw', bin);
+    await post('blob', new Blob([bin]));
+    await post('utf8', new Blob([new TextEncoder().encode('text ünd ' + '\\u{1F600}')]));
+    return 1;
+  })()`);
+  const list = await until('network_requests', { tab, pattern: '/up?' }, (t) => /up\?utf8/.test(t) && !/pending/.test(t));
+  const bodyOf = async (name) => {
+    const t = await ok('network_requests', { tab, id: idOf(list, new RegExp(`/up\\?${name}( |$)`)) });
+    return /\n(Request body[\s\S]*?)\n\nResponse headers/.exec(t)[1];
+  };
+  const photo = await bodyOf('photo');
+  assert.match(photo, /^Request body \(3\d\d\d bytes; parts that are not text are only named\):\n------WebKitFormBoundary/);
+  assert.match(photo, /name="name"\r?\n\r?\nAnn 你好\r?\n------/);
+  assert.match(photo, /filename="p\.png"\r?\nContent-Type: image\/png\r?\n\r?\n\[binary, 3000 bytes\]\r?\n------/);
+  assert.match(photo, /filename="n\.txt"\r?\nContent-Type: text\/plain\r?\n\r?\nplain é text\r?\n------/);
+  assert.match(photo, /name="last"\r?\n\r?\nafter the files\r?\n------WebKitFormBoundary\w+--/);
+  const zip = await bodyOf('zip');
+  assert.match(zip, /\[binary, 100000 bytes\][\s\S]*still here/);
+  assert.match(await bodyOf('plain'), /^Request body \(\d+ characters\):\n------WebKitFormBoundary\w+\r?\nContent-Disposition: form-data; name="only"\r?\n\r?\ntext\r?\n/);
+  assert.match(await bodyOf('json'), /^Request body \(15029 characters\):\n\{"start":1,"rows":"r{15000}","end":2\}$/);
+  assert.match(await bodyOf('long'), /^Request body \(showing the first 20000 of 50000 characters\):\nL{20000}…$/);
+  assert.match(await bodyOf('longer'), /^Request body \(showing the first 20000 of 200000 characters\):\nM{20000}…$/);
+  assert.equal(await bodyOf('raw'), 'Request body: binary (3000 bytes), not shown.');
+  assert.equal(await bodyOf('blob'), 'Request body: binary (3000 bytes), not shown.');
+  assert.match(await bodyOf('utf8'), /^Request body \(\d+ characters\):\ntext ünd \u{1F600}$/u);
+  await close(tab);
+});
+
+test('network: a file chosen from the disk is not in what Chrome reports, and the answer says so', async () => {
+  routes.set('/up', drain);
+  const url = page('<form id="f"><input name="who" value="Ann"><input id="doc" name="doc" type="file"></form>');
+  const tab = await open(url);
+  const { targetInfos } = await browser.cdp.send('Target.getTargets');
+  const s = await browser.cdp.attach(targetInfos.find((t) => t.url === url).targetId);
+  const { root } = await s.send('DOM.getDocument');
+  const { nodeId } = await s.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#doc' });
+  await s.send('DOM.setFileInputFiles', { nodeId, files: [fileURLToPath(import.meta.url)] });
+  await s.detach();
+  await inPage(tab, "fetch('/up?disk', { method: 'POST', body: new FormData(f) }).then(() => 1)");
+  const list = await until('network_requests', { tab, pattern: '/up?disk' }, (t) => /200/.test(t));
+  const text = await ok('network_requests', { tab, id: idOf(list, /up\?disk/) });
+  assert.match(text, /Request body \(without the contents of files, which Chrome doesn't report\):\n/);
+  assert.match(text, /name="who"\r?\n\r?\nAnn\r?\n/);
+  assert.match(text, /filename="reading\.test\.mjs"\r?\nContent-Type: [^\n]*\r?\n\r?\n\[empty here: Chrome doesn't report the contents of files from the disk\]\r?\n------/);
+  await close(tab);
+});
+
+test('network: data: addresses are kept short, with their length; a failed request has one status', async () => {
+  routes.set('/cut', (req, res) => { res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '1000' }); res.write('part'); setTimeout(() => res.destroy(), 100); });
+  const tab = await open(page(''));
+  await inPage(tab, `(async () => { await fetch('data:text/plain,' + 'd'.repeat(50000)); await fetch('data:text/plain,short'); await fetch('/cut').then((r) => r.text()).catch(() => 0); return 1; })()`);
+  const list = await until('network_requests', { tab }, (t) => /FAILED/.test(t));
+  assert.match(list, /#\d+ GET 200 \w+ data:text\/plain,d{184}… \(50016 characters\) \(/);
+  assert.match(list, /#\d+ GET 200 \w+ data:text\/plain,short /);
+  assert.ok(!(await sw.evaluate(`JSON.stringify(self.cctether.existingSession(${tab}).network)`)).includes('d'.repeat(300)), 'not kept in memory either');
+  const cut = await ok('network_requests', { tab, id: idOf(list, /\/cut/) });
+  assert.match(cut, /Status: FAILED net::ERR_[A-Z_]+ \(the server answered 200\) · MIME/);
+  await close(tab);
+});

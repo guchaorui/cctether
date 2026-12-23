@@ -14,7 +14,7 @@ import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, restrictedMessage } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
-import { redactHeaders, cookieLists, ExtraInfoMatcher } from './netinfo.js';
+import { redactHeaders, cookieLists, shortUrl, ExtraInfoMatcher } from './netinfo.js';
 
 const PROTOCOL = '1.3';
 export const WORLD_NAME = 'cctether';
@@ -26,7 +26,8 @@ const CONSOLE_TEXT_MAX = 4000;
 const PREVIEW_VALUE_MAX = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const ENABLE_TIMEOUT_MS = 5000;
-const POST_DATA_KEEP = 10000;
+/** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
+const POST_DATA_KEEP = 20000;
 
 /** @type {Map<number, TabSession>} */
 const sessions = new Map();
@@ -575,16 +576,17 @@ class TabSession {
       applyResponse(prev, p.redirectResponse);
       prev.finished = true;
       prev.endTs = p.timestamp;
-      prev.redirectedTo = p.request.url;
+      prev.redirectedTo = shortUrl(p.request.url);
     }
     const pd = p.request.postData;
     const entry = this.netAdd({
       requestId: p.requestId,
-      url: p.request.url,
+      url: shortUrl(p.request.url),
       method: p.request.method,
       type: netType(p.type),
       requestHeaders: redactHeaders(p.request.headers),
-      postData: pd ? (pd.length > POST_DATA_KEEP ? `${pd.slice(0, POST_DATA_KEEP)}… (${pd.length} chars)` : pd) : null,
+      postData: pd ? pd.slice(0, POST_DATA_KEEP) : null,
+      postDataLength: pd ? pd.length : 0,
       hasPostData: !!p.request.hasPostData,
       wallTime: p.wallTime ? p.wallTime * 1000 : Date.now(),
       startTs: p.timestamp,

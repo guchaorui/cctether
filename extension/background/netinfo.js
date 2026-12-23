@@ -223,6 +223,56 @@ export function redactHeaders(headers, { blocked, exempted } = {}) {
 /** Headers safe to show: already redacted, or redacted now (a safety net for any path that forgot). */
 export const safeHeaders = (h) => (h?.[REDACTED] ? h : redactHeaders(h));
 
+// ---- addresses and request bodies -------------------------------------------------------------
+
+/** An address as kept: a long data: one, which is its whole content, as its start and its length. */
+export const shortUrl = (url) => (/^data:/i.test(url) && url.length > 300 ? `${url.slice(0, 200)}… (${url.length} characters)` : url);
+
+/** A NUL, or many control characters: not text. (Some text has a few: SignalR ends its messages with one.) */
+const looksBinary = (t) => t.includes('\0') || (t.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0) > 1 + t.length / 10;
+
+/**
+ * A request body as Chrome gives it (Network.getRequestPostData), made readable: { text, bytes,
+ * binary, files }. text is null when the body isn't text. A multipart body keeps its layout, with
+ * "[binary, N bytes]" for the parts that are not text (binary: how many), and a remark in the
+ * files whose contents Chrome leaves out (files: how many).
+ */
+export function readableBody(postData, base64Encoded, contentType = '') {
+  const raw = base64Encoded ? atob(postData) : postData; // one character per byte if it was base64
+  const size = (s) => (base64Encoded ? s.length : new TextEncoder().encode(s).length);
+  const asText = (s) => {
+    let t = s;
+    if (base64Encoded) {
+      try { t = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(s, (c) => c.charCodeAt(0))); } catch { return null; }
+    }
+    return looksBinary(t) ? null : t;
+  };
+  const out = { text: null, bytes: size(raw), binary: 0, files: 0 };
+  const said = /^\s*multipart\/.*\bboundary=(?:"([^"]+)"|([^\s;]+))/i.exec(contentType);
+  const boundary = said ? said[1] ?? said[2] : /^--([^\r\n]{1,70})\r\nContent-Disposition:/i.exec(raw)?.[1];
+  if (!boundary) {
+    out.text = asText(raw);
+    return out;
+  }
+  out.text = raw.split(`--${boundary}`).map((part) => {
+    const at = part.indexOf('\r\n\r\n');
+    if (at < 0) return asText(part) ?? `[binary, ${size(part)} bytes]`; // around the parts
+    const head = asText(part.slice(0, at + 4)) ?? part.slice(0, at + 4);
+    const end = part.endsWith('\r\n') ? part.length - 2 : part.length;
+    const content = part.slice(at + 4, end);
+    let shown = asText(content);
+    if (shown == null) {
+      out.binary++;
+      shown = `[binary, ${size(content)} bytes]`;
+    } else if (!content && /\bfilename\*?="?[^"\s]/i.test(head)) {
+      out.files++;
+      shown = "[empty here: Chrome doesn't report the contents of files from the disk]";
+    }
+    return head + shown + part.slice(end);
+  }).join(`--${boundary}`);
+  return out;
+}
+
 // ---- cookie lists ---------------------------------------------------------------------------
 
 /** Identical cookie descriptions are shared between requests (most requests send the same ones). */
