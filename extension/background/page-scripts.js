@@ -623,7 +623,8 @@ export function cctetherPageLib() {
    * with its frame? (Not if it is only empty or see-through, or something in it is shown.)
    */
   function isHidden(el) {
-    if (!inRendering(el)) return true;
+    if (el.localName === 'area') return false; // a place on a picture, never drawn itself
+    if (!inRendering(el.closest('select') || el)) return true; // options aren't drawn while the dropdown is closed
     for (let d = el.ownerDocument, i = 0; d !== document && i <= MAX_DEPTH; i++) {
       const fe = hostFrame(d);
       if (!fe) break;

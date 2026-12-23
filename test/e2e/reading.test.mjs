@@ -627,10 +627,12 @@ test('read_page with the selector of something hidden keeps the text and says th
     <dialog id="dialog"><p>Closed dialog</p></dialog><script id="data" type="application/json">{"a":1}</script>
     <iframe id="frame" style="display:none" srcdoc="<p>Hidden frame</p>"></iframe>
     <div id="contents" style="display:contents"><p>Shown 1</p></div><div id="flat" style="height:0"><p>Shown 2</p></div><div id="faint" style="opacity:0">Shown 3</div>
-    <div id="back" style="visibility:hidden"><p style="visibility:visible">Shown 4</p></div><div id="icon" style="visibility:hidden"><button style="visibility:visible">Shown 5</button></div><div id="empty"></div>`, 'Hidden'));
+    <div id="back" style="visibility:hidden"><p style="visibility:visible">Shown 4</p></div><div id="icon" style="visibility:hidden"><button style="visibility:visible">Shown 5</button></div><div id="empty"></div>
+    <select id="select"><option id="option">Shown 6</option></select><div hidden><select><option id="gone">Gone</option></select></div>
+    <img usemap="#map" width="50" height="50" alt=""><map name="map"><area id="area" href="#x" coords="0,0,50,50" alt="Corner"></map>`, 'Hidden'));
   const read = async (selector, mode = 'text') => content(await ok('read_page', { tab, selector, mode }));
   const note = 'this element is hidden';
-  for (const [selector, text] of [['#modal', 'Delete account?'], ['#dialog', 'Closed dialog'], ['#data', '{"a":1}'], ['#frame', 'Hidden frame']]) {
+  for (const [selector, text] of [['#modal', 'Delete account?'], ['#dialog', 'Closed dialog'], ['#data', '{"a":1}'], ['#frame', 'Hidden frame'], ['#gone', 'Gone']]) {
     const t = await read(selector);
     assert.ok(t.includes(`Selector: ${selector} (${note})\n`) && t.split('\n\n')[1].startsWith(text), t);
   }
@@ -640,12 +642,13 @@ test('read_page with the selector of something hidden keeps the text and says th
     assert.doesNotMatch(t, /canvas|screenshot/, 'the reason is known');
   }
   for (const selector of ['#modal', '#unseen', '#frame']) assert.match(await read(selector, 'interactive'), /\(no interactive elements found: this element is hidden\)/);
-  // Not hidden: without a box of its own, without height, see-through, hidden but for its content, or just empty.
-  for (const [selector, n] of [['#contents', 1], ['#flat', 2], ['#faint', 3], ['#back', 4], ['#icon', 5]]) {
+  // Not hidden: without a box of its own, without height, see-through, hidden but for its content,
+  // in a closed dropdown, or just empty.
+  for (const [selector, n] of [['#contents', 1], ['#flat', 2], ['#faint', 3], ['#back', 4], ['#icon', 5], ['#option', 6]]) {
     const t = await read(selector);
     assert.ok(t.endsWith(`Selector: ${selector}\n\nShown ${n}`), t);
   }
-  assert.doesNotMatch(await read('#empty') + await read('#contents', 'interactive') + await read('h1'), /hidden/);
+  assert.doesNotMatch(await read('#empty') + await read('#contents', 'interactive') + await read('h1') + await read('#area'), /hidden/);
   await close(tab);
 });
 
