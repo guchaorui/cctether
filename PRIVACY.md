@@ -1,6 +1,6 @@
 # cctether privacy policy
 
-Last updated: 2026-11-27
+Last updated: 2026-12-24
 
 This policy covers the cctether browser extension (Chrome Web Store and the version you load yourself) and the cctether service you run next to Claude Code.
 
@@ -16,7 +16,7 @@ The extension lets your own AI coding agent (Claude Code, or another MCP client)
 
 - the text, HTML and structure of the page in a shared tab
 - screenshots of a shared tab
-- the console messages and network requests of a shared tab, including request and response headers and bodies
+- the console messages and network requests of a shared tab, including request and response headers and bodies. These are recorded between your agent's calls too, up to 5 minutes after the last one (see [below](#what-is-stored-on-your-computer))
 - clicks, typing and key presses in a shared tab
 - JavaScript that your agent asks to run in a shared tab
 - files your agent uploads to a page in a shared tab (`upload_file`): your service reads them from its own uploads folder on your computer and sends them, encrypted, to the extension, which gives them to that page. The extension keeps them in memory only for that call and does not write them to disk (Chrome itself may move large in-memory files to a temporary file when memory is short). Once the page has them, what it does with them is up to that website.
@@ -36,10 +36,21 @@ Results go only to the server address you entered when you paired the extension,
 
 ## What is stored on your computer
 
+By the extension, in your browser:
+
 - In `chrome.storage.local`: the connection code (server address and key), the key's short fingerprint, and your settings (language, paused or not).
-- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab Claude is currently working in, and a short list of your recent actions (tool name, tab title and site, success or failure) that the popup shows.
+- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab each Claude Code session is working in, which tabs have a viewport size or color scheme set by a tool, and a short list of recent actions (tool name, tab title and site, success or failure) that the popup shows.
+- In memory only: the recent console messages and network requests of a shared tab, so that your agent can ask what happened on the page before it looked. Recording starts when your agent first uses the tab and goes on between its calls, until 5 minutes after the last one; longer only while a dialog on the page (such as "Leave site?") waits for an answer. It ends at once, and what was recorded is dropped, when you pause, close the tab or take it out of the group.
 
 Nothing is synced to your Google account. Removing the extension removes all of it.
+
+By the service, on the computer where it runs, in its configuration folder (`~/.config/cctether`, which only you can open):
+
+- `config.json`: the key, the port, the address your browser connects to, and any extension IDs you added.
+- `daemon.log` (and the one before it, `daemon.log.1`): when the service started and stopped, which connections were made or refused (the network address; also the site, if a web page tried to connect), the version of the browser and the extension, and the names of tools that failed in an unexpected way. It holds no page content, none of the pages you visit, and no keys. When the service runs in the background under systemd, these lines go to the system's journal instead.
+- `scripts/` and `uploads/`: the files that you or your agent put there for `evaluate` and `upload_file`. The service only reads them; they stay until you delete them.
+
+Page content, screenshots and other results only pass through the service on their way to your agent; it does not write them to disk. If you agree to it, `cctether setup` also writes the background service's unit file (`~/.config/systemd/user/cctether.service`), adds cctether to Claude Code's MCP servers, and puts a note about it in `~/.claude/CLAUDE.md`. Removing the npm package leaves all of these files; [Uninstall](README.md#uninstall) in the README says what to delete.
 
 ## What we never do
 
