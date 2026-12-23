@@ -92,7 +92,9 @@ export const consoleLevel = (type) => LEVELS[type] ?? 'log';
 export function exceptionToText(d) {
   if (!d) return 'Uncaught exception';
   const ex = d.exception;
-  const desc = ex ? (ex.description ?? remoteToText(ex)) : '';
+  // A thrown object that is no error: what is in it, not just "Object".
+  const shown = ex?.preview && ex.subtype !== 'error';
+  const desc = ex ? (shown ? remoteToText(ex) : ex.description ?? remoteToText(ex)) : '';
   let text = d.text || 'Uncaught';
   if (desc) text = /^Uncaught/.test(text) ? `${text} ${desc}` : `${text}: ${desc}`;
   const lines = text.split('\n');

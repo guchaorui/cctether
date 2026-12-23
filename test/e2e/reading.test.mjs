@@ -228,3 +228,99 @@ test('an icon button gets its name from the label of what is in it, never from a
   assert.match(await ok('click', { tab, text: 'search' }), /button "search"/);
   await close(tab);
 });
+
+// ---- console_messages -------------------------------------------------------------------------
+
+/** Open a tab the way a user does, and share it only when it has loaded (and logged); returns its id. */
+const shareLater = (url) => sw.evaluate(`chrome.tabs.create({ url: ${JSON.stringify(url)}, active: false }).then(async (t) => {
+  while ((await chrome.tabs.get(t.id)).status !== 'complete') await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 300));
+  const [g] = await chrome.tabGroups.query({ title: 'cctether' });
+  await chrome.tabs.group(g ? { tabIds: [t.id], groupId: g.id } : { tabIds: [t.id] }).then((id) => g || chrome.tabGroups.update(id, { title: 'cctether' }));
+  return t.id;
+})`);
+
+test('console: messages from before cctether attached are cut like the others, saying how long they were', async () => {
+  const first = await open(page(''));
+  const url = page(`<script>
+    console.log('answer', { status: 200, body: 'B'.repeat(300000), list: ['L'.repeat(5000)] });
+    console.log('Z'.repeat(9000), { a: 1 });
+    Promise.reject({ code: 'E42', message: 'expired' });
+    setTimeout(() => { throw { status: 401, why: 'W'.repeat(5000) }; });
+  </script>`);
+  const tab = await shareLater(url);
+  const text = await until('console_messages', { tab }, (t) => /Uncaught \{/.test(t));
+  assert.ok(text.length < 8000, `${text.length} characters`);
+  assert.match(text, /answer \{status: 200, body: "B{99}…", list: Array\(1\)\}/);
+  assert.match(text, /Z{4000}… \(9007 chars\)/);
+  assert.match(text, /error page: Uncaught \(in promise\) \{code: "E42", message: "expired"\}/);
+  assert.match(text, /error page: Uncaught \{status: 401, why: "W{99}…"\}/);
+  await close(tab);
+  await close(first);
+});
+
+test('console: a rejected or thrown object is shown with what is in it, an error as its text', async () => {
+  const tab = await open(page(''));
+  await inPage(tab, `Promise.reject({ code: 'PGRST301', message: 'JWT expired' }); Promise.reject(new TypeError('real error')); Promise.reject('only text');
+    setTimeout(() => { throw { status: 401 }; }); setTimeout(() => { throw [1, 'two']; }); setTimeout(() => { throw null; });
+    const c = new AbortController(); fetch('/hang', { signal: c.signal }); c.abort(); 1`);
+  const text = await until('console_messages', { tab, level: 'error' }, (t) => (t.match(/Uncaught/g) || []).length >= 7);
+  assert.match(text, /error page: Uncaught \(in promise\) \{code: "PGRST301", message: "JWT expired"\}\n/);
+  assert.match(text, /error page: Uncaught \(in promise\) TypeError: real error\n +at /);
+  assert.match(text, /error page: Uncaught \(in promise\) only text/);
+  assert.match(text, /error page: Uncaught \{status: 401\}\n/);
+  assert.match(text, /error page: Uncaught \[1, "two"\]\n/);
+  assert.match(text, /error page: Uncaught null\n/);
+  assert.match(text, /error page: Uncaught \(in promise\) AbortError: /);
+  await close(tab);
+});
+
+test('console: one answer has a size limit, and says what it left out', async () => {
+  const tab = await open(page(''));
+  await ok('console_messages', { tab, clear: true });
+  await inPage(tab, "for (let i = 0; i < 60; i++) console.log(JSON.stringify({ i, rows: 'r'.repeat(9000) })); 1");
+  const text = await until('console_messages', { tab }, (t) => t.includes('{"i":59,'));
+  assert.ok(text.length < 32000, `${text.length} characters`);
+  const kept = [...text.matchAll(/\{"i":(\d+),/g)].map((m) => Number(m[1]));
+  assert.deepEqual(kept, Array.from({ length: kept.length }, (_, i) => 60 - kept.length + i), 'the newest, oldest first');
+  assert.ok(kept.length >= 6 && kept.length <= 8, `${kept.length} messages`);
+  assert.match(text, new RegExp(`^${kept.length} of 60 console messages in tab \\d+, oldest first\\. ${60 - kept.length} older ones were left out, because one answer holds about 30,000 characters: use pattern or level to see them\\.`));
+  // An older one, by its text.
+  const one = await ok('console_messages', { tab, pattern: '{"i":3,' });
+  assert.match(one, /^1 of 1 console message \(containing /);
+  assert.doesNotMatch(one, /left out/);
+  // Clearing takes the ones that were left out too: say so.
+  assert.match(await ok('console_messages', { tab, clear: true }), new RegExp(`\\nThe buffer was cleared, also of the ${60 - kept.length} messages not shown here\\.$`));
+  assert.match(await ok('console_messages', { tab }), /^No console messages in tab/);
+  await close(tab);
+});
+
+test('console: messages pushed out by newer ones are counted, also when nothing matches', async () => {
+  const tab = await open(page(''));
+  await ok('console_messages', { tab, clear: true });
+  await inPage(tab, "console.error('THE ERROR'); for (let i = 0; i < 600; i++) console.log('noise ' + i); 1");
+  const list = await until('console_messages', { tab, limit: 3 }, (t) => t.includes('noise 599'));
+  assert.match(list, /^3 of 500 console messages in tab \d+, oldest first\. The buffer keeps the newest 500: 101 older ones are gone\./);
+  const none = await ok('console_messages', { tab, level: 'error', pattern: 'THE ERROR' });
+  assert.match(none, /^No console messages match \(level error, containing "THE ERROR"\) in tab \d+\. The buffer keeps the newest 500: 101 older ones are gone, and what you are looking for may have been among them\./);
+  assert.match(none, /clear: true/);
+  assert.doesNotMatch(none, /To capture everything from the start/, 'a reload would push it out again');
+  // A clear starts the count again.
+  await ok('console_messages', { tab, clear: true });
+  await inPage(tab, "console.log('fresh'); 1");
+  assert.doesNotMatch(await until('console_messages', { tab }, (t) => t.includes('fresh')), /are gone/);
+  assert.match(await ok('console_messages', { tab, pattern: 'nothing like it' }), /To capture everything from the start, reload the page/);
+  await close(tab);
+});
+
+test('console: a long address is clipped when shown, with its line number, and searched whole', async () => {
+  const path = `/long.js?${'q'.repeat(2000)}&tail=needle`;
+  routes.set('/long.js', (req, res) => { res.setHeader('content-type', 'text/javascript'); res.end('\n\nconsole.log("from the long one");'); });
+  const tab = await open(page(`<script src="${path}"></script>`));
+  const text = await until('console_messages', { tab, pattern: 'from ' }, (t) => /long one/.test(t));
+  assert.match(text, /from the long one \(http:\/\/127\.0\.0\.1:\d+\/long\.js\?q+…:3\)/);
+  const where = /from the long one \((.*)\)/.exec(text)[1];
+  assert.ok(where.length <= 304, `${where.length}`);
+  assert.match(await ok('console_messages', { tab, pattern: 'tail=needle' }), /^1 of 1 console message/);
+  await close(tab);
+});

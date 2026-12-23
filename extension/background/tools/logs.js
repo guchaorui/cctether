@@ -3,7 +3,7 @@
 
 import { ToolError } from './errors.js';
 import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
-import { CdpError } from '../debugger.js';
+import { CdpError, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
 import { tabSummary } from './browser.js';
 import { settle } from './input.js';
 import { safeHeaders, fmtExpiry } from '../netinfo.js';
@@ -12,6 +12,35 @@ const text = (t) => ({ type: 'text', text: t });
 
 function sinceNote(s) {
   return `cctether records a tab's messages and requests only while it is attached to the tab (this time since ${fmtTime(s.attachedAt)})`;
+}
+
+/** About how much one list may hold: more would crowd out everything else Claude is working with. */
+const LIST_CHARS = 30000;
+
+/** The newest of these lines (oldest first) that fit into one answer, at least one. */
+function newestFitting(lines) {
+  let from = lines.length;
+  for (let room = LIST_CHARS; from > 0; from--) {
+    room -= lines[from - 1].length + 1;
+    if (room < 0 && from < lines.length) break;
+  }
+  return lines.slice(from);
+}
+
+const olderOnes = (n) => `${n} older one${n === 1 ? '' : 's'}`;
+/** What isn't shown because of the size limit (n > 0), and how to get at it. */
+const leftOut = (n, how) => ` ${olderOnes(n)} ${n === 1 ? 'was' : 'were'} left out, because one answer holds about ${LIST_CHARS.toLocaleString('en-US')} characters: use ${how} to see ${n === 1 ? 'it' : 'them'}.`;
+/** What a full buffer dropped before anybody asked (n > 0). */
+const gone = (n, what, max) => ` The ${what} keeps the newest ${max}: ${olderOnes(n)} ${n === 1 ? 'is' : 'are'} gone`;
+/** The same when nothing matched. A reload, the usual advice, would only push it out again. */
+const maybeGone = (n, what, max, items) => `${gone(n, what, max)}, and what you are looking for may have been among them. To catch it, clear the ${what} (clear: true), repeat the step, and look again before ${max} more ${items} come in.`;
+/** The sentence after a clear; n: how many went that are not in this answer. */
+const cleared = (n, what, items) => `The ${what} was cleared${n > 0 ? `, also of the ${n} ${items} not shown here` : ''}.`;
+
+/** An address (maybe with ":line") as shown: a long one is cut, the line number stays. */
+function shownWhere(where) {
+  const line = /:\d+$/.exec(where)?.[0] ?? '';
+  return clip(where.slice(0, where.length - line.length), 300) + line;
 }
 
 // ---- console_messages --------------------------------------------------------------------------
@@ -25,20 +54,24 @@ export async function consoleMessages({ tab, s }, args) {
   if (level === 'error') list = list.filter((e) => e.level === 'error');
   else if (level === 'warning') list = list.filter((e) => e.level === 'error' || e.level === 'warning');
   if (pat) list = list.filter((e) => `${e.source}: ${e.text} ${e.where}`.toLowerCase().includes(pat));
-  const shown = list.slice(-limit);
-  if (args.clear) s.console = [];
-  const filters = [level !== 'all' && `level ${level}`, pat && `containing ${q(args.pattern, 100)}`].filter(Boolean).join(', ');
-  if (!shown.length) {
-    const why = s.console.length || list !== s.console
-      ? `No console messages${filters ? ` match (${filters})` : ''} in tab ${tab.id}.`
-      : `No console messages in tab ${tab.id}.`;
-    return {
-      content: [text(`${why} ${sinceNote(s)}; earlier messages of the current page are included when Chrome still has them. To capture everything from the start, reload the page (navigate with action: "reload").${args.clear ? ' The buffer was cleared.' : ''}`)],
-    };
+  const all = s.console.length;
+  const lost = s.consoleDropped;
+  if (args.clear) {
+    s.console = [];
+    s.consoleDropped = 0;
   }
-  const lines = shown.map((e) => `${fmtTime(e.t)} ${e.level} ${e.source}: ${e.text.replace(/\n/g, '\n    ')}${e.where ? ` (${e.where})` : ''}`);
-  const head = `${shown.length} of ${list.length} console message${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first. Times are browser-local (${utcOffset()}).`;
-  return { content: [text(`${head}\n${untrusted(lines.join('\n'))}${args.clear ? '\nThe buffer was cleared.' : ''}`)] };
+  const filters = [level !== 'all' && `level ${level}`, pat && `containing ${q(args.pattern, 100)}`].filter(Boolean).join(', ');
+  if (!list.length) {
+    const why = `No console messages${filters ? ` match (${filters})` : ''} in tab ${tab.id}.`;
+    const next = lost ? maybeGone(lost, 'buffer', CONSOLE_MAX, 'messages')
+      : ` ${sinceNote(s)}; earlier messages of the current page are included when Chrome still has them. To capture everything from the start, reload the page (navigate with action: "reload").`;
+    return { content: [text(`${why}${next}${args.clear ? ` ${cleared(all, 'buffer', 'messages')}` : ''}`)] };
+  }
+  const asked = list.slice(-limit).map((e) => `${fmtTime(e.t)} ${e.level} ${e.source}: ${e.text.replace(/\n/g, '\n    ')}${e.where ? ` (${shownWhere(e.where)})` : ''}`);
+  const lines = newestFitting(asked);
+  const head = `${lines.length} of ${list.length} console message${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first.`
+    + `${lines.length < asked.length ? leftOut(list.length - lines.length, 'pattern or level') : ''}${lost ? `${gone(lost, 'buffer', CONSOLE_MAX)}.` : ''} Times are browser-local (${utcOffset()}).`;
+  return { content: [text(`${head}\n${untrusted(lines.join('\n'))}${args.clear ? `\n${cleared(all - lines.length, 'buffer', 'messages')}` : ''}`)] };
 }
 
 // ---- network_requests --------------------------------------------------------------------------
@@ -206,22 +239,27 @@ export async function networkRequests({ tab, s }, args) {
   if (pat) list = list.filter((e) => e.url.toLowerCase().includes(pat));
   if (args.type) list = list.filter((e) => e.type === args.type);
   if (args.failed) list = list.filter((e) => e.failed || (e.status ?? 0) >= 400);
-  const shown = list.slice(-limit);
+  const all = s.network.length;
+  const lost = s.networkDropped;
   if (args.clear) {
     s.network = [];
+    s.networkDropped = 0;
     s.byRequestId = new Map();
     s.extra.clear();
   }
   const filters = [pat && `URL containing ${q(args.pattern, 100)}`, args.type && `type ${args.type}`, args.failed && 'failed only'].filter(Boolean).join(', ');
-  if (!shown.length) {
-    const why = s.network.length || list !== s.network ? `No requests${filters ? ` match (${filters})` : ''}` : 'No requests recorded';
-    return {
-      content: [text(`${why} in tab ${tab.id}. ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
-    };
+  if (!list.length) {
+    const why = `No requests ${filters ? `match (${filters})` : 'recorded'} in tab ${tab.id}.`;
+    const next = lost ? maybeGone(lost, 'list', NETWORK_MAX, 'requests')
+      : ` ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.`;
+    return { content: [text(`${why}${next}${args.clear ? ` ${cleared(all, 'list', 'requests')}` : ''}${ignored}`)] };
   }
-  const head = `${shown.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first:`;
+  const asked = list.slice(-limit).map(listLine);
+  const lines = newestFitting(asked);
+  const notes = (lines.length < asked.length ? leftOut(list.length - lines.length, 'pattern, type or failed') : '') + (lost ? `${gone(lost, 'list', NETWORK_MAX)}.` : '');
+  const head = `${lines.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first${notes ? `.${notes}` : ':'}`;
   return {
-    content: [text(`${head}\n${untrusted(shown.map(listLine).join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
+    content: [text(`${head}\n${untrusted(lines.join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ` ${cleared(all - lines.length, 'list', 'requests')}` : ''}${ignored}`)],
   };
 }
 
