@@ -12,3 +12,9 @@ export class ToolError extends Error {
     this.code = code;
   }
 }
+
+/** A call stopped by the user's pause. app.js adds how to go on. */
+export const pausedError = (message = 'Not done: the user paused cctether.') => new ToolError('paused', message);
+
+/** A call that got to its work only after its deadline: the service has given up on it, or is about to. */
+export const tooLateError = () => new ToolError('timeout', 'Not done: the time for this call ran out before cctether got to it. Try again.');

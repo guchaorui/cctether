@@ -1,19 +1,22 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
-import { ToolError } from './errors.js';
+import { ToolError, pausedError, tooLateError } from './errors.js';
 import { q, clip, normalizeUrl, withTimeout } from './util.js';
 import {
-  sharedTabs, resolveTab, setCurrentTab, openSharedTab, isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
+  sharedTabs, resolveTab, setCurrentTab, openSharedTab,
+  isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
 } from '../tabs.js';
 import { existingSession, session } from '../debugger.js';
 
+const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '' });
+
+/**
+ * A tab's id, title and address. Both are empty once it is closed or not shared any more: what the
+ * user does in it then is not Claude's to see.
+ */
 export async function tabSummary(tabId) {
-  try {
-    const t = await chrome.tabs.get(tabId);
-    return { id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '' };
-  } catch {
-    return { id: tabId, title: '', url: '' };
-  }
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '' };
 }
 
 export async function browserVersion() {
@@ -33,14 +36,15 @@ export function isMac() {
   return navigator.userAgentData?.platform === 'macOS' || /Mac/.test(navigator.platform ?? '');
 }
 
-/** Wait until a tab reports status "complete" (or the timeout passes). */
-export function waitTabComplete(tabId, timeoutMs) {
+/** Wait until a tab reports status "complete" (or the timeout passes, or stop() says to give up). */
+export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearInterval(poll);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       resolve(ok);
@@ -50,6 +54,7 @@ export function waitTabComplete(tabId, timeoutMs) {
     };
     const onRemoved = (id) => { if (id === tabId) finish(false); };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    const poll = setInterval(() => { if (stop()) finish(false); }, 100);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     chrome.tabs.get(tabId).then((t) => {
@@ -93,43 +98,54 @@ export async function listTabs() {
 
 // ---- open_tab / close_tab ---------------------------------------------------------------------
 
-export async function openTab(args, { paused = () => false } = {}) {
+export async function openTab(args, ctx) {
+  const { paused, deadline } = ctx;
   const url = normalizeUrl(args.url ?? 'about:blank');
   if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
   const active = args.active === true;
   const muted = args.muted === true; // false or left out: Chrome's own sound settings apply, untouched
   const blank = url === 'about:blank';
-  const tab = await openSharedTab('about:blank', active);
-  setCurrentTab(tab.id);
-  if (muted) await muteNewTab(tab.id, url, paused);
+  const { id } = await openSharedTab('about:blank', active, ctx);
+  setCurrentTab(id);
+  if (muted) await muteNewTab(id, url, ctx);
+  let s = null;
   if (!blank) {
     // Attach before loading the page so its requests and console output are recorded from the start.
-    try { await session(tab.id); } catch { /* recorded from the first tool call that attaches instead */ }
+    try { s = await session(id, ctx); } catch { /* recorded from the first tool call that attaches instead */ }
     // Checked again right before loading, with nothing awaited after: the tab may have left the
     // group, cctether been paused, or the mute been undone while the debugger attached.
-    const t0 = await freshShared(tab.id).catch(scopeStop(tab.id, url));
-    if (paused()) throw notLoaded(tab.id, url, 'cctether was paused', 'paused');
-    if (muted && mutedBy(t0.mutedInfo) === undefined) throw notLoaded(tab.id, url, 'its mute was undone (by an extension) before the page loaded', 'internal');
-    await chrome.tabs.update(tab.id, { url });
+    const t0 = await stillAllowed(ctx, id).catch(loadStop(id, url));
+    if (muted && mutedBy(t0.mutedInfo) === undefined) throw notLoaded(id, url, 'its mute was undone (by an extension) before the page loaded', 'internal');
+    await chrome.tabs.update(id, { url });
   }
-  const loaded = await waitTabComplete(tab.id, 30000);
-  const t = await tabSummary(tab.id);
+  const waitMs = Math.max(0, Math.min(30000, deadline - Date.now()));
+  const loaded = await waitTabComplete(id, waitMs, () => paused() || s?.endReason === 'left_group');
+  const t = await tabSummary(id);
+  let end = null;
+  if (paused()) end = ['paused', 'the user paused cctether'];
+  else if (!t.url) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
+  if (end) {
+    const e = new ToolError(end[0], `Opened tab ${id}${blank ? '' : ` and began to load ${clip(url, 300)} in it`}, but then ${end[1]}.`);
+    e.tab = t;
+    throw e;
+  }
   const where = active ? 'in the foreground' : 'in the background (the user\'s view did not change)';
   let sound = '';
   if (muted) {
-    const now = await chrome.tabs.get(tab.id).then((x) => mutedBy(x.mutedInfo), () => undefined);
+    const now = await chrome.tabs.get(id).then((x) => mutedBy(x.mutedInfo), () => undefined);
     sound = now === undefined ? ', but something unmuted it while it loaded' : ', muted';
   }
-  const text = `Opened tab ${t.id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `${loaded ? '' : '. It is still loading after 30 s; use wait_for or read_page later'}. It is now the current tab.`;
+  const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
+    + `${loaded ? '' : `. It is still loading after ${Math.round(waitMs / 1000)} s; use wait_for or read_page later`}. It is now the current tab.`;
   return { content: [{ type: 'text', text }], tab: t };
 }
 
-export async function closeTab(args) {
-  const tab = await resolveTab(args.tab);
-  const t = await tabSummary(tab.id);
-  await chrome.tabs.remove(tab.id);
-  return { content: [{ type: 'text', text: `Closed tab ${t.id}: ${q(t.title, 100)} ${t.url}` }], tab: t };
+export async function closeTab(args, ctx) {
+  const { id } = await resolveTab(args.tab);
+  const summary = await tabSummary(id);
+  await stillAllowed(ctx, id);
+  await chrome.tabs.remove(id);
+  return { content: [{ type: 'text', text: `Closed tab ${id}: ${q(summary.title, 100)} ${summary.url}` }], tab: summary };
 }
 
 // ---- mute_tab ----------------------------------------------------------------------------------
@@ -156,28 +172,36 @@ export function mutedBy(info, selfId = chrome.runtime.id) {
 }
 
 /**
- * Re-read a tab right before writing to it, and check it is still shared: the tab, its group, then
- * the tab again (it may have left the group while the group was read). If a tab or group event
- * came in meanwhile (a rename keeps the group id), all of it again. Returns the last read, so the
- * caller decides from it (mutedInfo too) and writes with nothing awaited in between. Chrome can't
- * check and write in one step: what remains is the time of one call.
+ * Right before a direct chrome.tabs / chrome.windows change made for a call (ctx): may it still be
+ * made? Returns the tab as it is now, so the caller decides from it (mutedInfo too) and makes the
+ * change with nothing awaited in between. Throws not_shared or no_tab if the tab left the group or
+ * was closed, paused if the user paused cctether since the call began, timeout after its deadline.
+ *
+ * Read are the tab, its group, then the tab again (it may have left the group while the group was
+ * read). If a tab or group event came in meanwhile (a rename keeps the group id), all of it again.
+ * Chrome can't check and change in one step: what remains is the time of one call.
  */
-async function freshShared(tabId) {
+export async function stillAllowed({ paused = () => false, deadline = Infinity }, tabId) {
   const get = () => chrome.tabs.get(tabId).catch(() => { throw new ToolError('no_tab', `Tab ${tabId} was closed.`); });
   for (let i = 0; i < 5; i++) {
     const n = scopeEventCount();
     const t = await get();
     const shared = await isShared(t);
     const again = await get();
+    if (paused()) throw pausedError();
     if (!shared || again.groupId !== t.groupId) throw new ToolError('not_shared', `Tab ${tabId} left the cctether group, so cctether did not change it.`);
+    if (Date.now() > deadline) throw tooLateError();
     if (scopeEventCount() === n) return again;
   }
   throw new ToolError('busy', `Tab groups kept changing while cctether checked tab ${tabId}, so it did not change it. Try again in a moment.`);
 }
 
 /** open_tab stopped before loading the page: the tab stays on about:blank (unless it was closed). */
-const SCOPE_WHY = { no_tab: 'it was closed', not_shared: 'it left the cctether group', busy: 'tab groups kept changing while cctether checked it' };
-const scopeStop = (tabId, url) => (e) => { throw e.code in SCOPE_WHY ? notLoaded(tabId, url, SCOPE_WHY[e.code], e.code) : e; };
+const STOP_WHY = {
+  no_tab: 'it was closed', not_shared: 'it left the cctether group', busy: 'tab groups kept changing while cctether checked it',
+  paused: 'cctether was paused', timeout: 'the time for this call ran out',
+};
+const loadStop = (tabId, url) => (e) => { throw e.code in STOP_WHY ? notLoaded(tabId, url, STOP_WHY[e.code], e.code) : e; };
 
 function notLoaded(tabId, url, why, code) {
   const closed = code === 'no_tab';
@@ -190,22 +214,20 @@ function notLoaded(tabId, url, why, code) {
  * open_tab with muted: mute the blank tab before it loads the page (unless something already
  * muted it: no write then); if it isn't muted afterwards, don't load the page.
  */
-async function muteNewTab(tabId, url, paused) {
-  const t = await freshShared(tabId).catch(scopeStop(tabId, url));
-  if (mutedBy(t.mutedInfo) === undefined) {
-    if (paused()) throw notLoaded(tabId, url, 'cctether was paused', 'paused');
-    await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
-  }
+async function muteNewTab(tabId, url, ctx) {
+  const t = await stillAllowed(ctx, tabId).catch(loadStop(tabId, url));
+  if (mutedBy(t.mutedInfo) === undefined) await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
   const now = await chrome.tabs.get(tabId).then((x) => mutedBy(x.mutedInfo), () => undefined);
   if (now === undefined) throw notLoaded(tabId, url, 'Chrome did not mute it. Try mute_tab on it, then navigate; or close it with close_tab', 'internal');
 }
 
-export async function muteTab(args, { paused = () => false } = {}) {
+export async function muteTab(args, ctx) {
   const want = args.muted !== false;
-  const { id } = await resolveTab(args.tab);
-  const summary = await tabSummary(id);
+  const tab = await resolveTab(args.tab);
+  const { id } = tab;
+  const summary = summaryOf(tab);
   // Decided from this read, and written with nothing awaited in between.
-  const t = await freshShared(id);
+  const t = await stillAllowed(ctx, id);
   const by = mutedBy(t.mutedInfo);
   const done = (text) => ({ content: [{ type: 'text', text }], tab: summary });
   // Nothing to change: no write (it would make cctether the owner of the tab's mute state).
@@ -217,7 +239,6 @@ export async function muteTab(args, { paused = () => false } = {}) {
     e.tab = summary;
     throw e;
   }
-  if (paused()) throw new ToolError('paused', 'Not done: the user paused cctether.');
   await chrome.tabs.update(id, { muted: want });
   const after = await chrome.tabs.get(id);
   if (!(await isShared(after))) {
@@ -258,7 +279,7 @@ export async function listExtensions() {
   return { content: [{ type: 'text', text }] };
 }
 
-export async function reloadExtension(args) {
+export async function reloadExtension(args, { paused }) {
   const id = args.id;
   if (id === chrome.runtime.id) {
     throw new ToolError('bad_args', 'That is cctether itself. It can\'t reload itself: the connection to you would drop. Ask the user to click the reload button for cctether on chrome://extensions.');
@@ -270,8 +291,9 @@ export async function reloadExtension(args) {
   if (info.mayDisable === false) {
     throw new ToolError('bad_args', `${q(info.name)} is installed by policy and can't be turned off and on.`);
   }
+  if (paused()) throw pausedError();
   try {
-    if (info.enabled) await withTimeout(chrome.management.setEnabled(id, false), 10000, new Error('timed out disabling'));
+    await withTimeout(chrome.management.setEnabled(id, false), 10000, new Error('timed out disabling'));
     await withTimeout(chrome.management.setEnabled(id, true), 10000, new Error('timed out enabling'));
   } catch (e) {
     throw new ToolError('internal', `Could not reload ${q(info.name)}: ${e?.message ?? e}. Ask the user to click its reload button on chrome://extensions.`);

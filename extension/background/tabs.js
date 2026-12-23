@@ -2,7 +2,7 @@
 // Membership is checked from the live tab/group state on every call, never cached (SPEC §11.5).
 
 import { GROUP_TITLE } from '../shared/contract.js';
-import { ToolError } from './tools/errors.js';
+import { ToolError, pausedError } from './tools/errors.js';
 
 const GROUP_COLOR = 'cyan';
 const CURRENT_KEY = 'currentTab'; // chrome.storage.session
@@ -198,9 +198,10 @@ export async function tabInfo(tabId) {
 
 /**
  * Open a new tab in the cctether group: in the window that already has the group (preferring
- * the last-focused one), else the last-focused normal window, else a new window.
+ * the last-focused one), else the last-focused normal window, else a new window. Not for a call
+ * the user has paused, or one that waited for others past its deadline.
  */
-export async function openSharedTab(url, active) {
+export async function openSharedTab(url, active, { paused = () => false, deadline = Infinity } = {}) {
   return withGroupLock(async () => {
     let last = null;
     try { last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); } catch { /* none */ }
@@ -208,6 +209,9 @@ export async function openSharedTab(url, active) {
     const groups = await sharedGroups();
     const g = groups.find((x) => x.windowId === last?.id) ?? groups[0];
     const windowId = g ? g.windowId : last?.id;
+    // Right before the tab is made, with nothing awaited in between.
+    if (paused()) throw pausedError();
+    if (Date.now() > deadline) throw new ToolError('busy', 'Not done: other tabs were being opened for so long that this call ran out of time. No tab was opened. Try again.');
     let tab;
     if (windowId === undefined) {
       const w = await chrome.windows.create({ url, focused: !!active, type: 'normal' });
@@ -215,13 +219,18 @@ export async function openSharedTab(url, active) {
     } else {
       tab = await chrome.tabs.create({ windowId, url, active: !!active });
     }
+    const takeBack = async (e) => { // rather than leave a blank tab behind
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      throw e;
+    };
+    if (paused()) await takeBack(pausedError());
     try {
       if (g) await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
       else await addToGroup(tab);
     } catch (e) {
-      await chrome.tabs.remove(tab.id).catch(() => {});
-      throw groupError(e);
+      await takeBack(groupError(e));
     }
+    if (paused()) await takeBack(pausedError());
     if (active) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     return chrome.tabs.get(tab.id);
   });

@@ -2,14 +2,14 @@
 //
 // Each session keeps per-tab buffers (console, network, the open JS dialog), tracks execution
 // contexts so the 'cctether' isolated world can be re-created after navigation, and detaches
-// after IDLE_MS without tool calls. main.js/app.js gets told about the attached-tab count and
-// about the user pressing "Cancel" on Chrome's "is debugging this browser" bar.
+// after IDLE_MS without tool calls. app.js gets told about the attached-tab count and about the
+// user pressing "Cancel" on Chrome's "is debugging this browser" bar.
 // Emulations (resize_viewport, set_color_scheme) only live as long as the session; when a session
 // that had one ends, the tab is noted in lostEmulations so the next tool call on it can say so
 // (tools/index.js). They are also kept in chrome.storage.session, so that still works after the
 // service worker was recycled.
 
-import { ToolError } from './tools/errors.js';
+import { ToolError, pausedError } from './tools/errors.js';
 import { withTimeout, sleep, q, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, restrictedMessage } from './tabs.js';
@@ -27,8 +27,10 @@ const POST_DATA_KEEP = 10000;
 
 /** @type {Map<number, TabSession>} */
 const sessions = new Map();
-/** @type {Map<number, Promise<TabSession>>} */
+/** @type {Map<number, { p: Promise<TabSession>, epoch: number }>} */
 const attaching = new Map();
+/** Counts the times every tab was let go of (detachAll): an attach that began before ends too. */
+let epoch = 0;
 /**
  * @typedef {{ viewport?: {width: number, height: number}, scheme?: 'dark' | 'light' }} Emulation
  * One record per tab, with a part per emulation tool: viewport (resize_viewport) and scheme
@@ -87,8 +89,23 @@ function chromeErrorText(e) {
   return raw;
 }
 
-export function detachedError(tabId) {
-  return new ToolError('no_tab', `cctether lost its connection to tab ${tabId} (the tab was closed, crashed or navigated to a page extensions can't control). Call list_tabs and try again.`);
+/**
+ * The tab's session ended under a call. tools/index.js words it by the reason (endReason) for every
+ * tool that doesn't give an exact account of its own.
+ */
+export function detachedError(tabId, endReason = null) {
+  const e = new ToolError('no_tab', `cctether lost its connection to tab ${tabId}.`);
+  e.detached = { endReason };
+  return e;
+}
+
+/** Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab. */
+export function endedWhy(s) {
+  return {
+    paused: 'the user paused cctether',
+    left_group: 'it left the cctether group',
+    tab_closed: 'it was closed',
+  }[s.endReason] ?? "it crashed, or went to a page extensions can't control";
 }
 
 /** "a JavaScript confirm dialog saying "…"" */
@@ -154,7 +171,11 @@ class TabSession {
     this.tabId = tabId;
     this.target = { tabId };
     this.closed = false;
+    /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
+    this.endReason = null;
     this.mainFrameId = null;
+    /** Main-frame navigations that committed since cctether attached. */
+    this.docGen = 0;
     this.busy = 0;
     /** Pending while the tab's sharing is being checked again after a group change (recheckScope). */
     this.scopeCheck = null;
@@ -203,20 +224,28 @@ class TabSession {
     if (this.closed) return;
     this.idleTimer = setTimeout(() => {
       if (this.busy > 0) this.touch();
-      else detach(this.tabId);
+      else detach(this.tabId, 'idle');
     }, IDLE_MS);
   }
 
-  /** Send a CDP command. Every call has a timeout: calls into a frozen page never answer. */
+  /**
+   * Send a CDP command. Every call has a timeout: calls into a frozen page never answer. Nothing
+   * goes out once the session has ended, nor while the tab's sharing is being checked again.
+   */
   async send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-    if (this.closed) throw detachedError(this.tabId);
+    while (this.scopeCheck) await this.scopeCheck;
+    if (this.closed) throw detachedError(this.tabId, this.endReason);
     const p = chrome.debugger.sendCommand(this.target, method, params).catch((e) => {
       const msg = chromeErrorText(e);
-      if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId);
+      if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId, this.endReason);
       throw new CdpError(method, msg);
     });
-    return withTimeout(p, timeoutMs, () => new ToolError('timeout',
-      `The page did not answer within ${Math.round(timeoutMs / 100) / 10} s (${method}). It may be busy or frozen; try again, or reload it with navigate (action: "reload").`));
+    return withTimeout(p, timeoutMs, () => {
+      // Only what is known here. Whether trying again is safe depends on the tool: tools/index.js.
+      const e = new ToolError('timeout', `The page did not answer within ${Math.round(timeoutMs / 100) / 10} s (${method}).`);
+      e.noAnswer = true;
+      return e;
+    });
   }
 
   /** Reject with dialog_open as soon as a JS dialog opens while `promise` is pending. */
@@ -240,9 +269,10 @@ class TabSession {
     return () => this.listeners.delete(fn);
   }
 
-  /** Resolve with { method, params } of the first event matching pred, or null after ms. */
+  /** Resolve with { method, params } of the first event matching pred, or null after ms or when the session ends. */
   waitFor(pred, ms) {
     return new Promise((resolve) => {
+      if (this.closed) { resolve(null); return; }
       let off = null;
       const timer = setTimeout(() => { off?.(); resolve(null); }, ms);
       off = this.on((m, p) => {
@@ -255,7 +285,12 @@ class TabSession {
     });
   }
 
-  /** Track main-frame navigation from now on. */
+  /** Wait ms, but no longer than the session lives. */
+  async sleep(ms) {
+    await this.waitFor(() => false, ms);
+  }
+
+  /** Track main-frame navigation from now on. until() also ends when the session does. */
   navWatch() {
     const st = { requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [] };
     let notify = null;
@@ -292,19 +327,29 @@ class TabSession {
         case 'Page.windowOpen':
           st.windowOpens.push(p.url);
           break;
+        case 'cctether.detached':
+          break;
         default:
           return;
       }
       notify?.();
     });
     const until = (pred, ms) => new Promise((resolve) => {
-      if (pred(st)) { resolve(true); return; }
+      if (pred(st) || this.closed) { resolve(pred(st)); return; }
       const timer = setTimeout(() => { notify = null; resolve(false); }, Math.max(0, ms));
       notify = () => {
         if (pred(st) || this.closed) { clearTimeout(timer); notify = null; resolve(pred(st)); }
       };
     });
     return { st, until, stop: off };
+  }
+
+  /** The page's own script context in the main frame: { id, uniqueId }, or null if there is none now. */
+  mainContext() {
+    let found = null;
+    // The newest one: a document that was just left can still be listed for a moment.
+    for (const [id, c] of this.contexts) if (c.isDefault && c.frameId === this.mainFrameId) found = { id, uniqueId: c.uniqueId };
+    return found;
   }
 
   async refreshFrame() {
@@ -387,7 +432,7 @@ class TabSession {
     switch (method) {
       case 'Runtime.executionContextCreated': {
         const c = p.context;
-        this.contexts.set(c.id, { name: c.name, origin: c.origin, isDefault: !!c.auxData?.isDefault, type: c.auxData?.type, frameId: c.auxData?.frameId });
+        this.contexts.set(c.id, { uniqueId: c.uniqueId, name: c.name, origin: c.origin, isDefault: !!c.auxData?.isDefault, type: c.auxData?.type, frameId: c.auxData?.frameId });
         break;
       }
       case 'Runtime.executionContextDestroyed':
@@ -428,6 +473,7 @@ class TabSession {
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
           this.mainFrameId = p.frame.id;
+          this.docGen++;
           this.addConsole({ t: Date.now(), level: 'info', source: 'cctether', text: `--- navigated to ${p.frame.url} ---`, where: '' });
         }
         break;
@@ -612,9 +658,10 @@ class TabSession {
     if (p.type) e.type = netType(p.type);
   }
 
-  dispose() {
+  dispose(reason) {
     if (this.closed) return;
     this.closed = true;
+    this.endReason = reason;
     clearTimeout(this.idleTimer);
     for (const fn of [...this.listeners]) {
       try { fn('cctether.detached', {}); } catch { /* ignore */ }
@@ -666,6 +713,7 @@ async function attachErrorFor(tabId, msg) {
 
 async function attach(tabId) {
   const target = { tabId };
+  const began = epoch;
   try {
     await chrome.debugger.attach(target, PROTOCOL);
   } catch (e) {
@@ -674,13 +722,18 @@ async function attach(tabId) {
       // Possibly our own attachment, left over from an earlier service-worker instance.
       try {
         await chrome.debugger.detach(target);
-        await chrome.debugger.attach(target, PROTOCOL);
+        if (epoch === began) await chrome.debugger.attach(target, PROTOCOL);
         msg = null;
       } catch (e2) {
         msg = /not attached/i.test(chromeErrorText(e2)) ? msg : chromeErrorText(e2);
       }
     }
     if (msg) throw await attachErrorFor(tabId, msg);
+  }
+  // Every tab was let go of meanwhile (a pause): this one too, before anything is sent to it.
+  if (epoch !== began) {
+    await chrome.debugger.detach(target).catch(() => {});
+    throw detachedError(tabId);
   }
   const s = new TabSession(tabId);
   sessions.set(tabId, s);
@@ -690,7 +743,8 @@ async function attach(tabId) {
   let now = null;
   try { now = await chrome.tabs.get(tabId); } catch { /* closed */ }
   if (!(await isShared(now))) {
-    await detach(tabId);
+    await detach(tabId, now ? 'left_group' : 'tab_closed');
+    if (s.endReason !== 'left_group') throw detachedError(tabId, s.endReason);
     throw new ToolError('not_shared', `Tab ${tabId} is no longer shared with cctether: it left the "cctether" tab group. Ask the user to share it again, or use open_tab.`);
   }
   // Console buffer starts empty; Runtime.enable replays messages logged before we attached.
@@ -704,23 +758,31 @@ async function attach(tabId) {
   ];
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);
-  if (s.closed) throw detachedError(tabId);
+  if (s.closed) throw detachedError(tabId, s.endReason);
   s.ready = true;
   s.touch();
   return s;
 }
 
-/** Ensure the debugger is attached to the tab and return its session. */
-export async function session(tabId) {
-  const existing = sessions.get(tabId);
-  // A session still being set up (its scope check not done yet) is not handed out: wait for it.
-  if (existing && !existing.closed && existing.ready) { existing.touch(); return existing; }
-  let p = attaching.get(tabId);
-  if (!p) {
-    p = attach(tabId).finally(() => attaching.delete(tabId));
-    attaching.set(tabId, p);
+/**
+ * Ensure the debugger is attached to the tab and return its session. Never for a call the user
+ * has paused (ctx.paused), also when a newer call has attached again since.
+ */
+export async function session(tabId, { paused = () => false } = {}) {
+  for (;;) {
+    if (paused()) throw pausedError();
+    const existing = sessions.get(tabId);
+    // A session still being set up (its scope check not done yet) is not handed out: wait for it.
+    if (existing && !existing.closed && existing.ready) { existing.touch(); return existing; }
+    const running = attaching.get(tabId);
+    if (!running) break;
+    if (running.epoch === epoch) return running.p;
+    // Begun before every tab was let go of, so it will fail: attach anew once it has.
+    await running.p.catch(() => {});
   }
-  return p;
+  const mine = { epoch, p: attach(tabId).finally(() => attaching.delete(tabId)) };
+  attaching.set(tabId, mine);
+  return mine.p;
 }
 
 /** The session for a tab if the debugger is attached, without attaching. */
@@ -733,9 +795,9 @@ export function existingSession(tabId) {
  * Forget a tab's session. Both ways a session ends come through here: cctether detaching
  * (detach) and Chrome reporting that the debugger was detached (onDetach, tab closed). A session
  * is in the map only once, so its emulations are recorded as lost exactly once.
- * Returns false if there was no session.
+ * reason: the session's endReason. Returns false if there was no session.
  */
-function dropSession(tabId) {
+function dropSession(tabId, reason) {
   const s = sessions.get(tabId);
   if (!s) return false;
   sessions.delete(tabId);
@@ -745,20 +807,36 @@ function dropSession(tabId) {
     lostEmulations.set(tabId, { ...lostEmulations.get(tabId), ...parts });
     saveEmulations();
   }
-  s.dispose();
+  s.dispose(reason);
   notifyCount();
   return true;
 }
 
-export async function detach(tabId) {
-  if (!dropSession(tabId)) return;
+export async function detach(tabId, reason) {
+  if (!dropSession(tabId, reason)) return;
   try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
 }
 
-/** Detach from every tab (pause / disconnect). */
-export async function detachAll() {
-  await Promise.allSettled([...attaching.values()]);
-  await Promise.allSettled([...sessions.keys()].map((id) => detach(id)));
+/**
+ * Detach from every tab (pause / disconnect). All sessions are closed before anything is awaited:
+ * from this very tick on they send nothing more. An attach on its way lets go again by itself.
+ */
+export async function detachAll(reason) {
+  epoch++;
+  const released = [...sessions.keys()].map((id) => detach(id, reason));
+  await Promise.allSettled([...released, ...[...attaching.values()].map((a) => a.p)]);
+}
+
+/**
+ * Let go of tabs that an earlier instance of this service worker left attached (it crashed): Chrome
+ * keeps them attached, with its bar, and nothing else would ever release them. Detaching from a
+ * tab only somebody else is attached to just fails.
+ */
+export async function releaseLeftovers() {
+  const targets = await chrome.debugger.getTargets();
+  await Promise.allSettled(targets
+    .filter((t) => t.attached && t.tabId !== undefined && !sessions.has(t.tabId) && !attaching.has(t.tabId))
+    .map((t) => chrome.debugger.detach({ tabId: t.tabId })));
 }
 
 // ---- emulation records ---------------------------------------------------------------------------
@@ -867,7 +945,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
-  dropSession(source.tabId);
+  dropSession(source.tabId, 'chrome'); // a closed tab: onRemoved came first
   if (reason === 'canceled_by_user' && Date.now() - lastCancelNotice > 1000) {
     lastCancelNotice = Date.now();
     try { hooks.onUserCanceled?.(); } catch (e) { console.error(e); }
@@ -875,7 +953,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  dropSession(tabId);
+  dropSession(tabId, 'tab_closed');
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
   emulationsReady().then(() => {
@@ -887,24 +965,20 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 emulationsReady();
 
 // A tab that leaves the cctether group (or whose group is renamed) is no longer Claude's. Until
-// the check is done, `s.scopeCheck` is pending: a drag waits for it before sending more input.
+// its check is done, `s.scopeCheck` is pending, and nothing is sent to the tab (TabSession.send).
 function recheckScope(tabIds) {
-  const run = (async () => {
-    for (const id of tabIds) {
-      if (!sessions.has(id)) continue;
-      let tab;
-      try { tab = await chrome.tabs.get(id); } catch { dropSession(id); continue; }
-      if (!(await isShared(tab))) await detach(id);
-    }
-  })();
   for (const id of tabIds) {
     const s = sessions.get(id);
     if (!s) continue;
+    const run = (async () => {
+      let tab;
+      try { tab = await chrome.tabs.get(id); } catch { dropSession(id, 'tab_closed'); return; }
+      if (!(await isShared(tab))) await detach(id, 'left_group');
+    })();
     const p = Promise.all([s.scopeCheck, run]).catch(() => {}).finally(() => { if (s.scopeCheck === p) s.scopeCheck = null; });
     s.scopeCheck = p;
     s.scopeGen++;
   }
-  return run;
 }
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   if ('groupId' in info && sessions.has(tabId)) recheckScope([tabId]);

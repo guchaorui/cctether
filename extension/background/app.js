@@ -6,20 +6,30 @@ import { parsePairingCode, keyFingerprint, displayServer, base64urlToBytes, byte
 import { Connection } from './connection.js';
 import { runTool, ToolError, TOOL_NAMES } from './tools/index.js';
 import { shareTab, unshareTab, tabInfo, countSharedTabs, onSharedTabsChanged } from './tabs.js';
-import { detachAll, setDebuggerHooks, pendingEmulations, existingSession } from './debugger.js';
+import { detachAll, releaseLeftovers, setDebuggerHooks, pendingEmulations, existingSession } from './debugger.js';
+import { withTimeout } from './tools/util.js';
 import { updateActionIcon } from './badge.js';
 
 const ALARM = 'cctether-check';
 /** After the connection drops, keep debugger sessions this long in case it comes right back. */
 const DETACH_GRACE_MS = 30_000;
+/** How long a pause may take to let go of every tab before the user can resume all the same. */
+const RELEASE_MS = 5000;
 
+const RESUME = 'If you need the browser, ask the user to resume it (cctether toolbar icon → Resume).';
 const PAUSED_MESSAGES = {
-  user: 'The user has paused cctether in the browser, so it will not act on any page. If you need the browser, ask the user to resume it (cctether toolbar icon → Resume).',
-  debugger_canceled: 'The user stopped cctether by clicking "Cancel" on Chrome\'s debugging bar, which pauses cctether. If you need the browser, ask the user to resume it (cctether toolbar icon → Resume).',
+  user: `The user has paused cctether in the browser, so it will not act on any page. ${RESUME}`,
+  debugger_canceled: `The user stopped cctether by clicking "Cancel" on Chrome's debugging bar, which pauses cctether. ${RESUME}`,
 };
 
 let status = { ...DEFAULT_STATUS };
 let settings = { ...DEFAULT_SETTINGS };
+/** Whether `settings` and `status` have been read from storage (init). */
+let settingsLoaded = false;
+/** Counts pauses: a call that was running at one never goes on, also if the user resumes at once. */
+let pauses = 0;
+/** Done once every tab is let go of after a pause: resuming waits for it. */
+let pausing = Promise.resolve();
 let activity = [];
 let detachTimer = null;
 
@@ -46,6 +56,7 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
 // directly instead of waiting for the heartbeat to time out.
 self.addEventListener('offline', () => { ready.then(() => connection.networkLost()); });
 self.addEventListener('online', () => { ready.then(() => connection.networkBack()); });
+setDebuggerHooks({ onUserCanceled: () => { pause('debugger_canceled'); } });
 
 const ready = init().catch((e) => log('init failed', e));
 
@@ -54,16 +65,17 @@ async function init() {
     chrome.storage.local.get([KEYS.pairing, KEYS.settings]),
     chrome.storage.session.get([KEYS.status, KEYS.activity]),
   ]);
-  settings = { ...DEFAULT_SETTINGS, ...(local[KEYS.settings] ?? {}) };
+  // A pause clicked while this was being read counts, whatever was stored before it.
+  const early = pauses ? { paused: true, pausedReason: settings.pausedReason } : {};
+  settings = { ...DEFAULT_SETTINGS, ...(local[KEYS.settings] ?? {}), ...early };
+  settingsLoaded = true;
   activity = Array.isArray(session[KEYS.activity]) ? session[KEYS.activity] : [];
   const saved = session[KEYS.status] ?? null;
   status = { ...DEFAULT_STATUS, ...(saved ?? {}), attachedTabs: 0 };
 
   if (!(await chrome.alarms.get(ALARM))) chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
-  setDebuggerHooks({
-    onUserCanceled: () => setPaused(true, 'debugger_canceled'),
-    onAttachedCountChanged: (n) => setStatus({ attachedTabs: n }),
-  });
+  setDebuggerHooks({ onAttachedCountChanged: (n) => setStatus({ attachedTabs: n }) });
+  await releaseLeftovers().catch((e) => log('could not look for tabs left attached', e));
   onSharedTabsChanged(refreshSharedCount);
   await refreshSharedCount();
 
@@ -113,7 +125,7 @@ function onConnectedChange(connected) {
   detachTimer = null;
   if (!connected) {
     detachTimer = setTimeout(() => {
-      if (!connection.connected) detachAll().catch(() => {});
+      if (!connection.connected) detachAll('idle').catch(() => {});
     }, DETACH_GRACE_MS);
   }
 }
@@ -121,6 +133,11 @@ function onConnectedChange(connected) {
 // --- tool calls from the server ----------------------------------------------------------
 
 async function onCall(tool, args, { live = () => true, cancelled = () => false } = {}) {
+  // Both from before anything is awaited: the service's time runs since the call arrived, and a
+  // pause from now on ends this call for good.
+  const startedAt = Date.now();
+  const before = pauses;
+  const paused = () => settings.paused || pauses !== before;
   await ready;
   if (!TOOL_NAMES.includes(tool)) {
     return { ok: false, error: { code: 'bad_args', message: `Unknown tool "${String(tool).slice(0, 50)}". Update the cctether extension?` } };
@@ -130,13 +147,14 @@ async function onCall(tool, args, { live = () => true, cancelled = () => false }
     return { ok: false, error: { code: 'paused', message: PAUSED_MESSAGES[settings.pausedReason] ?? PAUSED_MESSAGES.user } };
   }
   try {
-    const r = await runTool(tool, args, { paused: () => settings.paused, live, cancelled });
+    const r = await runTool(tool, args, { paused, live, cancelled, startedAt });
     recordActivity(tool, r?.tab ?? null, true, null, args);
     return { ok: true, data: { content: r.content } };
   } catch (e) {
     const known = e instanceof ToolError;
     recordActivity(tool, e?.tab ?? null, false, known ? e.code : 'internal', args);
     if (!known) log(`tool ${tool} failed`, e);
+    if (known && e.code === 'paused') e.message += settings.paused ? ` ${RESUME}` : ' The user has resumed it since.';
     return {
       ok: false,
       error: known
@@ -161,20 +179,51 @@ function recordActivity(tool, tab, ok, error, args = null) {
 
 // --- settings ----------------------------------------------------------------------------
 
-async function setPaused(paused, reason) {
-  // Merge into what's stored: the settings page writes `lang` the same way.
-  const stored = (await chrome.storage.local.get(KEYS.settings))[KEYS.settings] ?? {};
-  settings = { ...DEFAULT_SETTINGS, ...stored, paused, pausedReason: paused ? reason : null };
-  await chrome.storage.local.set({ [KEYS.settings]: settings });
-  if (paused) await detachAll().catch(() => {});
+let settingsQueue = Promise.resolve();
+/**
+ * Change stored settings: read, merge, write, one change after another, so that two at the same
+ * time don't undo each other.
+ */
+function updateSettings(patch) {
+  const run = settingsQueue.then(async () => {
+    const stored = (await chrome.storage.local.get(KEYS.settings))[KEYS.settings] ?? {};
+    await chrome.storage.local.set({ [KEYS.settings]: { ...DEFAULT_SETTINGS, ...stored, ...patch } });
+  });
+  settingsQueue = run.catch(() => {});
+  return run;
+}
+
+/**
+ * The user's emergency brake. By the first await, no call can do anything more: new ones are
+ * refused, running ones have lost their tab (every session is closed) and see paused().
+ * Resolves once the tabs are let go of and the pause is stored.
+ */
+function pause(reason) {
+  pauses++;
+  settings = { ...settings, paused: true, pausedReason: reason };
+  pausing = withTimeout(Promise.all([pausing, detachAll('paused')]), RELEASE_MS, null).catch(() => {});
+  if (settingsLoaded) updateActionIcon(status, settings).catch(() => {}); // else init does
+  return Promise.all([pausing, updateSettings({ paused: true, pausedReason: reason })]);
+}
+
+async function resume() {
+  const before = pauses;
+  await pausing;
+  if (pauses !== before) return; // paused again since this click
+  settings = { ...settings, paused: false, pausedReason: null };
   updateActionIcon(status, settings).catch(() => {});
+  await updateSettings({ paused: false, pausedReason: null });
 }
 
 function onStorageChanged(changes, area) {
-  if (area === 'local' && changes[KEYS.settings]) {
-    settings = { ...DEFAULT_SETTINGS, ...(changes[KEYS.settings].newValue ?? {}) };
-    updateActionIcon(status, settings).catch(() => {});
-  }
+  if (area !== 'local' || !changes[KEYS.settings] || !settingsLoaded) return;
+  const stored = { ...DEFAULT_SETTINGS, ...(changes[KEYS.settings].newValue ?? {}) };
+  // Paused or not is decided here, at the click. A copy written by someone who had read the
+  // settings before it (the settings page, changing the language) must not undo that.
+  const { paused, pausedReason } = settings;
+  settings = { ...stored, paused, pausedReason };
+  if (stored.paused !== paused) updateSettings({ paused, pausedReason }).catch(() => {});
+  updateActionIcon(status, settings).catch(() => {});
 }
 
 // --- messages from the popup / options pages ---------------------------------------------
@@ -182,6 +231,11 @@ function onStorageChanged(changes, area) {
 function onMessage(msg, sender, sendResponse) {
   // Only our own extension pages may send commands.
   if (sender.id !== chrome.runtime.id || !String(sender.url ?? '').startsWith(`chrome-extension://${chrome.runtime.id}/`)) return false;
+  // Pausing works right now, not after whatever handling a message waits for.
+  if (msg?.type === MSG.setPaused && msg.paused === true) {
+    pause('user').then(() => sendResponse({ ok: true }), (e) => sendResponse({ ok: false, error: 'internal', detail: String(e?.message ?? e) }));
+    return true;
+  }
   handleUiMessage(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: 'internal', detail: String(e?.message ?? e) }));
   return true;
 }
@@ -204,10 +258,10 @@ async function handleUiMessage(msg) {
     case MSG.unpair:
       connection.stop();
       await chrome.storage.local.remove(KEYS.pairing);
-      await detachAll().catch(() => {});
+      await detachAll('idle').catch(() => {});
       return { ok: true };
-    case MSG.setPaused:
-      await setPaused(msg.paused === true, 'user');
+    case MSG.setPaused: // paused: true was handled at once (onMessage)
+      await resume();
       return { ok: true };
     case MSG.reconnect:
       connection.reconnectNow();
@@ -237,4 +291,4 @@ async function handleUiMessage(msg) {
 }
 
 // Debug/test hook, reachable only through DevTools / CDP on this service worker.
-self.cctether = { runTool, getStatus: () => status, getSettings: () => settings, pendingEmulations, existingSession };
+self.cctether = { runTool, onCall, getStatus: () => status, getSettings: () => settings, pendingEmulations, existingSession };

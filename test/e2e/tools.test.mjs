@@ -237,7 +237,7 @@ after(async () => {
 // ---- tests that need no browser --------------------------------------------------------------
 
 test('tool names and arguments match the server definitions', async () => {
-  const { TOOLS } = await import(join(ROOT, 'server', 'src', 'tools.js'));
+  const { TOOLS, toolTimeoutMs } = await import(join(ROOT, 'server', 'src', 'tools.js'));
   // The extension modules touch chrome.* at load time: give them an inert stub.
   const inert = new Proxy(function () {}, { get: (_t, k) => (k === 'then' ? undefined : inert), apply: () => inert });
   const saved = globalThis.chrome;
@@ -249,6 +249,12 @@ test('tool names and arguments match the server definitions', async () => {
       // serverOnly arguments are handled by the service and never reach the extension.
       const props = Object.keys(t.inputSchema.properties).filter((k) => !(t.serverOnly ?? []).includes(k));
       assert.deepEqual([...ext.TOOL_ARGS[t.name]].sort(), props.sort(), `arguments of ${t.name}`);
+      // How long the service waits for an answer: the extension's deadlines count on it.
+      const file = (chars) => ({ files: [{ data: 'A'.repeat(chars) }, { data: 'AAAA' }] });
+      for (const more of [{}, { timeout_ms: 1234, hold_ms: 700 }, { full_page: true }, { full_page: true, ref: 'e1' }, { full_page: true, selector: 'p' }, { selector: 'p' }, file(3_000_000), file(40_000_000)]) {
+        const args = { ...file(4), ...more };
+        assert.equal(ext.toolWaitMs(t.name, args), toolTimeoutMs(t.name, args), `time limit of ${t.name}`);
+      }
     }
     // Every tool has a name in the popup's activity log, in both languages.
     const { STRINGS } = await import(join(EXT, 'shared', 'strings.js'));
@@ -1056,6 +1062,9 @@ async function leaveAndRejoin(tab) {
   await rejoin(tab);
 }
 
+/** What a call says whose tab left the group under it. */
+const takenOut = (tab) => new RegExp(`^The user took tab ${tab} out of the cctether group while this call was running, which stopped it\\.`);
+
 /** Put a tab back into the cctether group of its window (or a new one). */
 async function rejoin(tab) {
   await swEval(`(async () => {
@@ -1327,8 +1336,8 @@ test('resize_viewport: a detach while the command is on its way does not lose th
 
     // Chrome applies the override, then the session ends before cctether hears back.
     await injectOnce(tab, 'Emulation.setDeviceMetricsOverride', 'detach-after');
-    const e = await fails('resize_viewport', { tab, width: 390, height: 844 }, 'no_tab');
-    assert.match(e.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const e = await fails('resize_viewport', { tab, width: 390, height: 844 }, 'not_shared');
+    assert.match(e.message, takenOut(tab));
     await until(async () => (await storedVp(tab))?.width === 390, 'the override to be stored');
     assert.deepEqual(await storedFor(tab), { viewport: { width: 390, height: 844 } });
     await rejoin(tab);
@@ -1348,7 +1357,7 @@ test('resize_viewport: a detach while the command is on its way does not lose th
     // Reset, and the session ends before the clear reaches Chrome: the override was not cleared
     // by cctether, it ended with the session, so it is reported.
     await injectOnce(tab, 'Emulation.clearDeviceMetricsOverride', 'detach-before');
-    await fails('resize_viewport', { tab, reset: true }, 'no_tab');
+    await fails('resize_viewport', { tab, reset: true }, 'not_shared');
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, lostNoteRe(500, 700));
 
@@ -1356,8 +1365,8 @@ test('resize_viewport: a detach while the command is on its way does not lose th
     // dropSession() recorded stands (the override ended with the session; reported once).
     await ok('resize_viewport', { tab, width: 390, height: 844 });
     await injectOnce(tab, 'Emulation.clearDeviceMetricsOverride', 'detach-after');
-    const late = await fails('resize_viewport', { tab, reset: true }, 'no_tab');
-    assert.match(late.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const late = await fails('resize_viewport', { tab, reset: true }, 'not_shared');
+    assert.match(late.message, takenOut(tab));
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, lostNoteRe(390, 844));
     await until(async () => (await storedFor(tab)) === null, 'the entry to go once reported');
@@ -1428,8 +1437,8 @@ test('resize_viewport: a reset that returns after its session ended leaves a new
     await ok('resize_viewport', { tab, width: 500, height: 700 });
     await release();
     const old = await resetting;
-    assert.ok(!old.ok && old.code === 'no_tab', JSON.stringify(old));
-    assert.match(old.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    assert.ok(!old.ok && old.code === 'not_shared', JSON.stringify(old));
+    assert.match(old.message, takenOut(tab));
     await until(async () => { const v = await storedVp(tab); return v?.width === 500 && v?.height === 700; }, '500×700 to stay stored', 2000);
     assert.deepEqual(await storedFor(tab), { viewport: { width: 500, height: 700 } });
     assert.match((await ok('list_tabs')).text, new RegExp(`tab ${tab}: .*viewport override 500×700`));
@@ -1660,8 +1669,8 @@ test('set_color_scheme / resize_viewport: detaches in flight or during the check
   try {
     // Chrome applies the scheme, then the session ends before cctether hears back.
     await injectOnce(tab, 'Emulation.setEmulatedMedia', 'detach-after');
-    const e1 = await fails('set_color_scheme', { tab, scheme: 'dark' }, 'no_tab');
-    assert.match(e1.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const e1 = await fails('set_color_scheme', { tab, scheme: 'dark' }, 'not_shared');
+    assert.match(e1.message, takenOut(tab));
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, schemeNoteRe('dark'));
     await atScheme(tab, false);
@@ -1677,15 +1686,15 @@ test('set_color_scheme / resize_viewport: detaches in flight or during the check
 
     // "system", and the session ends before it reaches Chrome: the override ended with the session.
     await injectOnce(tab, 'Emulation.setEmulatedMedia', 'detach-before');
-    await fails('set_color_scheme', { tab, scheme: 'system' }, 'no_tab');
+    await fails('set_color_scheme', { tab, scheme: 'system' }, 'not_shared');
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, schemeNoteRe('light'));
 
     // The session ends during the check after the command (the page reads that follow it).
     const duringCheck = async (args, after, note) => {
       await injectOnce(tab, 'Runtime.callFunctionOn', 'detach-after', { after });
-      const e = await fails(args.scheme ? 'set_color_scheme' : 'resize_viewport', { tab, ...args }, 'no_tab');
-      assert.match(e.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+      const e = await fails(args.scheme ? 'set_color_scheme' : 'resize_viewport', { tab, ...args }, 'not_shared');
+      assert.match(e.message, takenOut(tab));
       await rejoin(tab);
       const rp = (await ok('read_page', { tab })).text;
       if (note) assert.match(rp, note);

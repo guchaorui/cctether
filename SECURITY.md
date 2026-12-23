@@ -24,7 +24,7 @@ Only the latest release gets security fixes.
 
 **A leaked connection code.** `cctether rotate` makes a new key; the old code stops working at once and the connected browser is dropped. Pair again with the new code.
 
-You stay in control: the toolbar icon shows the connection state, the popup lists recent actions, **Pause** stops every tool immediately, and Chrome shows its "started debugging this browser" bar whenever cctether is attached to a tab (clicking **Cancel** on it pauses cctether).
+You stay in control: the toolbar icon shows the connection state, the popup lists recent actions, **Pause** stops every tool the moment you click it, running ones too (only what Chrome was already told to do can't be taken back), and Chrome shows its "started debugging this browser" bar whenever cctether is attached to a tab (clicking **Cancel** on it pauses cctether).
 
 ## What it doesn't protect against
 

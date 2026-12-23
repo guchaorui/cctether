@@ -10,7 +10,7 @@
 import { ToolError } from './errors.js';
 import { q, fmtBytes } from './util.js';
 import { isShared } from '../tabs.js';
-import { describeDialog, dialogHint, isContextGone } from '../debugger.js';
+import { describeDialog, dialogHint, endedWhy, isContextGone } from '../debugger.js';
 import { tabSummary } from './browser.js';
 import { settle } from './input.js';
 
@@ -99,8 +99,8 @@ export async function uploadFile({ tab, s, startedAt = Date.now(), paused = () =
   /** Why the files may not be given now, as [code, why], or null. Synchronous. */
   const blockedNow = () => {
     if (cancelled()) return ['cancelled', 'it was cancelled'];
-    if (s.closed) return ['not_shared', 'cctether no longer has the tab (it left the cctether group, or was paused or closed)'];
     if (paused()) return ['paused', 'cctether was paused'];
+    if (s.closed) return ['not_shared', `cctether no longer has the tab (${endedWhy(s)})`];
     if (!live()) return ['disconnected', 'the connection to the cctether service dropped'];
     if (dialog) return ['dialog_open', `${dialogKind(dialog)} opened`];
     if (w.st.committed) return ['navigated', 'the page navigated'];
