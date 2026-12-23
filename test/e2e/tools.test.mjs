@@ -3228,7 +3228,8 @@ test('mute_tab decides from a read taken right before writing: leaving the group
   } finally {
     await openGate();
     await swEval('self.__paused = false');
-    await ok('close_tab', { tab });
+    // Not with close_tab: it refuses a tab outside the group, which would hide why the test failed.
+    await swEval(`chrome.tabs.remove(${tab})`);
   }
 });
 
