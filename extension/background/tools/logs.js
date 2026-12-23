@@ -190,9 +190,10 @@ async function responseBody(s, e) {
 
 async function requestBody(s, e) {
   if (e.postData == null && !e.hasPostData) return [];
-  // Kept when it was sent, if it is short enough and has no files.
+  // Kept when it was sent, if it is short enough and has no files. If not all of it is text, ask
+  // Chrome for the bytes: what it reported then is a guess at how to read them.
   let b = e.postData == null ? null : readableBody(e.postData, false);
-  if (b?.text != null) return bodyText('Request body', e.postData, e.postDataLength);
+  if (b?.text != null && !b.binary) return bodyText('Request body', e.postData, e.postDataLength);
   try {
     const type = Object.entries(e.requestHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
     const r = await s.send('Network.getRequestPostData', { requestId: e.requestId }, { timeoutMs: 5000 });

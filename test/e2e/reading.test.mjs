@@ -383,9 +383,12 @@ test('network: request bodies are readable, with their true length', async () =>
     await post('raw', bin);
     await post('blob', new Blob([bin]));
     await post('utf8', new Blob([new TextEncoder().encode('text ünd ' + '\\u{1F600}')]));
+    // Put together by the page itself: Chrome reports it at once, but the wrong way round (as Latin-1).
+    const byHand = ['--XX\\r\\nContent-Disposition: form-data; name="who"\\r\\n\\r\\nZoë\\r\\n--XX\\r\\nContent-Disposition: form-data; name="pic"; filename="q.png"\\r\\n\\r\\n', bin, '\\r\\n--XX--'];
+    await post('hand', await new Blob(byHand).arrayBuffer(), { 'content-type': 'multipart/form-data; boundary=XX' });
     return 1;
   })()`);
-  const list = await until('network_requests', { tab, pattern: '/up?' }, (t) => /up\?utf8/.test(t) && !/pending/.test(t));
+  const list = await until('network_requests', { tab, pattern: '/up?' }, (t) => /up\?hand/.test(t) && !/pending/.test(t));
   const bodyOf = async (name) => {
     const t = await ok('network_requests', { tab, id: idOf(list, new RegExp(`/up\\?${name}( |$)`)) });
     return /\n(Request body[\s\S]*?)\n\nResponse headers/.exec(t)[1];
@@ -405,6 +408,9 @@ test('network: request bodies are readable, with their true length', async () =>
   assert.equal(await bodyOf('raw'), 'Request body: binary (3000 bytes), not shown.');
   assert.equal(await bodyOf('blob'), 'Request body: binary (3000 bytes), not shown.');
   assert.match(await bodyOf('utf8'), /^Request body \(\d+ characters\):\ntext ünd \u{1F600}$/u);
+  const hand = await bodyOf('hand');
+  assert.match(hand, /^Request body \(3\d\d\d bytes; parts that are not text are only named\):\n--XX\r?\n/);
+  assert.match(hand, /name="who"\r?\n\r?\nZoë\r?\n--XX[\s\S]*filename="q\.png"\r?\n\r?\n\[binary, 3000 bytes\]\r?\n--XX--$/);
   await close(tab);
 });
 
