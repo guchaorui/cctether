@@ -107,8 +107,8 @@ iv    = 0x00000000 | counter (64-bit unsigned, big-endian)
 | `welcome` | service → extension | `server`: service version | First encrypted message. The extension treats the connection as up only after decrypting it. |
 | `info` | extension → service | `extension`, `browser`, `platform` (strings); `frag`: true if it takes fragments from the service (0.8.0 and later) | Sent once after `welcome`; shown by `cctether status`. |
 | `ping` | extension → service | | Every 10 s. |
-| `pong` | service → extension | | Reply to `ping`. If nothing at all arrives from the service within 10 s of a `ping` (a `pong`, or any other frame), the extension reconnects. The service closes a connection that has sent nothing for 60 s (4408). |
-| `call` | service → extension | `id` (integer), `tool` (string), `args` (object) | Run a browser tool. Calls may overlap. |
+| `pong` | service → extension | | Reply to `ping`. Since 0.11.0 the service also sends one unasked while bytes keep arriving from the extension and it has sent nothing for 3 s: on a slow line a `ping` waits behind a large result, and the extension would take the silence for a dead connection. If nothing at all arrives from the service within 10 s of a `ping` (a `pong`, or any other frame), the extension reconnects. The service closes a connection that has sent nothing for 60 s (4408). |
+| `call` | service → extension | `id` (integer), `tool` (string), `args` (object); `session` (string, optional, 0.11.0 and later) | Run a browser tool. Calls may overlap. `session` says which client session the call comes from (8 to 64 letters, digits or `-`): the extension keeps a current tab for each, used when `args` has no `tab`. It is a label, not a credential. Without it, all calls count as one session. |
 | `result` | extension → service | `id`, `ok` (boolean), then `data` if ok, else `error`: `{ code, message }` | `data` is MCP tool content: `{ "content": [ { "type": "text", "text": … } \| { "type": "image", "data": <base64>, "mimeType": … } ] }`. |
 | `frag` | extension → service | `s` (string), `end` (true on the last piece) | A piece of a larger message; see below. |
 | `frag` | service → extension | `i`, `n` (integers), `s` (string) | Piece `i` of `n` of an `upload_file` call; see below. |
@@ -119,7 +119,7 @@ The extension runs only tools on its fixed list, with arguments checked against 
 
 ### Fragments
 
-**From the extension.** A single message from the extension may be large (a full-page screenshot can be tens of megabytes), but a frame may not exceed 1 MiB. The service accepts up to 32 MiB (UTF-8 bytes) of reassembled JSON text; the extension stays under that by replacing any result over 30 MiB with a `too_large` error. The extension splits the JSON text of a large message into slices of at most 120,000 characters and sends each as its own encrypted `{"t":"frag","s":"<slice>"}`; the last one has `"end": true`. The service joins the slices and parses the result as one message. Other messages can't be interleaved with a fragmented one.
+**From the extension.** A single message from the extension may be large (a full-page screenshot can be tens of megabytes), but a frame may not exceed 1 MiB. The service accepts up to 32 MiB (UTF-8 bytes) of reassembled JSON text; the extension stays under that by replacing any result over 30 MiB with a `too_large` error. The extension splits the JSON text of a large message into slices of at most 32,000 characters (120,000 before 0.11.0) and sends each as its own encrypted `{"t":"frag","s":"<slice>"}`; the last one has `"end": true`. The service joins the slices and parses the result as one message. Other messages can't be interleaved with a fragmented one.
 
 **From the service** (0.8.0 and later, only for `upload_file`, whose call carries file contents). The service sends an `upload_file` call bigger than one fragment (16 KiB) this way, and only if the extension's `info` said `"frag": true`; to an extension that didn't, the call is refused before anything is sent.
 
@@ -156,6 +156,7 @@ Sent as a text frame right before the service closes:
 ## Limits and rate limiting
 
 - At most 16 connections may be in the handshake at once; more get HTTP 503.
+- After refusing a connection or failing its handshake, the service sends the reason and the close frame, reads nothing more from it, and drops it after 1 s if it hasn't closed by then. These connections don't count towards the 16.
 - Failed handshakes are counted per client address: 5 failures within a minute block that address for 5 minutes. What counts: a binary or oversized frame during the handshake, a message that isn't valid JSON, the wrong message type, a malformed nonce, a wrong `cp`, and not finishing within 5 seconds.
 - What doesn't count: hanging up at any point before the timeout (a genuine extension hangs up when the server fails to prove itself, and `cctether check` hangs up on purpose after the challenge), a protocol version mismatch, a rejected Origin, and connections refused because the address is already blocked.
 - The client address is the TCP peer. When `trustProxy` is on (by default when the public address is `wss://` on another host, meaning a local reverse proxy is in front), connections from `127.0.0.1` use the last entry of `X-Forwarded-For` instead.
