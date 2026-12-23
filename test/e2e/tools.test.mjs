@@ -543,17 +543,27 @@ test('alert / confirm / prompt and the dialog_open error', async () => {
   await ok('close_tab', { tab });
 });
 
+// Chrome tells a debugger nothing about a dialog that was open before it attached, and the page
+// behind it doesn't answer: the user has to close it, so the messages must bring that up.
 test('a dialog that was already open before cctether attached', { skip: !HEADED && 'headless Chrome auto-dismisses unhandled dialogs (run with CCTETHER_HEADED=1)' }, async () => {
-  await browser.cdp.send('Target.createTarget', { url: `${base}/pages/alert-on-load.html`, background: true });
-  await new Promise((r) => setTimeout(r, 800));
-  const id = await tabIdFor('alert-on-load.html');
+  const open = async () => {
+    // In front: an alert in a background tab doesn't stop the page.
+    const id = await swEval(`chrome.tabs.create({ url: ${JSON.stringify(`${base}/pages/alert-on-load.html`)}, active: true }).then((t) => t.id)`);
+    await new Promise((r) => setTimeout(r, 1000));
+    const { targetInfos } = await browser.cdp.send('Target.getTargets');
+    const page = await browser.cdp.attach(targetInfos.find((t) => t.type === 'page' && t.url.endsWith('/alert-on-load.html')).targetId);
+    const answers = await Promise.race([page.evaluate('true'), new Promise((r) => setTimeout(r, 500, false))]);
+    await page.detach();
+    if (!answers) return id;
+    await swEval(`chrome.tabs.remove(${id})`); // it lost the focus, which closes an alert
+    return null;
+  };
+  let id = null;
+  for (let i = 0; id === null && i < 4; i++) id = await open();
+  assert.notEqual(id, null, 'an alert that stays open');
   await swEval(`chrome.tabs.group({ tabIds: [${id}] }).then((g) => chrome.tabGroups.update(g, { title: 'cctether' }))`);
-  const t0 = Date.now();
-  const e = await fails('read_page', { tab: id }, 'dialog_open');
-  assert.ok(Date.now() - t0 < 3000, 'fails fast instead of hanging');
-  assert.match(e.message, /alert dialog saying "Early alert"/);
-  await ok('handle_dialog', { tab: id, accept: true });
-  assert.match((await ok('read_page', { tab: id })).text, /shows an alert/);
+  assert.match((await fails('read_page', { tab: id }, 'timeout')).message, /It may be busy or frozen, or show a dialog cctether can't see \(the user can close that\)/);
+  assert.match((await fails('handle_dialog', { tab: id, accept: true }, 'not_found')).message, /one may have opened while cctether was not attached to the tab: the user can close it in Chrome/);
   await ok('close_tab', { tab: id });
 });
 
