@@ -6,7 +6,7 @@ import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
 } from '../tabs.js';
-import { existingSession, session } from '../debugger.js';
+import { existingSession, session, dialogError, endedWhy } from '../debugger.js';
 
 const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '' });
 
@@ -149,13 +149,81 @@ export async function openTab(args, ctx) {
   return { content: [{ type: 'text', text }], tab: t };
 }
 
+/**
+ * Tabs Chrome was told to close that are still there, by id: the page may be asking "Leave site?".
+ * Closing such a tab once more closes it without an answer, and what was entered there is lost.
+ * running: the close_tab call is still waiting; gone: settles when the tab is closed.
+ * @type {Map<number, { running: boolean, gone: Promise<void> }>}
+ */
+const closing = new Map();
+/** For handle_dialog: settles when a tab that close_tab has asked to close is gone; null if none was. */
+export const closingTab = (tabId) => closing.get(tabId)?.gone ?? null;
+
+/** How long to wait for a tab to close: with the debugger (its dialogs are seen at once), and without. */
+const CLOSE_MS = 10000;
+const CLOSE_BLIND_MS = 3000;
+
 export async function closeTab(args, ctx) {
-  const { id } = await resolveTab(args.tab, { sessionId: ctx.sessionId, looks: false });
-  const summary = await tabSummary(id);
+  const tab = await resolveTab(args.tab, { sessionId: ctx.sessionId, looks: false });
+  const summary = summaryOf(tab);
+  try {
+    await closeAsked(tab, ctx);
+  } catch (e) {
+    if (e && typeof e === 'object') e.tab ??= summary;
+    throw e;
+  }
+  return { content: [{ type: 'text', text: `Closed tab ${tab.id}: ${q(summary.title, 100)} ${summary.url}` }], tab: summary };
+}
+
+/** Close a tab as if the user did: the page may ask first. Returns once it is gone, else throws. */
+async function closeAsked(tab, ctx) {
+  const { id } = tab;
+  const { paused, sessionId, deadline } = ctx;
+  // Only an attached tab tells about its dialogs. Where that isn't possible (or takes too long),
+  // close it without. (A discarded tab has no page to ask, and attaching would load it again.)
+  if (!tab.discarded && !(await isRestrictedUrl(tab.pendingUrl || tab.url))) {
+    await withTimeout(session(id, ctx), 2000, null).catch(() => {});
+  }
+  const s = existingSession(id);
+  if (s?.dialog) throw dialogError(id, s.dialog);
+  if (closing.has(id) && !closing.get(id).running) {
+    // The question may have been answered where cctether didn't see it. A page that answers now
+    // isn't waiting for one any more.
+    const mark = closing.get(id);
+    const answers = s && await s.send('Runtime.evaluate', { expression: '1' }, { timeoutMs: 1000 }).then(() => true, () => false);
+    if (answers && closing.get(id) === mark) closing.delete(id);
+  }
   await stillAllowed(ctx, id);
-  await chrome.tabs.remove(id);
-  await clearCurrentTab(id, ctx.sessionId);
-  return { content: [{ type: 'text', text: `Closed tab ${id}: ${q(summary.title, 100)} ${summary.url}` }], tab: summary };
+  if (s?.dialog) throw dialogError(id, s.dialog);
+  if (closing.has(id)) {
+    throw new ToolError('busy', closing.get(id).running ? `Not done: another close_tab for tab ${id} is still under way.`
+      : `Not done: Chrome was asked to close tab ${id} before, and it is still open: the page may be asking the user whether to leave. Closing it again would skip that question and lose what was entered. Ask the user to look at the tab.`);
+  }
+  const mark = { running: true, gone: null };
+  closing.set(id, mark);
+  // Only while this close stands: once it was called off ("Cancel"), the tab closes some other day.
+  const ended = () => closing.get(id) === mark && closing.delete(id);
+  mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, sessionId) : undefined), (e) => { ended(); throw e; });
+  mark.gone.catch(() => {});
+  const waitMs = Math.max(0, Math.min(s ? CLOSE_MS : CLOSE_BLIND_MS, deadline - Date.now()));
+  let timer;
+  const dialog = await Promise.race([
+    mark.gone,
+    new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new ToolError('timeout', `Asked Chrome to close tab ${id}, but it is still open after ${Math.round(waitMs / 1000)} s. ${s ? '' : 'The page may be asking the user whether to leave, which cctether can\'t see here: ask the user to look at the tab. '}list_tabs shows whether it has closed since.`)), waitMs);
+      s?.on((m, p) => {
+        if (m === 'Page.javascriptDialogOpening') resolve(s.dialog);
+        else if (m === 'Page.javascriptDialogClosed' && !p.result) ended();
+        else if (m === 'cctether.detached' && s.endReason !== 'tab_closed') {
+          reject(new ToolError(paused() ? 'paused' : 'not_shared', `Asked Chrome to close tab ${id}, but cctether lost the tab before it was closed (${endedWhy(s)}). It may still close.`));
+        }
+      });
+    }),
+  ]).finally(() => { clearTimeout(timer); mark.running = false; });
+  if (!dialog) return;
+  if (dialog.type !== 'beforeunload') throw dialogError(id, dialog);
+  throw new ToolError('dialog_open', `Tab ${id} is not closed yet: the page asks "Leave site?", as something entered there may not be saved. `
+    + 'handle_dialog with accept: true closes the tab, and what was entered is lost; accept: false keeps the tab open. If you did not enter it yourself, ask the user first.');
 }
 
 // ---- mute_tab ----------------------------------------------------------------------------------

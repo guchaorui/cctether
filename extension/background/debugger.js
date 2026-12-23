@@ -2,8 +2,9 @@
 //
 // Each session keeps per-tab buffers (console, network, the open JS dialog), tracks execution
 // contexts so the 'cctether' isolated world can be re-created after navigation, and detaches
-// after IDLE_MS without tool calls. app.js gets told about the attached-tab count and about the
-// user pressing "Cancel" on Chrome's "is debugging this browser" bar.
+// after IDLE_MS without tool calls (not while a dialog waits for an answer). app.js gets told about
+// the attached-tab count and about the user pressing "Cancel" on Chrome's "is debugging this
+// browser" bar.
 // Emulations (resize_viewport, set_color_scheme) only live as long as the session; when a session
 // that had one ends, the tab is noted in lostEmulations so the next tool call on it can say so
 // (tools/index.js). They are also kept in chrome.storage.session, so that still works after the
@@ -225,7 +226,9 @@ class TabSession {
     clearTimeout(this.idleTimer);
     if (this.closed) return;
     this.idleTimer = setTimeout(() => {
-      if (this.busy > 0) this.touch();
+      // An open dialog (Claude may be asking the user what to answer) could not be answered any
+      // more: a later session doesn't get to know of it.
+      if (this.busy > 0 || this.dialog) this.touch();
       else detach(this.tabId, 'idle');
     }, IDLE_MS);
   }

@@ -1,6 +1,6 @@
 // End-to-end tests for what decides whether and where a call acts: the current tab of each
 // Claude Code session, the user's pause and taking a tab out of the group at any moment of a
-// running call, and calls taking turns on a tab.
+// running call, calls taking turns on a tab, and the dialogs of a page.
 //
 // Calls go through onCall, the way the connection hands them over (self.cctether, app.js).
 // Run: node --test test/e2e/sessions.test.mjs
@@ -30,6 +30,9 @@ const PAGES = {
     <p><input id="a" placeholder="A"> <input id="b" placeholder="B"> <button id="go" onclick="clicks++">Go</button></p>
     <div style="height:3000px"></div>
     <script>let clicks = 0; const log = []; addEventListener('focusin', (e) => log.push(e.target.id));</script>`,
+  // Asks before it is left once something was typed.
+  '/unsaved': `<!doctype html><title>Unsaved</title><input id="a">
+    <script>addEventListener('beforeunload', (e) => { if (document.getElementById('a').value) e.preventDefault(); });</script>`,
   '/plain': '<!doctype html><title>Plain</title><p>Nothing here</p>',
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
   '/doc.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
@@ -592,6 +595,152 @@ test('an old call does nothing in the session of a new one, and a pause also sto
   assert.equal(o.code, 'paused');
   assert.match(o.text, /^Opened tab \d+ and began to load .*\/never in it, but then the user paused cctether\./);
   await setPaused(false);
+});
+
+// ---- dialogs -------------------------------------------------------------------------------------
+
+test('closing a tab with unsaved input: the page asks, and only an answer to that closes it', async () => {
+  const tab = await newTab('/unsaved?draft');
+  await ok('type', { tab, selector: '#a', text: 'draft' }, S(7));
+  const page = await pageOf(tab);
+  await page.send('Page.enable');
+  const there = () => ui.evaluate(`chrome.tabs.get(${tab}).then(() => true, () => false)`);
+  const ask = async () => {
+    const t0 = Date.now();
+    const text = await fails('close_tab', { tab }, S(7), 'dialog_open');
+    assert.ok(Date.now() - t0 < 1000, `answered after ${Date.now() - t0} ms`);
+    assert.match(text, new RegExp(`^Tab ${tab} is not closed yet: the page asks "Leave site\\?".* accept: true closes the tab, and what was entered is lost; accept: false keeps the tab open\\.`));
+  };
+  await ask();
+  // Closing it once more would close it without an answer.
+  assert.match(await fails('close_tab', { tab }, S(7), 'dialog_open'), /^A "Leave site\?" \(beforeunload\) dialog is open in tab/);
+  assert.match(await fails('close_tab', { tab }, S(8), 'dialog_open'), /dialog is open in tab/);
+  assert.ok(await there());
+  // "Cancel": it stays, with what was entered, and is still the session's tab.
+  assert.match(await ok('handle_dialog', { accept: false }, S(7)), /^Dismissed the beforeunload dialog\.$/);
+  assert.match(await ok('evaluate', { expression: 'a.value' }, S(7)), /"draft"/);
+  // The user cancels it in Chrome: then the next close asks again.
+  await ask();
+  await page.send('Page.handleJavaScriptDialog', { accept: false });
+  await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).dialog`), 'the dialog to go');
+  await ask();
+  // "Leave": the tab is gone, and the session that closed it has no current tab.
+  assert.equal(await ok('handle_dialog', { tab, accept: true }, S(8)), 'Accepted the beforeunload dialog. The tab was closed.');
+  assert.equal(await there(), false);
+  assert.match(await ok('list_tabs', {}, S(7)), /^No tabs are shared/);
+  const other = await newTab('/form?other');
+  assert.match(await ok('list_tabs', {}, S(7)), /you have no current tab yet/);
+  assert.match(await ok('list_tabs', {}, S(8)), new RegExp(`your current tab \\(tab ${tab}\\) was closed`));
+
+  // Called off; the user closes the tab later: the session is told so.
+  const later = await newTab('/unsaved?later');
+  await ok('type', { tab: later, selector: '#a', text: 'draft' }, S(7));
+  await fails('close_tab', { tab: later }, S(7), 'dialog_open');
+  await ok('handle_dialog', { accept: false }, S(7));
+  await ok('evaluate', { expression: 'a.value = ""' }, S(7));
+  await closeTabs(later);
+  assert.match(await fails('find', { selector: 'p' }, S(7), 'no_tab'), new RegExp(`^Not done: your current tab \\(tab ${later}\\) was closed\\.`));
+});
+
+test('closing a tab cctether is not attached to: it attaches first, and never closes over a question', async () => {
+  // Typed in by the user.
+  const tab = await newTab('/unsaved?by-hand');
+  const page = await pageOf(tab);
+  await page.evaluate('a.focus()');
+  await page.send('Input.insertText', { text: 'by hand' });
+  assert.equal(await attached(tab), true, 'by the test');
+  await page.detach();
+  assert.equal(await attached(tab), false);
+  await fails('close_tab', { tab }, S(7), 'dialog_open');
+  await ok('handle_dialog', { tab, accept: false }, S(7));
+
+  // It can't attach: it closes the tab anyway, but can't see why that takes so long. Whatever the
+  // page may be asking then isn't skipped by closing it once more.
+  await setPaused(true); // lets go of the tab
+  await setPaused(false);
+  const user = await pageOf(tab);
+  await user.send('Page.enable');
+  await shorterWaits((ms) => ([1000, 2000, 3000].includes(ms) ? 300 : ms));
+  await sw.evaluate(`self.realAttach = chrome.debugger.attach;
+    chrome.debugger.attach = async () => { throw new Error('Cannot attach to this target.'); }; true`);
+  const text = await fails('close_tab', { tab }, S(7), 'timeout');
+  assert.match(text, new RegExp(`^Asked Chrome to close tab ${tab}, but it is still open after 3 s\\. The page may be asking the user whether to leave`));
+  assert.match(await fails('close_tab', { tab }, S(7), 'busy'), new RegExp(`^Not done: Chrome was asked to close tab ${tab} before, and it is still open`));
+  await sw.evaluate('chrome.debugger.attach = self.realAttach, true');
+  const again = await call('close_tab', { tab }, S(7)); // whether Chrome tells of the dialog now or not
+  await shorterWaits(null);
+  assert.ok(!again.ok && ['busy', 'dialog_open'].includes(again.code), again.text);
+  assert.equal(await tabUrl(tab), `${base}/unsaved?by-hand`);
+  // The user answers "Cancel". Once the page works again, it isn't asking any more.
+  await user.send('Page.handleJavaScriptDialog', { accept: false });
+  await fails('close_tab', { tab }, S(7), 'dialog_open');
+  assert.match(await ok('handle_dialog', { tab, accept: true }, S(7)), /The tab was closed\.$/);
+});
+
+test('handle_dialog answers the dialog it read, and no other', async () => {
+  const tab = await newTab('/form?dialogs');
+  const page = await pageOf(tab);
+  await page.send('Page.enable');
+  const open = () => sw.evaluate(`self.cctether.existingSession(${tab})?.dialog?.message ?? null`);
+  await ok('evaluate', { tab, expression: 'setTimeout(() => { window.one = confirm("one"); window.two = confirm("two"); }), 1' }, S(9));
+  await until(async () => (await open()) === 'one', 'the first dialog');
+
+  // While the call is on its way, the user answers it in Chrome, and the page asks the next thing.
+  const answer = async (args) => {
+    await hold('tabGroups\\.get', 2); // 1: whose tab, 2: the tab's address before
+    const answering = call('handle_dialog', { tab, ...args }, S(9));
+    await held();
+    return { answering };
+  };
+  let { answering } = await answer({ accept: true });
+  await page.send('Page.handleJavaScriptDialog', { accept: false });
+  await until(async () => (await open()) === 'two', 'the second dialog');
+  await letGo();
+  let r = await answering;
+  assert.equal(r.code, 'dialog_open', r.text);
+  assert.match(r.text, new RegExp(`^Not done: the confirm dialog "one" was closed meanwhile, and a JavaScript confirm dialog saying "two" is open in tab ${tab} now\\.`));
+  assert.equal(await open(), 'two', 'the second one is still open');
+  // Answered by the user, and no other one: nothing to answer.
+  ({ answering } = await answer({ accept: true }));
+  await page.send('Page.handleJavaScriptDialog', { accept: false });
+  await until(async () => (await open()) === null, 'the second dialog to go');
+  await letGo();
+  r = await answering;
+  assert.equal(r.code, 'not_found', r.text);
+  assert.match(r.text, /^Not done: the confirm dialog "two" in tab \d+ was closed before cctether could answer it\.$/);
+  assert.deepEqual(await page.evaluate('[one, two]'), [false, false]);
+
+  // One dialog right after the other: the answer to the first leaves the second known.
+  await ok('evaluate', { tab, expression: 'setTimeout(() => { window.one = confirm("one"); window.two = confirm("two"); }), 1' }, S(9));
+  await until(async () => (await open()) === 'one', 'the first dialog');
+  await hold('.*handleJavaScriptDialog'); // the next one opens before Chrome's answer is there
+  const first = call('handle_dialog', { tab, accept: true }, S(9));
+  await held();
+  await until(async () => (await open()) === 'two', 'the second dialog');
+  await letGo();
+  assert.match((await first).text, /^Accepted the confirm dialog "one"\. A JavaScript confirm dialog saying "two" is open in tab/);
+  assert.match(await fails('find', { tab, selector: 'p' }, S(9), 'dialog_open'), /saying "two"/);
+  assert.equal(await ok('handle_dialog', { tab, accept: true }, S(9)), 'Accepted the confirm dialog "two".');
+  assert.deepEqual(await page.evaluate('[one, two]'), [true, true]);
+
+  // None that cctether knows of: nothing is sent, and it says what else there may be.
+  await sw.evaluate('self.trace.calls = [], true');
+  assert.match(await fails('handle_dialog', { tab, accept: true }, S(9), 'not_found'), /^No JavaScript dialog is open in tab \d+ that cctether knows of\..* the user can close it in Chrome\.$/);
+  assert.ok(!(await sw.evaluate('self.trace.calls')).some((c) => /handleJavaScriptDialog/.test(c)));
+});
+
+test('cctether stays attached while a dialog waits for an answer', async () => {
+  await sw.evaluate(`self.realTimeout = self.setTimeout;
+    self.setTimeout = (fn, ms, ...a) => { if (ms === 300_000) self.idle = fn; return self.realTimeout(fn, ms, ...a); }; true`);
+  const tab = await newTab('/form?idle');
+  await ok('evaluate', { tab, expression: 'setTimeout(() => confirm("Sure?")), 1' }, S(9));
+  await until(() => sw.evaluate(`!!self.cctether.existingSession(${tab}).dialog`), 'the dialog');
+  await sw.evaluate('self.idle(), true'); // 5 minutes without a call
+  assert.equal(await attached(tab), true);
+  assert.match(await ok('handle_dialog', { accept: true }, S(9)), /^Accepted the confirm dialog "Sure\?"/);
+  await sw.evaluate('self.idle(), true');
+  await until(async () => !(await attached(tab)), 'cctether to let go');
+  await sw.evaluate('self.setTimeout = self.realTimeout, true');
 });
 
 // ---- taking turns -------------------------------------------------------------------------------

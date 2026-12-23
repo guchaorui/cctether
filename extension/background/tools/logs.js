@@ -3,8 +3,8 @@
 
 import { ToolError } from './errors.js';
 import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
-import { CdpError } from '../debugger.js';
-import { tabSummary } from './browser.js';
+import { CdpError, describeDialog, dialogHint } from '../debugger.js';
+import { tabSummary, closingTab } from './browser.js';
 import { settle } from './input.js';
 import { safeHeaders, fmtExpiry } from '../netinfo.js';
 
@@ -229,24 +229,37 @@ export async function networkRequests({ tab, s }, args) {
 
 export async function handleDialog({ tab, s }, args) {
   const d = s.dialog;
+  if (!d) {
+    throw new ToolError('not_found', `No JavaScript dialog is open in tab ${tab.id} that cctether knows of. `
+      + 'If the page seems frozen, one may have opened while cctether was not attached to the tab: the user can close it in Chrome.');
+  }
+  const what = `the ${d.type} dialog${d.message ? ` ${q(d.message, 200)}` : ''}`;
   const before = (await tabSummary(tab.id)).url;
   const params = { accept: args.accept };
   if (args.accept && args.text != null) params.promptText = args.text;
+  const closes = args.accept && d.type === 'beforeunload' ? closingTab(tab.id) : null;
   const w = s.navWatch();
   try {
+    // The answer is meant for that dialog, and for no other: checked with nothing awaited between
+    // this and sending it (send() itself would wait for a check of the tab's sharing).
+    while (s.scopeCheck) await s.scopeCheck;
+    if (s.dialog && s.dialog !== d) {
+      throw new ToolError('dialog_open', `Not done: ${what} was closed meanwhile, and ${describeDialog(s.dialog)} is open in tab ${tab.id} now. ${dialogHint(s.dialog)}`);
+    }
+    const closed = () => new ToolError('not_found', `Not done: ${what} in tab ${tab.id} was closed before cctether could answer it.`);
+    if (!s.dialog && !s.closed) throw closed();
     try {
       await s.send('Page.handleJavaScriptDialog', params, { timeoutMs: 5000 });
     } catch (e) {
-      if (e instanceof CdpError && /no dialog/i.test(e.cdpMessage)) {
-        s.dialog = null;
-        throw new ToolError('not_found', `No JavaScript dialog is open in tab ${tab.id}.`);
-      }
-      throw e;
+      if (!(e instanceof CdpError && /no dialog/i.test(e.cdpMessage))) throw e;
+      if (s.dialog === d) s.dialog = null;
+      throw closed();
     }
-    s.dialog = null;
-    const what = d ? `the ${d.type} dialog${d.message ? ` ${q(d.message, 200)}` : ''}` : 'the dialog';
-    const lines = [`${args.accept ? 'Accepted' : 'Dismissed'} ${what}${params.promptText != null && d?.type === 'prompt' ? ` with the answer ${q(params.promptText, 200)}` : ''}.`];
-    if (args.text != null && d && d.type !== 'prompt') lines.push('(`text` was ignored: it is only used for prompt dialogs.)');
+    if (s.dialog === d) s.dialog = null; // the page may have opened the next one already
+    const lines = [`${args.accept ? 'Accepted' : 'Dismissed'} ${what}${params.promptText != null && d.type === 'prompt' ? ` with the answer ${q(params.promptText, 200)}` : ''}.`];
+    if (args.text != null && d.type !== 'prompt') lines.push('(`text` was ignored: it is only used for prompt dialogs.)');
+    // "Leave" lets the close_tab that was asking go on: the tab is gone in a moment.
+    if (closes) await Promise.race([closes.catch(() => {}), s.sleep(3000)]);
     const note = await settle(s, w, tab.id, before, { startMs: 300 });
     if (note) lines.push(note);
     return { content: [text(lines.join(' '))] };
