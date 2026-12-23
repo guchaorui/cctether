@@ -22,6 +22,8 @@ const MAX_PENDING_HANDSHAKES = 16;
 const REFUSED_LINGER_MS = 1000;
 /** While bytes come from the extension and nothing was sent to it for this long, it gets a pong unasked. */
 const QUIET_MS = 3000;
+/** The extension reconnects by itself after a lost connection or a restart, nearly always within this. */
+const RECONNECT_MS = 30_000;
 /**
  * While fragments go to the extension, the next one is sent only once the socket's own buffer is
  * below this: memory stays bounded, and a pong isn't stuck behind all of them (SPEC §4.4).
@@ -90,11 +92,14 @@ export class Gateway extends EventEmitter {
   #idleTimeoutMs;
   #refusedLingerMs;
   #quietMs;
+  #reconnectMs;
+  /** Since when a browser is missing that will come back by itself. */
+  #missingSince = performance.now();
 
   constructor({
     key, extensionIds, path = '/cctether', version, log = () => {}, limiter = new FailureLimiter(),
     handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS, refusedLingerMs = REFUSED_LINGER_MS,
-    quietMs = QUIET_MS, trustProxy = false,
+    quietMs = QUIET_MS, reconnectMs = RECONNECT_MS, trustProxy = false,
   }) {
     super();
     this.trustProxy = trustProxy;
@@ -102,6 +107,7 @@ export class Gateway extends EventEmitter {
     this.#idleTimeoutMs = idleTimeoutMs;
     this.#refusedLingerMs = refusedLingerMs;
     this.#quietMs = quietMs;
+    this.#reconnectMs = reconnectMs;
     this.#key = key;
     this.#origins = new Set(extensionIds.map((id) => `chrome-extension://${id}`));
     this.#path = path;
@@ -148,6 +154,11 @@ export class Gateway extends EventEmitter {
   status() {
     const b = this.#browser;
     return b ? { connected: true, since: b.since, ip: b.ip, info: b.info } : { connected: false };
+  }
+
+  /** No browser is connected, but the last one dropped (or the service started) only seconds ago. */
+  get awaitingBrowser() {
+    return !this.#browser && performance.now() - this.#missingSince < this.#reconnectMs;
   }
 
   /**
@@ -315,6 +326,8 @@ export class Gateway extends EventEmitter {
     conn.once('closed', (why) => {
       if (this.#browser === conn) {
         this.#browser = null;
+        // With a new key it can't come back before the user has pasted the new code.
+        this.#missingSince = why === 'key_changed' ? -Infinity : performance.now();
         this.#log(`browser disconnected (${why})`);
         this.emit('browser', this.status());
       }

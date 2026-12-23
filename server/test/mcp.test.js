@@ -67,6 +67,20 @@ test('tools/call with no browser explains what the user should do', async () => 
   assert.match(out[0].result.content[0].text, /No browser is connected[\s\S]*cctether pair/);
 });
 
+test('tools/call just after the browser dropped or the service started: it comes back by itself, the user need not do anything', async () => {
+  const browser = { awaitingBrowser: true, call: async () => { throw new GatewayError('no_browser', 'x'); } };
+  const { out, send } = session(browser);
+  for (const [name, args] of [['list_tabs', {}], ['upload_file', { files: ['a.pdf'], tab: 1, origin: 'https://example.com' }]]) {
+    browser.awaitingBrowser = true;
+    await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.match(out.at(-1).result.content[0].text, /^No browser is connected .*reconnects by itself: wait a few seconds and try again\.$/, name);
+    assert.doesNotMatch(out.at(-1).result.content[0].text, /[Aa]sk the user/);
+    browser.awaitingBrowser = false;
+    await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.match(out.at(-1).result.content[0].text, /^No browser is connected .*Ask the user to open Chrome/, name);
+  }
+});
+
 test('tools/call: an extension older than the server gets a clear "update the extension" message', async () => {
   // What an extension before 0.4.0 answers for resize_viewport (extension/background/app.js onCall).
   const unknown = { ok: false, error: { code: 'bad_args', message: 'Unknown tool "resize_viewport". Update the cctether extension?' } };

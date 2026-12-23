@@ -17,6 +17,7 @@ export async function startGateway(opts = {}) {
     key, extensionIds: [EXT_ID], version: '9.9.9', log: (m) => logs.push(m),
     limiter: opts.limiter ?? new FailureLimiter(), handshakeTimeoutMs: opts.handshakeTimeoutMs ?? 1000,
     idleTimeoutMs: opts.idleTimeoutMs, refusedLingerMs: opts.refusedLingerMs, quietMs: opts.quietMs,
+    reconnectMs: opts.reconnectMs,
   });
   const port = await gw.listen(0);
   return { gw, key, port, url: `ws://127.0.0.1:${port}/cctether`, logs };

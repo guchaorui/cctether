@@ -95,10 +95,10 @@ test('cctether mcp starts the service, which serves MCP and admin commands', asy
   assert.equal(statSync(join(home, 'config.json')).mode & 0o777, 0o600);
   assert.equal(statSync(join(home, 'daemon.log')).mode & 0o777, 0o600);
 
-  // No browser yet.
+  // No browser yet, and the service has only just started.
   const r1 = await mcp.request('tools/call', { name: 'list_tabs', arguments: {} });
   assert.equal(r1.result.isError, true);
-  assert.match(r1.result.content[0].text, /No browser is connected/);
+  assert.match(r1.result.content[0].text, /No browser is connected .*reconnects by itself/);
 
   // Pair a (simulated) extension using the code `cctether pair` prints.
   const pair = await cli(home, 'pair');

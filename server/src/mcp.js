@@ -25,6 +25,11 @@ const NOT_CONNECTED = [
   'If it says it is not set up, they need to paste the connection code shown by `cctether pair` on this computer into the extension\'s settings.',
 ].join(' ');
 
+const RECONNECTING = [
+  'No browser is connected to cctether at the moment.',
+  'The connection dropped, or the service started, only seconds ago, and the extension reconnects by itself: wait a few seconds and try again.',
+].join(' ');
+
 /** With an extension older than 0.11.0: for how long another session's call makes "the current tab" doubtful. */
 const OTHER_SESSION_MS = 30 * 60_000;
 
@@ -51,6 +56,8 @@ export function createMcpSession({
 }) {
   const reply = (id, result) => write(JSON.stringify({ jsonrpc: '2.0', id, result }));
   const replyError = (id, code, message) => write(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, error: { code, message } }));
+
+  const notConnected = () => errorResult(browser?.awaitingBrowser ? RECONNECTING : NOT_CONNECTED);
 
   // The tool list is this server's, so an extension older than the server may not know a tool
   // (e.g. while a new version waits for Chrome Web Store review). It says so itself; no version
@@ -120,7 +127,7 @@ export function createMcpSession({
    */
   async function uploadFile(tool, args, requestId) {
     const conn = browser?.browser ?? null;
-    if (!conn) return { result: errorResult(NOT_CONNECTED) };
+    if (!conn) return { result: notConnected() };
     // Checked before any file is read.
     if (!conn.info) return { result: errorResult('The browser connected a moment ago and is still setting up the connection. Try again in a second.') };
     if (!conn.info.frag) {
@@ -151,7 +158,7 @@ export function createMcpSession({
         r = await toBrowser('upload_file', sent, { connection: conn, fragments: true, signal: cancel.signal });
       } catch (e) {
         if (e.code === 'cancelled') return { result: errorResult(`Cancelled. Nothing was uploaded: ${e.message}`) };
-        if (e.code === 'no_browser') return { result: errorResult(NOT_CONNECTED) };
+        if (e.code === 'no_browser') return { result: notConnected() };
         if ((e.code === 'timeout' || e.code === 'disconnected') && !nothingRan(e)) return { result: errorResult(`${e.message} ${retryAdvice('upload_file', args)}`) };
         if (e.code === 'timeout') return { result: errorResult(`Nothing was uploaded: ${e.message} ${TRY_AGAIN}`) };
         if (e.code === 'disconnected' || e.code === 'send_timeout') return { result: errorResult(`Nothing was uploaded: ${e.message} It may reconnect in a few seconds; then try again.`) };
@@ -204,7 +211,7 @@ export function createMcpSession({
       if (!r.ok) return { result: errorResult(r.error.message) };
       return { result: { content: sanitizeContent(r.data?.content) } };
     } catch (e) {
-      if (e.code === 'no_browser') return { result: errorResult(NOT_CONNECTED) };
+      if (e.code === 'no_browser') return { result: notConnected() };
       const advice = nothingRan(e) ? TRY_AGAIN : retryAdvice(name, args);
       if (e.code === 'timeout') return { result: errorResult(`${e.message}${nothingRan(e) ? '' : ' The page may be busy or frozen.'} ${advice}`) };
       if (e.code === 'disconnected') return { result: errorResult(`${e.message} It may reconnect in a few seconds. ${advice}`) };
