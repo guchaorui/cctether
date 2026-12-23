@@ -101,19 +101,20 @@ export function createMcpSession({
     const st = browser?.status?.();
     const ext = st?.info?.extension;
     if (!st?.connected || (typeof ext === 'string' && compareVersions(ext, '0.11.0') >= 0)) return null;
-    let other = false;
-    for (const [id, at] of lastCalls) {
-      if (now() - at > OTHER_SESSION_MS) lastCalls.delete(id);
-      else if (id !== sessionId) other = true;
-    }
-    if (!other) return null;
-    return `Nothing was done: another cctether session has used the browser in the last 30 minutes, and the connected extension (version ${ext || 'unknown'}) keeps one current tab for all sessions, so this could have acted on the other session's tab. `
-      + 'Pass `tab` (ids from list_tabs).';
+    if (![...lastCalls].some(([id, at]) => id !== sessionId && now() - at <= OTHER_SESSION_MS)) return null;
+    // Right after connecting it hasn't said its version yet.
+    const why = ext ? `the connected extension (version ${ext}) keeps one current tab for all sessions` : 'the connected extension, whose version is not known yet, may keep one current tab for all sessions';
+    return `Nothing was done: another cctether session has used the browser in the last 30 minutes, and ${why}, so this could have acted on the other session's tab. `
+      + 'Pass `tab` (ids from list_tabs). Element numbers (`ref`) belong to the tab they were read from.';
   }
 
   /** Send a call to the browser, as this session. */
   function toBrowser(name, args, opts) {
-    if (browser.status?.()?.connected) lastCalls.set(sessionId, now());
+    if (browser.status?.()?.connected) {
+      // Sessions come and go while the service runs for months.
+      for (const [id, at] of lastCalls) if (now() - at > OTHER_SESSION_MS) lastCalls.delete(id);
+      lastCalls.set(sessionId, now());
+    }
     return browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
   }
 

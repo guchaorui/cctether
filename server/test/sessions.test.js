@@ -92,7 +92,9 @@ test('two sessions and an extension that has one current tab for all: what acts 
   // b comes: its click could land on the page a is reading.
   const r = await b('click', { ref: 1 });
   assert.equal(r.isError, true);
-  assert.match(r.text, /^Nothing was done: another cctether session has used the browser .*version 0\.10\.2.*Pass `tab` \(ids from list_tabs\)\.$/);
+  assert.match(r.text, /^Nothing was done: another cctether session has used the browser .*version 0\.10\.2.*Pass `tab` \(ids from list_tabs\)\./);
+  // It may have the number from reading the other session's page: in its own tab that is another element.
+  assert.match(r.text, /Element numbers \(`ref`\) belong to the tab they were read from\.$/);
   assert.deepEqual(s.browser.calls.map((c) => `${c.session} ${c.tool}`), ['session-a read_page', 'session-a click'], 'nothing was sent for b');
   // With `tab`, what only looks, and what has no tab: as always.
   for (const [tool, args] of [['click', { ref: 1, tab: 5 }], ['read_page', {}], ['console_messages', {}], ['list_tabs', {}], ['open_tab', {}], ['list_extensions', {}], ['reload_extension', { id: 'a'.repeat(32) }]]) {
@@ -119,12 +121,15 @@ test('the guard: only for older extensions, and only for half an hour after the 
     async call(tool, args, ms, opts) { sent.push(opts.session); return { ok: true, data: { content: [{ type: 'text', text: 'ok' }] } }; },
   };
   const lastCalls = new Map();
+  const refusals = [];
   const mk = (sessionId) => {
     const out = [];
     const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.11.0', sessionId, lastCalls, now: () => time });
     return async (name, args) => {
       await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }));
-      return out.at(-1).result.isError === true ? 'refused' : 'sent';
+      const r = out.at(-1).result;
+      if (r.isError) refusals.push(r.content[0].text);
+      return r.isError === true ? 'refused' : 'sent';
     };
   };
   const a = mk('session-a');
@@ -142,6 +147,8 @@ test('the guard: only for older extensions, and only for half an hour after the 
     assert.equal(await a('click', { ref: 1 }), expected, String(extension));
     await b('read_page', {});
   }
+  assert.match(refusals.at(-2), /the connected extension \(version 0\.9\.1\) keeps one current tab for all sessions/);
+  assert.match(refusals.at(-1), /the connected extension, whose version is not known yet, may keep one current tab/);
   // No browser: that is what the client is told, not this.
   status = { connected: false };
   assert.equal(await a('click', { ref: 1 }), 'sent');
@@ -150,6 +157,20 @@ test('the guard: only for older extensions, and only for half an hour after the 
   assert.equal(await b('read_page', {}), 'sent');
   status = { connected: true, info: { extension: '0.10.2' } };
   assert.equal(await a('click', { ref: 1 }), 'sent');
+});
+
+test('a session that is long over leaves nothing behind in the service, whatever the extension', async () => {
+  for (const extension of ['0.10.2', '0.11.0']) {
+    let time = 0;
+    const lastCalls = new Map();
+    const browser = { status: () => ({ connected: true, info: { extension } }), call: async () => ({ ok: true, data: { content: [] } }) };
+    for (let i = 0; i < 200; i++) {
+      time += 60_000;
+      const s = createMcpSession({ write() {}, browser, version: '0.11.0', sessionId: `session-${i}`, lastCalls, now: () => time });
+      await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_page', arguments: { tab: 1 } } }));
+    }
+    assert.equal(lastCalls.size, 31, `extension ${extension}: only those of the last 30 minutes`);
+  }
 });
 
 test('the client is told that its own agents share a current tab', () => {
