@@ -2963,11 +2963,11 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
     assert.deepEqual(await pageEval(tab, 'window.log.splice(0)'), [], 'nothing reached the page');
     assert.equal(await pageEval(tab, 'document.getElementById("plain").files.length'), 0);
   };
-  // It works when left alone (and is fast enough on this computer to need the steps below).
-  const t0 = Date.now();
+  /** Step in while the files are on their way. (Not by the clock: a busy computer takes long to begin.) */
+  const underWay = () => until(() => swEval(`(self.cctether.existingSession(${tab})?.busy ?? 0) > 0`), 'the upload to start');
+  // It works when left alone.
   let r = await swEval(big());
   assert.ok(r.ok, JSON.stringify(r));
-  const took = Date.now() - t0;
   assert.match(r.text, /^Gave the file "big\.bin" \(15\.0 MB, application\/octet-stream\)/);
   assert.equal((await pageEval(tab, 'window.log.splice(0)')).at(-1).files[0].size, 15_000_000);
   await ok('navigate', { tab, url: `${base}/pages/upload.html` });
@@ -2975,17 +2975,18 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
   // Paused in the middle.
   await swEval('self.__paused = false');
   let p = swEval(big(', { paused: () => self.__paused }'));
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval('self.__paused = true');
   r = await p;
   assert.equal(r.ok, false);
   assert.match(r.message, /^Not done: cctether was paused, so nothing was given to the page\./);
   await nothing();
+  await swEval('self.__paused = false');
 
   // Cancelled by the client in the middle.
   await swEval('self.__cancel = false');
   p = swEval(big(', { cancelled: () => self.__cancel }'));
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval('self.__cancel = true');
   r = await p;
   assert.equal(r.ok, false);
@@ -2995,7 +2996,7 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
 
   // The tab leaves the group in the middle.
   p = swEval(big());
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval(`chrome.tabs.ungroup(${tab})`);
   r = await p;
   assert.equal(r.ok, false);
@@ -3005,7 +3006,7 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
 
   // The page reloads in the middle.
   p = swEval(big());
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval(`chrome.tabs.reload(${tab})`);
   r = await p;
   assert.equal(r.ok, false);
@@ -3013,20 +3014,13 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
   await until(async () => (await call('evaluate', { tab, expression: 'document.readyState' })).ok, 'the page to load');
   await nothing();
 
-  // A dialog opens in the middle (and is handled before the end). On a busy computer it can open
-  // before the upload starts, which is refused differently (a dialog is open): then again.
-  for (let attempt = 1; ; attempt++) {
-    await pageEval(tab, 'setTimeout(() => alert("Wait"), 100), true');
-    p = swEval(big());
-    await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
-    r = await p;
-    assert.equal(r.ok, false);
-    if (attempt < 4 && /^A JavaScript alert dialog saying "Wait" is open/.test(r.message)) {
-      await nothing();
-      continue;
-    }
-    break;
-  }
+  // A dialog opens in the middle (and is handled before the end).
+  p = swEval(big());
+  await underWay();
+  await call('evaluate', { tab, expression: 'setTimeout(() => alert("Wait")), true' }); // (it may answer that a dialog opened)
+  await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
+  r = await p;
+  assert.equal(r.ok, false);
   assert.match(r.message, /^Not done: a JavaScript alert dialog opened, so nothing was given to the page\./);
   assert.doesNotMatch(r.message, /Wait/);
   await nothing();
