@@ -553,6 +553,40 @@ export function cctetherPageLib() {
     return set;
   }
 
+  // The most common elements, not asked when there is only text in them: nobody leaves out a single word.
+  const INLINE = new Set(['a', 'b', 'cite', 'code', 'em', 'i', 'label', 'option', 'small', 'span', 'strong', 'sub', 'sup']);
+
+  /**
+   * The elements in and around the parts of el that Chrome has not laid out because they are far
+   * off screen (content-visibility: auto): for those innerText gives nothing, though the user only
+   * has to scroll to see them. (It also has those that earlier questions found elsewhere.)
+   */
+  function notLaidOut(el) {
+    const later = cache.later ??= { asked: new Set(), out: new Set(), around: new Set(), has: (n) => later.out.has(n) || later.around.has(n) };
+    const { asked, out, around } = later;
+    for (let p = el; p; p = flatParent(p)) if (asked.has(p)) return later;
+    asked.add(el);
+    const laidOut = (k) => k.checkVisibility({ contentVisibilityAuto: true });
+    // Everything in a box is left out, or nothing: the first element shown in it answers for all.
+    const leavesOut = (box) => {
+      for (let k = (box.shadowRoot || box).firstElementChild; k; k = k.nextElementSibling) {
+        if (laidOut(k)) return false;
+        if (k.checkVisibility()) return true;
+        if (!box.checkVisibility()) return false;
+      }
+      return !!box.firstChild && !INLINE.has(box.localName) && getComputedStyle(box).contentVisibility === 'auto' && !box.innerText;
+    };
+    const add = (part) => {
+      for (const k of allInside(part)) out.add(k);
+      for (let n = part; n && !around.has(n); n = flatParent(n)) around.add(n);
+    };
+    if (!laidOut(el) && el.checkVisibility()) add(el);
+    else for (const box of [el, ...allInside(el)]) if (!out.has(box) && leavesOut(box)) add(box);
+    return later;
+  }
+  /** innerText, with what is not laid out yet. */
+  const ownText = (el) => (notLaidOut(el).has(el) ? textOf(el) : el.innerText) ?? '';
+
   /** The nodes rendered as node's children. */
   function flatKids(node) {
     if (node.shadowRoot) return node.shadowRoot.childNodes;
@@ -605,10 +639,14 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots. */
+  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots or not laid out yet. */
   function textOf(el) {
-    const mixed = patchwork(el.ownerDocument);
-    if (!mixed.has(el)) return el.innerText ?? '';
+    const shadows = patchwork(el.ownerDocument);
+    const later = notLaidOut(el);
+    const isHtml = (n) => 'innerText' in n; // asking for its value would work out all the text in it
+    const mixed = (n) => shadows.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
+    const native = (n) => (n.localName === 'select' && later.has(n) ? [...n.options].map((o) => o.text).join('\n') : n.innerText);
+    if (!mixed(el)) return native(el) ?? '';
     cache.texts ??= new Map();
     if (cache.texts.has(el)) return cache.texts.get(el);
     const out = [];
@@ -650,36 +688,42 @@ export function cctetherPageLib() {
       if (tail) { space = true; last = ' '; }
     };
     const kids = (node, cs) => {
-      const foreign = node.innerText === undefined;
+      const foreign = !isHtml(node);
+      let style = null; // read once for all texts in node: each read takes a while
       for (const k of flatKids(node)) {
-        if (k.nodeType === 3) putText(k, cs, foreign);
-        else if (k.nodeType === 1) walk(k);
+        if (k.nodeType === 3) {
+          style ??= { visibility: cs.visibility, whiteSpaceCollapse: cs.whiteSpaceCollapse, webkitTextSecurity: cs.webkitTextSecurity, textTransform: cs.textTransform };
+          putText(k, style, foreign);
+        } else if (k.nodeType === 1) walk(k);
       }
     };
     const walk = (node) => {
       const cs = getComputedStyle(node);
+      const display = cs.display;
       // Not rendered (hidden, a <noscript>, inside a canvas...): innerText would give all its text.
-      if (cs.display !== 'contents' && !node.checkVisibility()) return;
+      if (display !== 'contents' && !node.checkVisibility()) return;
       if (node.localName === 'br') { endLine(); put('\n'); return; }
       const own = OWN_RULES.has(node.localName);
-      const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(cs.display);
+      const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(display);
       // Boxes in a line that have lines of their own inside; what comes after one follows a box.
-      const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(cs.display));
+      const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(display));
       // An inline element with elements inside is walked too: on its own, innerText drops the line
       // breaks a block in it makes at its edges.
-      const whole = node.innerText !== undefined && (own || (!mixed.has(node) && (!inline || !node.childElementCount)));
-      const around = node.localName === 'p' ? 2 : inline && node.localName !== 'select' ? 0 : 1;
-      const row = cs.display === 'table-row';
+      const whole = isHtml(node) && (own || (!mixed(node) && (!inline || !node.childElementCount)));
+      // innerText breaks no line around a table's head or body. (In shadow DOM this gives a blank line, as before.)
+      const group = later.has(node) && /^table-(row|header|footer)-group$/.test(display);
+      const around = node.localName === 'p' ? 2 : group || (inline && node.localName !== 'select') ? 0 : 1;
+      const row = display === 'table-row';
       if (around && !row) line(whole ? edge(node, false) : around);
       if (box) {
         if (space) { out.push(' '); space = false; }
         last = '\n';
       }
-      if (whole) put(node.innerText);
+      if (whole) put(native(node));
       else if (cs.contentVisibility !== 'hidden') kids(node, cs);
       if (box) { space = false; last = '\ufffc'; }
       if (row && rowFollows(node)) { endLine(); put('\n'); }
-      if (cs.display === 'table-cell') {
+      if (display === 'table-cell') {
         let next = node.nextElementSibling;
         while (next && getComputedStyle(next).display !== 'table-cell') next = next.nextElementSibling;
         if (next) put('\t');
@@ -945,7 +989,7 @@ export function cctetherPageLib() {
         if (!inner || (mixed && inner < 2)) {
           const tc = el.textContent || '';
           if (tc.length <= 3000 && squash(tc).includes(sq) && rendered(el)) {
-            const own = norm(el.innerText || '');
+            const own = norm(ownText(el));
             const t = tierOf(own, needle, low);
             if (t >= 0 && !(inner && t === 2)) {
               const up = lift(el, own);
@@ -1109,7 +1153,7 @@ export function cctetherPageLib() {
         parts.push(`value=${JSON.stringify(clip(el.value, 80))}`);
       }
     } else if (kind === 'textbox' && el.isContentEditable) {
-      const v = norm(el.innerText);
+      const v = norm(ownText(el));
       parts.push(v ? `editable value=${JSON.stringify(clip(v, 80))}` : 'editable');
     } else if (kind === 'iframe') {
       // Only frames cctether can't look into are listed (the others are entered).

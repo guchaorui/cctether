@@ -495,3 +495,59 @@ test('network: the script of a worker is not left "pending"', async () => {
   assert.doesNotMatch(detail, /From cache|still in progress|yet\)/);
   await close(tab);
 });
+
+// ---- parts the browser has not drawn -----------------------------------------------------------
+
+/** All kinds of content, in sections far below the viewport. */
+const FAR_DOWN = `<div style="height:4000px">The top</div>
+  <section><h2>Orders</h2><p>Order <b>42</b> was <i>sent</i> on<br>Monday.</p>Bare text between
+    <ul><li>First</li><li>Second <a href="/two">link two</a><ol><li>Nested</li></ol></li></ul></section>
+  <p class="far">A paragraph with nothing but text.</p><div class="far">A box with nothing but text.</div>
+  <div class="far"><!-- a comment -->Text after a comment.</div><div class="far">Text before a <span hidden>secret</span><template>template</template></div>
+  <section><table><caption>Prices</caption><thead><tr><th>Item</th><th>Price</th></tr></thead>
+    <tbody><tr><td>Pear</td><td>3 <s>4</s></td></tr><tr><td>Plum</td><td></td><td>6</td></tr></tbody></table>
+    <pre>  kept
+    as   it is</pre><p style="text-transform:uppercase">shout</p><p style="white-space:pre-line">one
+two</p></section>
+  <section><button><span>Ship order</span></button><button aria-label="Close"><svg width="10" height="10"></svg></button>
+    <label>Size <select><option>Small</option><optgroup label="More"><option selected>Large</option></optgroup></select></label>
+    <textarea>typed</textarea><input value="given" placeholder="Name"><div contenteditable>Editable words</div>
+    <div role="combobox" tabindex="0" aria-label="Fruit">Pear</div><div tabindex="0"><span>Focusable box</span></div></section>
+  <section><p hidden>Never shown</p><p style="visibility:hidden">Not <span style="visibility:visible">but this</span></p>
+    <details><summary>Closed</summary>Inside closed</details><details open><summary>Open</summary>Inside open</details>
+    <svg width="200" height="20"><title>Not drawn</title><text y="12">Drawn label</text></svg>
+    <span style="display:inline-block">Block one</span><span style="display:inline-block">Block two</span>
+    <div style="display:flex"><span>Flex one</span><span>Flex two</span></div><noscript>No script</noscript></section>
+  <section><x-far>Slotted words</x-far></section>
+  <x-lazy>Loose <i>words</i><p>Slotted paragraph</p></x-lazy>
+  <section style="content-visibility:hidden"><p>Hidden for good</p></section>
+  <section><button>Edit</button><p>Row one</p></section><section><button>Edit</button><p>Row two</p></section>
+  <script>customElements.define('x-far', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<p>Shadow <b>words</b></p><button><slot></slot></button>'; } });
+    customElements.define('x-lazy', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div style="content-visibility:var(--draw);contain-intrinsic-size:auto 400px"><h3>In a component</h3><slot></slot></div>'; } });</script>`;
+
+test('content far down that the browser has not drawn yet (content-visibility: auto) is read like the rest', async () => {
+  const css = (v) => `<style>:root { --draw: ${v} } section, .far { content-visibility: ${v}; contain-intrinsic-size: auto 400px }</style>`;
+  const plain = await open(page(css('visible') + FAR_DOWN, 'Far down'));
+  const lazy = await open(page(css('auto') + FAR_DOWN, 'Far down'));
+  // The browser really left it out.
+  assert.equal(content(await inPage(lazy, "document.querySelector('.far').innerText + document.querySelector('section').innerText")), '""');
+  // Chrome's own text has some more spaces and empty lines around boxes in a line.
+  const same = (t) => content(t).replace(/^URL: .*$/m, '').replace(/Viewport \S+/, '').replace(/^ +/gm, '').replace(/\n+/g, '\n');
+  for (const args of [{}, { selector: 'section' }, { selector: 'table' }, { selector: '.far' }, { mode: 'interactive' }]) {
+    const expected = same(await ok('read_page', { tab: plain, ...args }));
+    assert.equal(same(await ok('read_page', { tab: lazy, ...args })), expected, JSON.stringify(args));
+  }
+  const text = await ok('read_page', { tab: lazy });
+  for (const t of ['Order 42 was sent on\nMonday.', 'A paragraph with nothing but text.', 'Item\tPrice\nPear\t3 4\nPlum\t\t6', '  kept\n    as   it is', 'SHOUT', 'Drawn label', 'Slotted words', 'In a component', 'Loose words', 'Slotted paragraph']) assert.ok(text.includes(t), `${t} in:\n${text}`);
+  assert.doesNotMatch(text, /Never shown|Inside closed|Not drawn|Hidden for good|No script/);
+  for (const want of ['Order 42 was sent on Monday.', 'A paragraph with nothing but text.', 'Pear', 'Ship order', 'Slotted words', 'Focusable box', 'Slotted paragraph']) {
+    const found = async (tab) => same(await ok('find', { tab, text: want })).replace(/ at \([^)]*\)[^\n]*/g, '').replace(/\(-?\d+, ?-?\d+[^)]*\)|\d+×\d+/g, '');
+    assert.equal(await found(lazy), await found(plain), want);
+  }
+  // Two of a kind are told apart by the words around them.
+  assert.match(await fails('click', { tab: lazy, text: 'Edit' }, 'ambiguous'), /button "Edit" [^\n]* in section "Edit Row one"\n[^\n]*button "Edit" [^\n]* in section "Edit Row two"/);
+  await ok('wait_for', { tab: lazy, text: 'Bare text between', timeout_ms: 1000 });
+  await ok('wait_for', { tab: lazy, selector: 'section', text: 'Drawn label', timeout_ms: 1000 });
+  await close(plain);
+  await close(lazy);
+});
