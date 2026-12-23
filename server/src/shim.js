@@ -86,8 +86,10 @@ export async function systemdBringsBack(dir, env = process.env) {
   let unit;
   try { unit = readFileSync(unitFile(env), 'utf8'); } catch { return false; }
   if (resolve(unitConfigDir(unit) ?? configDir({})) !== resolve(dir)) return false;
+  // Without this variable systemctl can't reach the user's systemd, and some MCP clients pass on only a few.
+  const withRuntimeDir = { XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`, ...env };
   return new Promise((done) => {
-    execFile('systemctl', ['--user', 'is-active', UNIT_NAME], { env, timeout: SYSTEMD_TIMEOUT_MS }, (_err, stdout) => done(COMING.has(String(stdout).trim())));
+    execFile('systemctl', ['--user', 'is-active', UNIT_NAME], { env: withRuntimeDir, timeout: SYSTEMD_TIMEOUT_MS }, (_err, stdout) => done(COMING.has(String(stdout).trim())));
   });
 }
 

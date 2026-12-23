@@ -430,7 +430,7 @@ test('systemdBringsBack: asks only about a unit that serves this folder, and nev
   mkdirSync(units, { recursive: true });
   const calls = join(root, 'calls');
   const env = { PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: join(root, 'xdg') };
-  const systemctl = (script) => { writeFileSync(join(bin, 'systemctl'), `#!/bin/sh\necho "$@" >> '${calls}'\n${script}\n`); chmodSync(join(bin, 'systemctl'), 0o755); };
+  const systemctl = (script) => { writeFileSync(join(bin, 'systemctl'), `#!/bin/sh\necho "$@ $XDG_RUNTIME_DIR" >> '${calls}'\n${script}\n`); chmodSync(join(bin, 'systemctl'), 0o755); };
   const unit = (configDir) => writeFileSync(join(units, 'cctether.service'), renderUnit({ nodePath: '/n', cliPath: '/c', configDir }));
   systemctl('echo active');
   assert.equal(await systemdBringsBack(dir, env), false, 'no unit');
@@ -442,7 +442,11 @@ test('systemdBringsBack: asks only about a unit that serves this folder, and nev
     systemctl(`echo ${state}\n${state === 'active' ? '' : 'exit 3'}`);
     assert.equal(await systemdBringsBack(dir, env), expected, state);
   }
-  assert.match(readFileSync(calls, 'utf8'), /^--user is-active cctether$/m);
+  await systemdBringsBack(dir, { ...env, XDG_RUNTIME_DIR: '/run/other' });
+  // A client that passes on only a few variables: systemd is where it usually is.
+  const asked = readFileSync(calls, 'utf8').trim().split('\n');
+  assert.equal(asked[0], `--user is-active cctether /run/user/${process.getuid()}`);
+  assert.equal(asked.at(-1), '--user is-active cctether /run/other');
   systemctl('exec sleep 20');
   const t0 = performance.now();
   assert.equal(await systemdBringsBack(dir, env), false, 'no answer');
