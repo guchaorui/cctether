@@ -132,3 +132,40 @@ test('read_page html: what is typed in a password field is only a length', async
   assert.match(await inPage(tab, 'pw.value === "Tr0ub4dor&3" && pw.getAttribute("value") === pw.value'), /true/);
   await close(tab);
 });
+
+test('controls a disabled <fieldset> or option group turns off are called disabled, and refused', async () => {
+  const tab = await open(page(`<fieldset disabled><legend>Terms <input id="legend" aria-label="In the legend"></legend>
+      <input id="name" aria-label="Name"><textarea id="note" aria-label="Note"></textarea><button id="save">Save</button>
+      <select id="size" aria-label="Size"><option>S</option><option>M</option></select>
+      <input id="doc" type="file" aria-label="Document"><label><input id="agree" type="checkbox"> Agree</label>
+    </fieldset>
+    <input id="soft" aria-label="Soft" aria-disabled="true"><input id="free" aria-label="Free">
+    <select id="city" aria-label="City"><option>Pick one</option>
+      <optgroup label="Sold out" disabled><option value="ber">Berlin</option></optgroup>
+      <optgroup label="Open"><option value="par">Paris</option></optgroup></select>`));
+  const list = await ok('read_page', { tab, mode: 'interactive' });
+  for (const re of [/textbox "Name" disabled/, /textbox "Note" disabled/, /button "Save" disabled/, /select "Size" = "S" disabled/,
+    /file "Document" disabled/, /checkbox "Agree" disabled/, /textbox "Soft" disabled/]) assert.match(list, re);
+  assert.match(list, /textbox "In the legend"$/m, 'the first legend of a disabled fieldset still works');
+  assert.match(list, /textbox "Free"$/m);
+  assert.match(list, /select "City" = "Pick one"$/m);
+  const found = await ok('find', { tab, selector: 'input, button, select, option' });
+  for (const re of [/input#name .*\bdisabled at/, /button#save disabled/, /select#size .*disabled/, /option .*disabled "Berlin"/]) assert.match(found, re);
+  assert.doesNotMatch(found.split('\n').find((l) => l.includes('option value') || l.includes('"Paris"')), /disabled/);
+  // aria-disabled is what the page says, not what the browser does: not in find's attributes.
+  assert.doesNotMatch(found.split('\n').find((l) => l.includes('#soft')), /disabled/);
+
+  assert.match(await fails('type', { tab, selector: '#name', text: 'x' }, 'no_element'), /textbox "Name" is disabled, so it can't be typed into/);
+  assert.match(await fails('type', { tab, selector: '#note', text: 'x' }, 'no_element'), /textbox "Note" is disabled/);
+  assert.match(await ok('type', { tab, selector: '#legend', text: 'ok' }), /In the legend/);
+  assert.match(await fails('select_option', { tab, selector: '#size', value: 'M' }, 'bad_args'), /select "Size" is disabled/);
+  const refused = await fails('select_option', { tab, selector: '#city', value: 'Berlin' }, 'not_found');
+  assert.match(refused, /value="ber" label="Berlin" \(disabled\)\nvalue="par" label="Paris"\n/);
+  await ok('select_option', { tab, selector: '#city', value: 'Paris' });
+  assert.match(await inPage(tab, '[city.value, size.value, document.getElementById("name").value].join()'), /"par,S,"/);
+
+  const files = [{ name: 'a.txt', type: 'text/plain', data: 'aGk=' }];
+  assert.match(await fails('upload_file', { tab, origin: base, selector: '#doc', files }, 'bad_args'), /file "Document" is disabled/);
+  assert.match(await fails('upload_file', { tab, origin: base, selector: '#save', files }, 'no_element'), /file "Document": disabled, visible/);
+  await close(tab);
+});

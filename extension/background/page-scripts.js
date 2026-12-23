@@ -131,6 +131,9 @@ export function cctetherPageLib() {
     return r.width > 0 || r.height > 0;
   }
 
+  /** Turned off by itself, or by the <fieldset> or option group it is in (aria-disabled is only a claim). */
+  const disabled = (el) => el.matches(':disabled');
+
   // ---- same-origin frames (SPEC §5.2) -----------------------------------------------------------
   // Frames whose document can be reached from here (same origin, srcdoc, about:blank...) are
   // searched and listed like the page itself; the others are described as such, never guessed at.
@@ -1085,7 +1088,7 @@ export function cctetherPageLib() {
     if (tag === 'details' || (tag === 'summary' && el.parentElement?.localName === 'details')) {
       parts.push(el.parentElement?.open ? 'expanded' : 'collapsed');
     }
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
+    if (disabled(el) || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
     if (el.readOnly) parts.push('readonly');
     const w = where(at);
     if (w) parts.push(w);
@@ -1368,7 +1371,7 @@ export function cctetherPageLib() {
       if ((el.localName === 'input' || el.localName === 'textarea') && v) attrs.push(`value=${JSON.stringify(clip(v, 80))}`);
       if (el.localName === 'select') attrs.push(`value=${JSON.stringify(clip(selectedLabels(el).join(', '), 80))}`);
       if (el.checked) attrs.push('checked');
-      if (el.disabled) attrs.push('disabled');
+      if (disabled(el)) attrs.push('disabled');
       const vis = rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden';
       let text = '';
       if (el.localName !== 'select' && el.localName !== 'input' && el.localName !== 'textarea') {
@@ -1745,10 +1748,10 @@ export function cctetherPageLib() {
   // ---- typing ----------------------------------------------------------------------------------
   function isEditable(el) {
     if (!el) return false;
-    if (el.localName === 'textarea') return !el.readOnly && !el.disabled;
+    if (el.localName === 'textarea') return !el.readOnly && !disabled(el);
     if (el.localName === 'input') {
       return !['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden'].includes(el.type)
-        && !el.readOnly && !el.disabled;
+        && !el.readOnly && !disabled(el);
     }
     return !!el.isContentEditable;
   }
@@ -1767,7 +1770,7 @@ export function cctetherPageLib() {
     const el = resolve(o);
     if (el.__error) return el;
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
-    if (el.disabled) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
+    if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
       return ERR('no_element', `${labelIn(el)} is a frame cctether can't see into (another site's, or sandboxed), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
     }
@@ -1886,7 +1889,7 @@ export function cctetherPageLib() {
     if (el.localName !== 'select') {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>, not a <select>. For a custom dropdown, click it to open it, then click the option (read_page mode "interactive" lists them).`);
     }
-    if (el.disabled) return ERR('bad_args', `${labelIn(el)} is disabled.`);
+    if (disabled(el)) return ERR('bad_args', `${labelIn(el)} is disabled.`);
     const opts = [...el.options];
     const chosen = [];
     const unmatched = [];
@@ -1895,13 +1898,13 @@ export function cctetherPageLib() {
       const opt = opts.find((x) => x.value === v)
         || opts.find((x) => norm(x.label || x.text) === nv)
         || opts.find((x) => norm(x.label || x.text).toLowerCase() === nv.toLowerCase());
-      if (opt && !opt.disabled) { if (!chosen.includes(opt)) chosen.push(opt); } else unmatched.push(v);
+      if (opt && !disabled(opt)) { if (!chosen.includes(opt)) chosen.push(opt); } else unmatched.push(v);
     }
     if (!chosen.length) {
       return {
         matched: false,
         desc: labelIn(el),
-        options: opts.slice(0, 30).map((x) => ({ value: x.value, label: norm(x.label || x.text), disabled: x.disabled })),
+        options: opts.slice(0, 30).map((x) => ({ value: x.value, label: norm(x.label || x.text), disabled: disabled(x) })),
         total: opts.length,
       };
     }
@@ -2010,7 +2013,7 @@ export function cctetherPageLib() {
     if (!d) {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
     }
-    if (d.disabled || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
+    if (disabled(d) || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
     const name = clip(accName(d), 60);
     const kind = kindOf(d) || roleOf(d) || d.localName;
     return {
@@ -2036,7 +2039,7 @@ export function cctetherPageLib() {
 
   const optionInfo = (x) => ({
     ref: ref(x), label: optionLabel(x), value: x.getAttribute('data-value') ?? x.getAttribute('value'),
-    disabled: x.getAttribute('aria-disabled') === 'true' || x.disabled === true, selected: isOn(x),
+    disabled: x.getAttribute('aria-disabled') === 'true' || disabled(x), selected: isOn(x),
   });
 
   /** How many options the dropdown has now, and the first few. */
@@ -2460,7 +2463,7 @@ export function cctetherPageLib() {
     const acc = el.getAttribute('accept');
     if (acc) bits.push(`accept=${JSON.stringify(clip(acc, 80))}`);
     if (el.multiple) bits.push('multiple');
-    if (el.disabled) bits.push('disabled');
+    if (disabled(el)) bits.push('disabled');
     if (el.webkitdirectory) bits.push('folders');
     bits.push(rendered(el) ? 'visible' : 'hidden');
     const lab = el.labels && [...el.labels].map((l) => norm(textOf(l))).find(Boolean);
@@ -2483,7 +2486,7 @@ export function cctetherPageLib() {
 
   /** Why a file input can't take `count` files, or null. */
   function inputRefusal(el, count) {
-    if (el.disabled) return `${labelIn(el)} is disabled`;
+    if (disabled(el)) return `${labelIn(el)} is disabled`;
     if (el.webkitdirectory) return `${labelIn(el)} is for choosing a folder, which upload_file doesn't do`;
     if (count > 1 && !el.multiple) return `${labelIn(el)} takes one file (it has no "multiple"), and ${count} were given`;
     return null;
