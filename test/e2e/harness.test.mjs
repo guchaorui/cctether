@@ -12,8 +12,9 @@ const LIB = new URL('./lib/chrome.js', import.meta.url).href;
 /** Run a script that launches Chrome as `b` and prints its process id and profile folder, then does `rest`. */
 async function run(rest, { signal = null } = {}) {
   const script = `const { launchChrome } = await import(${JSON.stringify(LIB)});
+    const { existsSync } = await import('node:fs');
     const b = await launchChrome();
-    console.log(JSON.stringify({ pid: b.proc.pid, dir: b.userDataDir }));
+    console.log(JSON.stringify({ pid: b.proc.pid, dir: b.userDataDir, used: existsSync(b.userDataDir) }));
     ${rest}`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
   const exited = new Promise((r) => child.on('exit', (code) => r(code)));
@@ -21,8 +22,8 @@ async function run(rest, { signal = null } = {}) {
   child.stdout.on('data', (d) => { out += d; });
   const deadline = Date.now() + 20_000;
   while (!out.includes('\n') && Date.now() < deadline) await sleep(50);
-  const { pid, dir } = JSON.parse(out);
-  assert.ok(existsSync(dir));
+  const { pid, dir, used } = JSON.parse(out);
+  assert.ok(used);
   if (signal) child.kill(signal);
   const code = await exited;
   // Chrome is in a process group of its own: signal 0 to the group fails once nobody is left in it.
