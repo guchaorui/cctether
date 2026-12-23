@@ -191,3 +191,40 @@ test('an <input> that offers a list of choices is a combobox', async () => {
   assert.match(how, /<untrusted-page-content>\n"Oslo"\n"NYC" \(New York\)\n<\/untrusted-page-content>/);
   await close(tab);
 });
+
+test('an icon button gets its name from the label of what is in it, never from a control inside', async () => {
+  const icon = (attrs = '') => `<svg width="16" height="16" ${attrs}><path d="M0 0h16v16H0z"/></svg>`;
+  const tab = await open(page(`<a href="#vote"><div title="upvote" style="width:10px;height:10px;background:gray"></div></a>
+    <button id="search"><span role="img" aria-label="search">${icon('aria-hidden="true"')}</span></button>
+    <button id="filter">${icon('aria-labelledby="filter-name"')}</button><span id="filter-name" hidden>Filter rows</span>
+    <a id="both" href="#both"><i title="Verified">${icon()}</i>${icon('aria-label="Pro"')}</a>
+    <div role="tab" tabindex="0"><span title="Outer">${icon('aria-label="Inner"')}</span></div>
+    <button id="gear"><x-icon></x-icon></button>
+    <button id="busy"><span style="display:none">Please wait</span>${icon('aria-label="Send"')}</button>
+    <details><summary>${icon('aria-label="More options"')}</summary>x</details>
+    <button id="named" title="Close this window">${icon('aria-label="cross"')}</button>
+    <button id="text">Save ${icon('aria-label="disk"')}</button>
+    <div id="item" role="treeitem" tabindex="0">${icon()}<button aria-label="Expand">${icon()}</button><a href="#x">${icon('aria-label="Open file"')}</a></div>
+    <button id="off">${icon('aria-label="Gone" style="display:none"')}${icon('aria-label="Unseen" style="visibility:hidden"')}<i aria-hidden="true"><b title="Not for you">${icon()}</b></i></button>
+    <div id="combo" role="combobox" tabindex="0" aria-expanded="false">${icon('aria-label="down"')}</div>
+    <div id="box" tabindex="0">${icon('aria-label="bell"')}<button aria-label="Close">${icon()}</button></div>
+    <div id="card" onclick="1">${icon('aria-label="photo"')}</div>
+    <script>customElements.define('x-icon', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${icon('aria-label="Settings"')}'; } });</script>`));
+  const list = content(await ok('read_page', { tab, mode: 'interactive' })).split('\n').filter((l) => /^\[/.test(l)).map((l) => l.replace(/^\[\d+\] /, ''));
+  assert.deepEqual(list, [
+    'link "upvote" → /p1#vote'.replace('p1', `p${pages}`), 'button "search"', 'button "Filter rows"', `link "Verified Pro" → /p${pages}#both`, 'tab "Inner"',
+    'button "Settings"', 'button "Send"', 'summary "More options" collapsed', 'button "Close this window"', 'button "Save"',
+    'treeitem', 'button "Expand"', `link "Open file" → /p${pages}#x`, 'button', 'combobox collapsed', 'focusable', 'button "Close"', 'clickable',
+  ]);
+  // The same names can be used to find and click.
+  for (const [text, id] of [['search', 'search'], ['Settings', 'gear'], ['Filter rows', 'filter'], ['Send', 'busy'], ['Verified Pro', 'both']]) {
+    const found = await ok('find', { tab, text });
+    assert.match(found, new RegExp(`^1 element match text "${text}", 1 with exactly`), text);
+    assert.match(content(found), new RegExp(`#${id}\\b`), text);
+  }
+  for (const text of ['bell', 'photo', 'down', 'Gone', 'Unseen', 'Not for you']) assert.match(await ok('find', { tab, text }), /^No visible element has text/, text);
+  await inPage(tab, 'window.hits = []; document.addEventListener("click", (e) => hits.push(e.target.closest("[id],[aria-label=Close]")?.outerHTML.slice(0, 30)), true)');
+  assert.match(await ok('click', { tab, text: 'Close' }), /button "Close"/, 'the box around it has no name of its own, so nothing is ambiguous');
+  assert.match(await ok('click', { tab, text: 'search' }), /button "search"/);
+  await close(tab);
+});

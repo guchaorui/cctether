@@ -789,7 +789,41 @@ export function cctetherPageLib() {
     if (!t) { const img = el.querySelector('img[alt]'); if (img) t = norm(img.alt); }
     if (!t) { const st = el.querySelector('svg title'); if (st) t = norm(st.textContent); }
     if (!t) t = norm(el.getAttribute('title') || '');
+    if (!t && iconOnly(el)) t = labelsInside(el);
     return t;
+  }
+
+  /** The controls ARIA names by what is in them. Not text boxes, dropdowns, or boxes that only take focus or clicks. */
+  const NAMED_BY_CONTENT = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'option', 'treeitem', 'summary']);
+
+  /** Such a control, showing no text but with something labelled in it? (Most have none: a quick look first.) */
+  const iconOnly = (el) => NAMED_BY_CONTENT.has(kindOf(el))
+    && (patchwork(el.ownerDocument).has(el) || !!el.querySelector('[aria-label],[aria-labelledby],[title]')) && !norm(textOf(el));
+
+  /**
+   * The labels of what a control shows: <button><svg aria-label="Search">, or the title of a box
+   * drawn as an arrow. The label of a control inside it is that control's own, and says nothing
+   * about this one.
+   */
+  function labelsInside(el) {
+    const out = [];
+    let n = 0;
+    const look = (node) => {
+      for (const k of flatKids(node)) {
+        if (k.nodeType !== 1 || ++n > 300) continue;
+        if (k.getAttribute('aria-hidden') === 'true' || kindOf(k)) continue;
+        if (getComputedStyle(k).display !== 'contents' && !k.checkVisibility({ visibilityProperty: true })) continue;
+        const own = textOfIds(k, k.getAttribute('aria-labelledby') || '') || norm(k.getAttribute('aria-label'));
+        if (own) { out.push(own); continue; }
+        const had = out.length;
+        look(k);
+        const title = norm(k.getAttribute('title'));
+        if (title && out.length === had) out.push(title);
+      }
+    };
+    look(el);
+    return out.join(' ');
   }
 
   function shortHref(el) {
@@ -844,8 +878,8 @@ export function cctetherPageLib() {
     }
     const ph = el.getAttribute('placeholder');
     if (ph) out.push(norm(ph));
-    // Icon-only controls: the name comes from an image's alt, an SVG title, or a title.
-    if (!norm(el.textContent)) out.push(accName(el, ''));
+    // Icon-only controls: the name comes from an image's alt, an SVG title, a title, or a label inside.
+    if (!norm(el.textContent) || iconOnly(el)) out.push(accName(el, ''));
     return out.filter(Boolean);
   }
 
