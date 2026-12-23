@@ -6,6 +6,7 @@ import { GatewayError } from '../src/gateway.js';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { until } from './helpers.js';
 
 function session(browser) {
   const out = [];
@@ -369,7 +370,7 @@ test('upload_file: the service reads the files and sends their contents, in frag
   let release;
   answer = () => new Promise((r) => { release = () => r({ ok: true, data: { content: [{ type: 'text', text: 'given' }] } }); });
   const first = one.call(args);
-  await new Promise((r) => setTimeout(r, 20));
+  await until(() => release);
   assert.match((await mk().call(args)).content[0].text, /Another upload is in progress/);
   release();
   await first;
@@ -397,7 +398,7 @@ test('upload_file: the service reads the files and sends their contents, in frag
   const s2 = createMcpSession({ write: (l) => s2.out.push(JSON.parse(l)), browser, version: '0.8.0', uploadsDir: dir, uploads });
   s2.out = [];
   const pc = s2.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 'up-7', method: 'tools/call', params: { name: 'upload_file', arguments: args } }));
-  await new Promise((r) => setTimeout(r, 20));
+  await until(() => seenSignal);
   assert.equal(seenSignal.aborted, false);
   await s2.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'other' } }));
   assert.equal(seenSignal.aborted, false, 'another request id does nothing');
