@@ -1,12 +1,20 @@
 # 交接
 
-> 2026-12-23 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-24 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
-> **下一步（主人 2026-11-28 定）：做「用 nvm 装 Node 的人，在没加载 nvm 的环境里 Claude Code 起不来 cctether」**（第二节第 1 条第一小条）。新窗口从这里开始，照全局 CLAUDE.md 的流程：先改 SPEC、方案给 GPT 挑刺、做、测、复审、发布。已知的情况和思路：
+> **2026-12-24：给 0.10.2 做了一次全面检查，只查没改代码。下一步：主人定修哪些，然后一起修、一起发**（主人 2026-12-24：「到时候一起修吧」）。
+> - **先看**开发机本地的 `audit-2026-12/清单.md`（不进仓库；大白话，65 条，按轻重排，写了建议修不修、改动多大）。证据和修法按名字查同目录的 `verdicts.md`；复现脚本、报告、试验用的补丁也在里面。清单末尾「修的时候要注意」列了哪几个补丁不能照搬。
+> - **怎么查的**：9 个检查员分头找，每条都实际跑代码复现；另外 9 个专门去推翻；GPT 看过一遍；在主人的 Mac 上实测了几条；统计了主人过去的真实使用记录（1662 次调用，出错约 3%，几乎都是正常提示）。
+> - **功能方面最要紧的**：网页缩放不是 100% 时，截图截的位置不对，按图点会点偏（SPEC 902 行说「照常能用」是错的）；网页上的代码编辑器里 `type` 带 `clear` 没有清掉旧内容，却说清掉了（主人的 Mac 上复现）；打开 PDF 要等到超时（主人的 Mac 上复现）；日期框输不进去；只有图标的按钮没有名字。
+> - **只在测试 Chrome 里有的**：后台标签页滚动滚两倍、等不到动画的结果。主人的 Mac 上没有（见「坑」→「测试」）。
+> - 下面这件 nvm 的事放进同一批做。
+
+> **原定的下一步（主人 2026-11-28 定）：做「用 nvm 装 Node 的人，在没加载 nvm 的环境里 Claude Code 起不来 cctether」**（第二节第 1 条第一小条）。照全局 CLAUDE.md 的流程：先改 SPEC、方案给 GPT 挑刺、做、测、复审、发布。已知的情况和思路：
 > - 现象：setup 注册给 Claude Code 的是 `[<npm 全局 bin>/cctether, 'mcp']`（`server/src/system.js` 的 `mcpCommand`），靠脚本第一行 `#!/usr/bin/env node` 找 node。nvm 的 node 只在交互 shell 里（`.bashrc` 加载 nvm 以后）才在 PATH 上。2026-11-27 在干净的 Ubuntu 上实测：`ssh 服务器 '~/.nvm/versions/node/v26.13.1/bin/cctether version'` 报 `env: 'node': No such file or directory`。会碰上的场合：`ssh 服务器 'claude -p …'`、定时任务、systemd 里跑 Claude、项目的 `.nvmrc` 把 node 切到 22 以下的旧版本。
-> - systemd 服务单元不受影响：它写的是 node 的完整路径（`process.execPath`）。
+> - systemd 服务单元写的是 node 的完整路径（`process.execPath`），所以「环境里找不到 node」影响不到它。但是**换了 Node 版本以后**，它还指着旧版本的那个目录：照 README 升级，重启的还是旧的一份；旧 Node 删掉以后就起不来。`check` 给的建议也没用，只有重跑 `cctether setup` 能修好（2026-12-24 实测）。这次一起处理。
+> - **fnm 的坑**（2026-12-24 用真的 fnm 实测）：它给每个终端建一个临时目录放在 PATH 上（`…/fnm_multishells/<pid>_<时间>/bin`）。在 PATH 上找「node 和 cctether 在同一个目录」会找到这个临时目录，重启以后就没了。要先看 `process.execPath` 旁边有没有 `cctether`，有就用那一个。
 > - 思路（还没定，要先给 GPT 挑刺）：`node` 和 `cctether` 在同一个 bin 目录里时（nvm、官方压缩包、`/usr/bin`、Homebrew 的 `/opt/homebrew/bin`），注册成 `[<那个目录>/node, <cctether>, 'mcp']`；用那个目录里的 `node` 而不是 `process.execPath`，因为 Homebrew 的 `process.execPath` 是带版本号的 Cellar 路径，升级就失效。不在同一个目录时（比如 `npm config set prefix ~/.local` 配系统 node）照旧。
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
@@ -105,18 +113,18 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.9.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.9.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明。0.8.1 到 0.9.1 的包都和 Release 里的逐字节一致（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.9.1 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致 |
-| Chrome 应用商店 | 0.9.0（0.9.1 等主人上传） | 0.9.1 改了插件（截元素按 2 倍），新包是 `dist/cctether-extension-0.9.1-store.zip`，等主人上传。0.9.0 于 2026-11-29 过审（主人告知），主人 Mac 已自动更新到 0.9.0。0.8.1 到 0.8.3 只改服务端，没传商店。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.9.1 | 2026-12-02 从 npm 装的，`cctether check` 全过，主人 Mac 上的 0.9.0 插件重启服务后自己连回来了。新的 `cctether mcp`（不丢大回话）要新开的 Claude Code 会话才用上：开着的会话里跑的还是启动时那个进程。 |
-| 主人的 Mac | 商店版 0.9.0 | Chrome 158，静音在真 Mac 上试过（见第零节 0.9.0 那段），连接正常（升级服务时断开十几秒后都自己连回来了） |
+| 仓库 `main` | 0.10.2 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.10.2 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.10.2 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-24 核对过） |
+| Chrome 应用商店 | 0.10.2 | 2026-12-23 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.10.2 | 2026-12-22 从 npm 装的，2026-12-24 `cctether check` 全过 |
+| 主人的 Mac | 商店版 0.10.2 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.10.2 时服务端 177 个，端到端 102 个（有 1 个平时跳过）。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
-- **外部反馈**：GitHub 上目前 0 个 star，没有 issue。还没有别人用过的反馈。
+- **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
 
 **主人已经定了的，不用再问：**
 
@@ -269,6 +277,7 @@
 - 想在真的 Claude Code 会话里试 MCP 行为（比如工具清单的通知）：写一个假的 MCP 服务，用 `env -u CLAUDECODE claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --mcp-config <临时配置> --model haiku --debug-file <日志>` 起会话，从 stdin 一条条发用户消息，中间改服务的状态（2026-11-27 的脚本思路记在 SPEC §11 第 15 条）。`--strict-mcp-config` 让它不加载主人自己的 cctether。
 - 工作区里有 `git add -N` 过的新文件时，`git stash` 会失败（「not uptodate. Cannot merge」），什么也没存。想在干净的代码上跑测试，用 `git worktree add --detach /tmp/xxx <提交>`，再把 `server/node_modules` 链接过去。
 
+- **后台标签页的快慢，不要拿测试 Chrome 的结果当准**（2026-12-24）：开发机的 Chrome for Testing 156 里，后台标签页每秒只出 1–2 帧，滚动会滚两倍、数帧的动画等不到头；主人的 Mac（Chrome 158）上同一个测试页，后台标签页每秒 60 帧，滚动 7 次全对，动画 0.3 秒就走完。Chromium 2026-12-21 的改动（`4db5a5cccbb5`，开了焦点模拟的页面不再降帧）进到 Chrome 162 以后，各个系统应该都不慢了。
 - 在真实网站上试插件改动，不用发布：用 `test/e2e/lib/chrome.js` 的 `launchChrome` 带上工作区的插件起测试 Chrome，在插件后台调 `self.cctether.runTool(...)`（同 tools.test.mjs 的 `call`）。测试 Chrome 默认视口很小（780×437），很多网站会换成窄屏布局，先 `resize_viewport` 调成 1710×862（主人 Mac 的大小）。
 - 想经主人的 Mac 试服务端的新工具、而当前对话的工具清单是旧的（对话开在升级之前）：自己起 `cctether mcp`，按 MCP 发 initialize 和 tools/call，和 Claude Code 走的是同一条路。
 
