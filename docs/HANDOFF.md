@@ -1,6 +1,6 @@
 # 交接
 
-> 2026-12-22 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-23 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
@@ -11,13 +11,12 @@
 > - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
 > - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
 
-> **2026-12-22：0.10.2，能读开放的 shadow DOM 了**（已发布：npm、GitHub Release、主人的服务器；商店等主人上传）。起因：另一个项目的 Claude 读 linen.ai 的评测页，两次 `read_page` 都是「no visible text」，最后靠截图看数字。规则在 SPEC §5.2「读进 shadow DOM」，实验在 §11 第 22 条，经过在 §13 v0.30。
+> **2026-12-22：0.10.2，能读开放的 shadow DOM 了**（已发布：npm、GitHub Release、主人的服务器；商店 2026-12-23 过审）。起因：另一个项目的 Claude 读 linen.ai 的评测页，两次 `read_page` 都是「no visible text」，最后靠截图看数字。规则在 SPEC §5.2「读进 shadow DOM」，实验在 §11 第 22 条，经过在 §13 v0.30。
 > - **原因**：取文字用的是浏览器的 `innerText`，它不进 shadow DOM，也看不到经 `<slot>` 插进组件的字。所以 `wait_for` 等不到屏幕上有的字，组件里的按钮在清单里没有名字。
 > - **做法**：页面库加了 `textOf()`，有 shadow DOM 的那几层自己照 `innerText` 的规则拼，其余照旧用原生。普通网页的结果和 0.10.1 逐字相同（比过）。按文字找元素、可交互清单、点击前「有没有被挡住」的检查，也都照画出来的树走。
 > - **改这块要知道的**：`flatKids` / `flatParent` 是画出来的树的下一层 / 上一层，`kidsOf` / `parentOf` 是 DOM 里的，别混用；没画出来的元素直接取 `innerText` 会得到里面全部的字（`<noscript>` 就是），要先用 `checkVisibility()` 问。
 > - **怎么验证改没改坏**：`plain.html` 那条测试的办法很好用，给普通网页的元素加上只有一个 `<slot>` 的 shadow DOM，画面不变，读出来的字也应该不变。真实网站也能这样比。
-> - **主人要做的**：到商店上传 0.10.2 的 `-store.zip`（插件改了，不传就用不上）。
-> - 过审以后在真 Mac 上试：`read_page` 读 https://linen.ai/evals ，应该能看到各个模型的分数。
+> - **在真 Mac 上试过**（2026-12-23，Chrome 158，商店版 0.10.2）：`read_page` 读 https://linen.ai/evals ，分数、价格、图表标签都读得出来，和整页截图一致；清单里按钮都有名字，图表链接的地址正常；`wait_for` 等得到里面的文字；按文字点「Annui Financial」「View test」都点到了。没有要主人做的了。
 
 > **2026-12-15：0.10.1，结果里网址的账号密码一律换掉**（已发布：npm、GitHub Release、主人的服务器；商店不用传）。起因：做 0.10.0 的实验时发现，网页用 XHR 带账号密码请求时，请求网址里的 `user:pw@` 照原样给，旁边的 `Authorization` 头却藏了。规则在 SPEC §5.2「网址里的账号密码一律不给」，实验在 §11 第 21 条，经过在 §13 v0.29。
 > - **查出来的范围**：页面本身用带账号密码的网址打开时（Claude 自己 `navigate` 过去，或用户这样打开后共享），Chrome 在标签页地址、历史、`document.URL`、页面里每个相对地址的请求、控制台出处、报错堆栈里都带着 `user:pw@`；WebSocket 地址、重定向的 `Location` 头也照原样带。只有 `location.href` 和 Referer 是 Chrome 自己去掉的。
