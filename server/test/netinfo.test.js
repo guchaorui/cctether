@@ -138,6 +138,24 @@ test('headers named like a secret are hidden', () => {
   noSecrets(h);
 });
 
+test('ordinary headers stay visible, also those with "key", "auth" or a rate limit in their name', () => {
+  for (const name of [
+    // Seen on public pages of 22 sites: news, shops, forums, documentation, code hosting.
+    ':authority', 'accept', 'origin', 'referer', 'user-agent', 'sec-fetch-site', 'priority', 'content-type', 'content-length',
+    'content-encoding', 'cache-control', 'vary', 'etag', 'if-none-match', 'last-modified', 'age', 'via', 'location', 'link',
+    'server-timing', 'strict-transport-security', 'content-security-policy', 'access-control-allow-headers', 'access-control-max-age',
+    'cross-origin-opener-policy', 'report-to', 'cf-ray', 'cf-cache-status', 'x-cache', 'x-cache-hits', 'x-served-by', 'x-request-id',
+    'x-github-request-id', 'x-github-api-version-selected', 'x-amz-cf-id', 'x-amz-server-side-encryption', 'x-amzn-trace-id',
+    'x-goog-hash', 'x-vercel-id', 'x-nextjs-stale-time', 'x-shopid', 'cache-tag', 'x-consumer-name', 'x-correlation-id',
+    'ratelimit-limit', 'ratelimit-remaining', 'x-ratelimit-limit', 'x-ratelimit-used', 'x-ratelimit-reset', 'x-ratelimit-resource',
+    // Words that only look alike.
+    'www-authenticate', 'authentication-info', 'x-author', 'x-keyboard', 'x-monkey', 'x-secretary', 'x-api-version', 'x-passwordless', 'sec-websocket-accept',
+    // The exceptions, by their full names.
+    'Sec-WebSocket-Key', 'Surrogate-Key', 'Cache-Key', 'X-Cache-Key', 'Idempotency-Key', 'X-Idempotency-Key',
+    'RateLimit-Policy', 'X-RateLimit-Token-Remaining', 'x-ratelimit-tokens-limit', 'ratelimit-tokens-reset', 'X_RateLimit_Token_Used',
+  ]) assert.ok(!isHidden(name), name);
+});
+
 test('safeHeaders redacts anything that was not redacted yet, and only once', () => {
   const raw = { Cookie: 'sid=SECRET1', Authorization: 'Bearer S3CR3T' };
   noSecrets(safeHeaders(raw));
