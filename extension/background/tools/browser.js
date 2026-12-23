@@ -369,6 +369,9 @@ export async function reloadExtension(args, { paused }) {
   if (info.mayDisable === false) {
     throw new ToolError('bad_args', `${q(info.name)} is installed by policy and can't be turned off and on.`);
   }
+  if (!info.enabled) {
+    throw new ToolError('bad_args', `Not done: ${q(info.name)} is switched off, and reloading would switch it on. That is for the user to do, on chrome://extensions; it reads its files again then.`);
+  }
   if (paused()) throw pausedError();
   try {
     await withTimeout(chrome.management.setEnabled(id, false), 10000, new Error('timed out disabling'));

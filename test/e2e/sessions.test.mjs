@@ -16,6 +16,7 @@ import { standIn } from '../../server/test/standin.js';
 import { encodePairingCode } from '../../server/src/pairing.js';
 
 const EXT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'extension');
+const LOGGER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'ext-logger');
 const EXT_ID = 'nfebjhhcnoilmfjacolkofphfekkjioh';
 const js = JSON.stringify;
 
@@ -48,7 +49,7 @@ before(async () => {
   });
   await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
   base = `http://127.0.0.1:${server.address().port}`;
-  browser = await launchChrome({ extensions: [EXT], headless: process.env.CCTETHER_HEADED !== '1' });
+  browser = await launchChrome({ extensions: [EXT, LOGGER], headless: process.env.CCTETHER_HEADED !== '1' });
   sw = await browser.extensionWorker(EXT_ID);
   const { targetId } = await browser.cdp.send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/options/options.html` });
   ui = await browser.cdp.attach(targetId);
@@ -816,6 +817,17 @@ test('a page that does not answer: try again after looking, look first after act
   const text = await fails('type', { selector: '#a', text: 'x' }, S(12), 'timeout');
   assert.match(text, /^The page did not answer within 10 s \(Runtime\.callFunctionOn\)\. What was sent may still take effect: look at the page \(screenshot or read_page\) before repeating it\.$/);
   await shorterWaits(null);
+});
+
+test('reload_extension leaves an extension alone that the user has switched off', async () => {
+  const id = browser.extensionIdsByPath[LOGGER];
+  const enabled = () => sw.evaluate(`chrome.management.get('${id}').then((e) => e.enabled)`);
+  await sw.evaluate(`chrome.management.setEnabled('${id}', false)`);
+  assert.match(await fails('reload_extension', { id }, S(12), 'bad_args'), /^Not done: "ext-logger" is switched off, and reloading would switch it on\. That is for the user to do, on chrome:\/\/extensions/);
+  assert.equal(await enabled(), false);
+  await sw.evaluate(`chrome.management.setEnabled('${id}', true)`);
+  assert.match(await ok('reload_extension', { id }, S(12)), /^Reloaded "ext-logger"/);
+  assert.equal(await enabled(), true);
 });
 
 test('a page that makes Chrome let go of the tab (a PDF): the tab itself still tells when it has loaded', async () => {
