@@ -82,7 +82,7 @@ const COOKIES_SHOWN = 50;
 function statusOf(e) {
   if (e.failed) return `FAILED ${e.errorText || ''}`.trim();
   if (e.status != null) return String(e.status);
-  return 'pending';
+  return e.worker ? 'not reported (worker script)' : 'pending';
 }
 
 function durationOf(e) {
@@ -97,6 +97,7 @@ function listLine(e) {
   if (d) extra.push(d);
   if (e.fromCache) extra.push('cache');
   if (e.redirectedTo) extra.push('redirect');
+  if (e.worker && e.status != null) extra.push('worker script');
   return `${bits.join(' ')}${extra.length ? ` (${extra.join(', ')})` : ''}`;
 }
 
@@ -111,6 +112,7 @@ function headerLines(h) {
 function provisionalWhy(e, dir) {
   if (e.extraLost) return 'cctether couldn\'t match Chrome\'s report to this request (it saw only part of it, e.g. it started recording in the middle)';
   if (e.fromServiceWorker) return 'a service worker answered it';
+  if (e.worker) return "this is a worker's own script, which Chrome reports to the worker";
   if (e.extraNone) return e.fromCache ? 'it came from the browser cache, so nothing went over the network' : 'Chrome says this hop didn\'t go to the network (e.g. an internal redirect)';
   if (!e.finished) return `Chrome hasn't reported what was ${dir} yet`;
   return `Chrome didn't report what was actually ${dir}`;
@@ -154,6 +156,7 @@ function bodyText(label, body, total = body.length) {
 /** Why there is no response body to show, or null. */
 function noResponseBody(e) {
   if (e.type === 'websocket') return 'Response body: not available for WebSockets (frames are not recorded).';
+  if (e.worker) return "Response body: not available: Chrome gives a worker's own script to the worker, not to the page.";
   if (!e.finished) return 'Response body: the request is still in progress.';
   if (e.failed) return 'Response body: none (the request failed).';
   if (e.redirectedTo) return `Response body: none (redirect to ${clip(e.redirectedTo, 300)}).`;
@@ -226,8 +229,9 @@ async function networkDetail(tab, s, id, withBodies) {
   const net = [];
   if (e.remote) net.push(`Remote: ${e.remote}`);
   if (e.protocol) net.push(`Protocol: ${e.protocol}`);
-  net.push(`From cache: ${e.fromCache ? 'yes' : 'no'}${e.fromServiceWorker ? ' (service worker)' : ''}`);
-  const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · '), net.join(' · ')];
+  if (!e.worker || e.status != null) net.push(`From cache: ${e.fromCache ? 'yes' : 'no'}${e.fromServiceWorker ? ' (service worker)' : ''}`);
+  const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · ')];
+  if (net.length) lines.push(net.join(' · '));
   if (e.redirectedTo) lines.push(`Redirected to: ${e.redirectedTo}`);
   const reqHead = e.wireRequest || e.type === 'websocket' ? 'Request headers:' : `Request headers (provisional: as the page asked for them; Chrome adds cookies and other headers when sending, but ${provisionalWhy(e, 'sent')}):`;
   lines.push('', reqHead, ...headerLines(e.requestHeaders), ...cookieSection(e, Date.now()));
@@ -237,7 +241,7 @@ async function networkDetail(tab, s, id, withBodies) {
   } else if (e.postData != null || e.hasPostData) lines.push('Request body: left out (body: false).');
   let respHead = 'Response headers:';
   if (e.responseHeaders && !e.wireResponse) respHead = `Response headers (as the page saw them, without Set-Cookie and some others: ${provisionalWhy(e, 'received')}):`;
-  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : [e.finished ? '  (none)' : '  (no response yet)']));
+  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : [e.worker ? '  (not reported)' : e.finished ? '  (none)' : '  (no response yet)']));
   lines.push(...(withBodies ? await responseBody(s, e) : [noResponseBody(e) ?? 'Response body: left out (body: false).']));
   return {
     content: [text(`${untrusted(lines.join('\n'))}\n${PRIVACY_NOTE}`)],

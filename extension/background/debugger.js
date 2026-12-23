@@ -496,9 +496,16 @@ class TabSession {
         }
         return;
       }
+      // Without a status it never opened, and this is why. Once it was open it keeps its status.
+      case 'Network.webSocketFrameError':
       case 'Network.webSocketClosed': {
         const e = this.byRequestId.get(p.requestId);
-        if (e) e.finished = true;
+        if (!e) break;
+        if (method === 'Network.webSocketClosed' || e.status == null) e.finished = true;
+        if (e.status == null && !e.failed) {
+          e.failed = true;
+          e.errorText = p.errorMessage || 'closed before the connection was established';
+        }
         break;
       }
       default:
@@ -592,8 +599,12 @@ class TabSession {
       startTs: p.timestamp,
       frameId: p.frameId,
       loaderId: p.loaderId,
+      // A worker's own script: what comes after this event goes to the worker, not to the page.
+      worker: p.type === 'Script' && !p.loaderId && p.documentURL === p.request.url,
     });
     this.extra.request(p.requestId, entry, p.redirectResponse ? { hasExtraInfo: p.redirectHasExtraInfo } : null);
+    // All but the headers and the status on the wire: take those when they come (applyResponseInfo).
+    if (entry.worker) this.extra.ended(p.requestId);
   }
 
   netResponse(p) {
@@ -661,6 +672,7 @@ function applyResponseInfo(e, info) {
   e.responseHeaders = info.headers;
   e.wireResponse = true;
   if (info.status != null) e.wireStatus = info.status;
+  if (e.worker) e.status = info.status;
 }
 
 // ---- attach / detach -------------------------------------------------------------------------

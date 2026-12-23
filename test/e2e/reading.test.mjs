@@ -7,6 +7,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { launchChrome } from './lib/chrome.js';
@@ -92,6 +93,17 @@ before(async () => {
     res.statusCode = r == null ? 404 : 200;
     res.setHeader('content-type', r == null ? 'text/plain' : 'text/html; charset=utf-8');
     res.end(r ?? 'not found');
+  });
+  // WebSockets: refused, dropped, never answered, or opened.
+  server.on('upgrade', (req, socket) => {
+    socket.on('error', () => {});
+    if (req.url === '/ws/refused') socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+    else if (req.url === '/ws/dropped') socket.destroy();
+    else if (req.url === '/ws/open') {
+      const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      setTimeout(() => socket.destroy(), 200); // without a close frame: an error, after it was open
+    }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -425,5 +437,61 @@ test('network: data: addresses are kept short, with their length; a failed reque
   assert.ok(!(await sw.evaluate(`JSON.stringify(self.cctether.existingSession(${tab}).network)`)).includes('d'.repeat(300)), 'not kept in memory either');
   const cut = await ok('network_requests', { tab, id: idOf(list, /\/cut/) });
   assert.match(cut, /Status: FAILED net::ERR_[A-Z_]+ \(the server answered 200\) · MIME/);
+  await close(tab);
+});
+
+test('network: a WebSocket that never opened has failed, and says why', async () => {
+  const tab = await open(page(''));
+  await inPage(tab, `(async () => {
+    const at = (path) => new WebSocket('ws://' + location.host + path);
+    at('/ws/refused'); at('/ws/dropped'); new WebSocket('ws://127.0.0.1:9/down');
+    const waiting = at('/ws/hanging'); setTimeout(() => waiting.close(), 200);
+    await new Promise((r) => { at('/ws/open').onclose = r; });
+    return 1;
+  })()`);
+  const list = await until('network_requests', { tab, type: 'websocket' }, (t) => !/pending/.test(t));
+  assert.match(list, /GET FAILED Error during WebSocket handshake: Unexpected response code: 403 websocket ws:[^\n]*\/ws\/refused/);
+  assert.match(list, /GET FAILED Connection closed before receiving a handshake response websocket ws:[^\n]*\/ws\/dropped/);
+  assert.match(list, /GET FAILED Error in connection establishment: net::ERR_[A-Z_]+ websocket ws:\/\/127\.0\.0\.1:9\/down/);
+  assert.match(list, /GET FAILED WebSocket is closed before the connection is established\. websocket ws:[^\n]*\/ws\/hanging/);
+  assert.match(list, /GET 101 websocket ws:[^\n]*\/ws\/open/, 'one that opened keeps its status');
+  assert.match(await ok('network_requests', { tab, failed: true, type: 'websocket' }), /^4 of 4 requests/);
+  const detail = await ok('network_requests', { tab, id: idOf(list, /refused/) });
+  assert.match(detail, /Status: FAILED Error during WebSocket handshake: Unexpected response code: 403 · /);
+  assert.match(detail, /Response headers:\n {2}\(none\)\n/);
+  await close(tab);
+});
+
+test('network: the script of a worker is not left "pending"', async () => {
+  const js = (extra = {}) => (req, res) => { res.writeHead(200, { 'content-type': 'text/javascript', ...extra }); res.end('postMessage(1)'); };
+  routes.set('/worker.js', js({ 'x-from': 'the server' }));
+  routes.set('/worker-cached.js', js({ 'cache-control': 'max-age=600' }));
+  routes.set('/worker-late.js', (req, res) => { setTimeout(() => js()(req, res), 1000); });
+  const tab = await open(page(''));
+  await inPage(tab, `(async () => {
+    const run = (u) => new Promise((r) => { const w = new Worker(u); w.onmessage = w.onerror = r; });
+    await run('/worker.js'); await run('/worker-cached.js'); await run('/worker-cached.js'); await run('/worker-missing.js');
+    await run(URL.createObjectURL(new Blob(['postMessage(1)'], { type: 'text/javascript' })));
+    run('/worker-late.js');
+    return 1;
+  })()`);
+  const early = await until('network_requests', { tab }, (t) => /worker-late/.test(t));
+  assert.match(early, /GET not reported \(worker script\) script [^\n]*\/worker-late\.js/);
+  const list = await until('network_requests', { tab }, (t) => /GET 200 script [^\n]*\/worker-late\.js/.test(t));
+  assert.doesNotMatch(list, /pending/);
+  // What Chrome does tell the page: the status and headers, if the script came over the network.
+  assert.match(list, /GET 200 script [^\n]*\/worker\.js \(worker script\)/);
+  assert.match(list, /GET 404 script [^\n]*\/worker-missing\.js \(worker script\)/);
+  assert.match(list, /GET 200 script [^\n]*\/worker-cached\.js [\s\S]*GET not reported \(worker script\) script [^\n]*\/worker-cached\.js/);
+  assert.match(list, /GET not reported \(worker script\) script blob:/);
+  assert.match(await ok('network_requests', { tab, failed: true, type: 'script' }), /^1 of 1 request [\s\S]*worker-missing/);
+  let detail = await ok('network_requests', { tab, id: idOf(list, /\/worker\.js/) });
+  assert.match(detail, /Status: 200 · /);
+  assert.match(detail, /\nRequest headers:\n[\s\S]*Sec-Fetch-Dest: worker\n/);
+  assert.match(detail, /\nResponse headers:\n[\s\S]*x-from: the server\n/);
+  assert.match(detail, /Response body: not available: Chrome gives a worker's own script to the worker, not to the page\./);
+  detail = await ok('network_requests', { tab, id: idOf(list, /script blob:/) });
+  assert.match(detail, /Status: not reported \(worker script\) · /);
+  assert.doesNotMatch(detail, /From cache|still in progress|yet\)/);
   await close(tab);
 });
