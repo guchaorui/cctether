@@ -102,8 +102,8 @@ export function detachedError(tabId, endReason = null) {
 
 /** Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab. */
 export function endedWhy(s) {
+  if (s.released) return 'the user paused cctether';
   return {
-    paused: 'the user paused cctether',
     left_group: 'it left the cctether group',
     tab_closed: 'it was closed',
   }[s.endReason] ?? "it crashed, or went to a page extensions can't control";
@@ -171,6 +171,7 @@ class TabSession {
   constructor(tabId) {
     this.tabId = tabId;
     this.target = { tabId };
+    this.epoch = epoch;
     this.closed = false;
     /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
     this.endReason = null;
@@ -288,6 +289,14 @@ class TabSession {
         }
       });
     });
+  }
+
+  /**
+   * Whether the user has paused cctether since this session began. Unlike endReason also when it
+   * had ended before that: a call can still be waiting for a tab that Chrome let go of.
+   */
+  get released() {
+    return this.epoch !== epoch;
   }
 
   /** Wait ms, but no longer than the session lives. */

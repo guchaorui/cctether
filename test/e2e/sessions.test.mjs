@@ -838,6 +838,19 @@ test('a page that makes Chrome let go of the tab (a PDF): the tab itself still t
   await ok('evaluate', { tab, expression: `go.onclick = () => { location = '/doc.pdf?2'; }, 1` }, S(12));
   assert.match(await ok('click', { tab, selector: '#go' }, S(12)), /^Clicked button "Go" .* The page navigated to http:\S+\/doc\.pdf\?2 \(HTTP 200\)/);
   assert.ok(Date.now() - t0 < 8000, `not after its time limit: ${Date.now() - t0} ms`);
+
+  // A pause ends that wait too, though the session was over before it. Where the tab is from then
+  // on is not said: the user may be going somewhere private in it.
+  await ok('navigate', { tab, url: `${base}/form` }, S(12));
+  await ok('evaluate', { tab, expression: `go.onclick = () => { location = '/loading'; }, 1` }, S(12));
+  const click = call('click', { tab, selector: '#go' }, S(12));
+  await until(async () => (await tabUrl(tab)).endsWith('/loading'), 'the click');
+  await sw.evaluate(`chrome.debugger.onDetach.dispatch({ tabId: ${tab} }, 'target_closed'), true`);
+  await setPaused(true);
+  await setPaused(false);
+  const t1 = Date.now();
+  assert.match((await click).text, /^Clicked button "Go" at \S+ \S+ What the page did next is not known: cctether no longer has the tab \(the user paused cctether\)\.$/);
+  assert.ok(Date.now() - t1 < 3000, `at once: ${Date.now() - t1} ms`);
 });
 
 // ---- what the tools build on --------------------------------------------------------------------

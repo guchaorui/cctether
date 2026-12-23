@@ -120,14 +120,14 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     const until = Date.now() + loadMs;
     loading = !(await w.until((st) => st.loaded || st.stopped || st.sameDoc, loadMs));
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
-    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, until - Date.now()));
+    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, until - Date.now(), () => s.released));
   }
   if (w.st.committed) s.resetWorld();
   const notes = [];
   const t = await tabSummary(tabId);
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
-  if (!t.url || (s.closed && s.endReason !== 'chrome')) {
+  if (!t.url || s.released || (s.closed && s.endReason !== 'chrome')) {
     newTabs?.stop();
     if (s.endReason === 'tab_closed') return 'The tab was closed.';
     return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;
