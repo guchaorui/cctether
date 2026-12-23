@@ -1,6 +1,6 @@
 // End-to-end tests for what decides whether and where a call acts: the current tab of each
 // Claude Code session, the user's pause and taking a tab out of the group at any moment of a
-// running call.
+// running call, and calls taking turns on a tab.
 //
 // Calls go through onCall, the way the connection hands them over (self.cctether, app.js).
 // Run: node --test test/e2e/sessions.test.mjs
@@ -594,12 +594,47 @@ test('an old call does nothing in the session of a new one, and a pause also sto
   await setPaused(false);
 });
 
-test('a call that gets to its work only after its deadline does nothing', async () => {
-  const tab = await newTab('/form?late');
+// ---- taking turns -------------------------------------------------------------------------------
+
+test('input on one tab: one call after the other, in time or not at all', async () => {
+  const tab = await newTab('/form?turns', { active: true });
+  const sent = () => sw.evaluate('self.trace.calls.filter((c) => /sendCommand/.test(c)).length');
+  // Two callers type into two fields. The first is held right after it has put the focus in its own.
+  await hold('.*(callFunctionOn|insertText)', 2);
+  const one = call('type', { tab, selector: '#a', text: 'first' }, S(10));
+  await held();
+  const n = await sent();
+  const two = call('type', { tab, selector: '#b', text: 'second' }, S(11));
+  const waits = (calls) => until(() => sw.evaluate(`self.cctether.existingSession(${tab}).busy === ${calls}`), 'the call to queue');
+  await waits(2);
+  // One that would get its turn too late gives up, without having done anything.
+  const late = await sw.evaluate(`self.cctether.runTool('type', { tab: ${tab}, selector: '#a', text: 'late' }, { startedAt: Date.now() - 27_700 })
+    .then(() => null, (e) => ({ code: e.code, message: e.message }))`);
+  assert.equal(late?.code, 'busy', js(late));
+  assert.match(late.message, new RegExp(`^Not done: earlier clicks, typing or scrolling on tab ${tab} took so long that this call's turn did not come in time\\. Try again\\.$`));
   const tooLate = await sw.evaluate(`self.cctether.runTool('evaluate', { tab: ${tab}, expression: 'clicks = 100', timeout_ms: 1000 }, { startedAt: Date.now() - 4_100 })
     .then(() => null, (e) => ({ code: e.code, message: e.message }))`);
   assert.deepEqual(tooLate, { code: 'timeout', message: 'Not done: the time for this call ran out before cctether got to it. Try again.' });
-  assert.equal(await inPage(tab, 'clicks'), 0);
+  // Looking doesn't wait; nor does answering a dialog (below).
+  assert.match(await ok('find', { tab, selector: '#go' }, S(11)), /button/i);
+  await sleep(50);
+  assert.equal(await sent() - n, 1, 'only find sent anything');
+  await letGo();
+  assert.ok((await one).ok);
+  assert.ok((await two).ok);
+  assert.deepEqual(await inPage(tab, '[a.value, b.value]'), ['first', 'second']);
+
+  // A dialog opens while calls wait: it can be answered at once, and they go on.
+  await hold('tabs\\.get', 2); // 1: whose tab, 2: its address before the click
+  const click = call('click', { tab, selector: '#go' }, S(10));
+  await held();
+  const waiting = call('press_key', { tab, key: 'x' }, S(11));
+  await waits(2);
+  await inPage(tab, 'setTimeout(() => alert("Hello")), 1');
+  await until(() => sw.evaluate(`!!self.cctether.existingSession(${tab}).dialog`), 'the dialog');
+  assert.match(await ok('handle_dialog', { tab, accept: true }, S(11)), /^Accepted the alert dialog "Hello"/);
+  await letGo();
+  for (const r of [await click, await waiting]) assert.ok(r.ok, r.text);
 });
 
 // ---- what a call may say ------------------------------------------------------------------------

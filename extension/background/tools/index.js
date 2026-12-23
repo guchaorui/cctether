@@ -11,7 +11,7 @@
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
 import { resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage } from '../tabs.js';
-import { session, dialogError, takeLostEmulation } from '../debugger.js';
+import { session, inTurn, dialogError, takeLostEmulation } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -66,6 +66,7 @@ function checkDrag(a) {
  *   neither shows nor consumes the "emulation ended" note (see runPageTool). It sets a state, so
  *   doing it twice is the same as once.
  * check(args): argument combinations to refuse before any tab is touched.
+ * lane: calls of this lane on one tab run one after another (debugger.js inTurn).
  * gesture: the tool holds the mouse button (drag): it runs alone on its tab.
  */
 const unlessCleared = (a) => a.clear !== true;
@@ -116,7 +117,7 @@ const TOOLS = {
     run: setColorScheme,
   },
   click: {
-    kind: 'page',
+    kind: 'page', lane: 'input',
     args: {
       ...pointer, button: oneOf('left', 'right', 'middle'), click_count: int(1, 3),
       modifiers: listOf(4, oneOf('Alt', 'Control', 'Meta', 'Shift')),
@@ -125,19 +126,19 @@ const TOOLS = {
     run: click,
   },
   type: {
-    kind: 'page',
+    kind: 'page', lane: 'input',
     args: { text: str(0, 100000), ref: A.ref, selector: A.selector, clear: bool(), submit: bool(), tab: A.tab },
     required: ['text'],
     run: type,
   },
-  press_key: { kind: 'page', args: { key: str(1, 100), repeat: int(1, 50), tab: A.tab }, required: ['key'], run: pressKey },
+  press_key: { kind: 'page', lane: 'input', args: { key: str(1, 100), repeat: int(1, 50), tab: A.tab }, required: ['key'], run: pressKey },
   scroll: {
-    kind: 'page',
+    kind: 'page', lane: 'input',
     args: { ...pointer, direction: oneOf('up', 'down', 'left', 'right'), amount: int(1, 100000) },
     check: checkPointer,
     run: scroll,
   },
-  hover: { kind: 'page', args: pointer, check: checkPointer, run: hover },
+  hover: { kind: 'page', lane: 'input', args: pointer, check: checkPointer, run: hover },
   drag: {
     kind: 'page', waitMs: (a) => DEFAULT_WAIT_MS + (a.hold_ms ?? 0),
     args: {
@@ -150,7 +151,7 @@ const TOOLS = {
     run: drag,
   },
   select_option: {
-    kind: 'page',
+    kind: 'page', lane: 'input',
     args: { ref: A.ref, selector: A.selector, value: strOrStrings(100), tab: A.tab },
     required: ['value'],
     run: selectOption,
@@ -167,7 +168,7 @@ const TOOLS = {
     run: evaluate,
   },
   upload_file: {
-    kind: 'page', waitMs: (a) => Math.min(240000, 60000 + Math.ceil((base64Chars(a.files) / 1048576) * 6000)),
+    kind: 'page', lane: 'input', waitMs: (a) => Math.min(240000, 60000 + Math.ceil((base64Chars(a.files) / 1048576) * 6000)),
     // files: what the service read from its uploads directory, [{ name, type, data (base64) }].
     args: { files: uploadFiles(), ref: A.ref, selector: A.selector, text: A.text, drop: bool(), tab: A.tab, origin: str(1, 2000) },
     required: ['files', 'tab', 'origin'],
@@ -310,19 +311,19 @@ async function runPageTool(def, args, ctx) {
       // handled). Checked right before the call starts, with nothing awaited in between.
       if (s.gesture && !def.dialogOk) throw new ToolError('busy', `A drag is in progress on tab ${tab.id}. Try again in a moment.`);
       if (def.gesture && s.busy > 0) throw new ToolError('busy', `Another call is still running on tab ${tab.id}; drag waits for it to finish. Try again in a moment.`);
-      s.busy++;
+      s.busy++; // also while it waits for its turn
       if (def.gesture) s.gesture = true;
     }
     try {
       const run = () => {
         if (paused()) throw pausedError();
-        // Attaching may have taken long, and a dialog have opened meanwhile.
+        // Attaching or waiting for its turn may have taken long, and a dialog have opened meanwhile.
         if (s?.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
         if (Date.now() > deadline) throw tooLateError();
         began = true;
         return def.run({ tab, s, ...ctx }, args);
       };
-      const result = await run();
+      const result = await (s && def.lane ? inTurn(s, def.lane, deadline, run) : run());
       result.tab ??= await tabSummary(tab.id);
       if (lost) result.content.push({ type: 'text', text: lostNote(lost) });
       return result;

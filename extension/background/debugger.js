@@ -177,6 +177,8 @@ class TabSession {
     /** Main-frame navigations that committed since cctether attached. */
     this.docGen = 0;
     this.busy = 0;
+    /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
+    this.lanes = new Map();
     /** Pending while the tab's sharing is being checked again after a group change (recheckScope). */
     this.scopeCheck = null;
     /** Counts those checks, so a check that started and ended meanwhile is noticed too. */
@@ -837,6 +839,43 @@ export async function releaseLeftovers() {
   await Promise.allSettled(targets
     .filter((t) => t.attached && t.tabId !== undefined && !sessions.has(t.tabId) && !attaching.has(t.tabId))
     .map((t) => chrome.debugger.detach({ tabId: t.tabId })));
+}
+
+/** What the calls of a lane do (inTurn). */
+const LANES = { input: 'clicks, typing or scrolling', shot: 'screenshots' };
+
+/**
+ * Take turns: calls of one lane on one tab run one after another, in the order they came ('input':
+ * two callers can't move the focus or the mouse under each other's hands). A call whose turn does
+ * not come before `deadline` leaves the queue without having run.
+ */
+export async function inTurn(s, lane, deadline, fn) {
+  const ahead = s.lanes.get(lane);
+  let done;
+  const mine = new Promise((r) => { done = r; });
+  // Whoever comes next waits for everybody ahead of this call too, as this call may give up.
+  const last = (ahead ?? Promise.resolve()).then(() => mine).then(() => { if (s.lanes.get(lane) === last) s.lanes.delete(lane); });
+  s.lanes.set(lane, last);
+  try {
+    if (ahead) {
+      let timer;
+      let off;
+      const turn = !s.closed && await Promise.race([
+        ahead.then(() => true),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+          off = s.on((m) => { if (m === 'cctether.detached') resolve(false); });
+        }),
+      ]).finally(() => { clearTimeout(timer); off(); });
+      if (s.closed) throw detachedError(s.tabId, s.endReason);
+      if (!turn || Date.now() >= deadline) {
+        throw new ToolError('busy', `Not done: earlier ${LANES[lane]} on tab ${s.tabId} took so long that this call's turn did not come in time. Try again.`);
+      }
+    }
+    return await fn();
+  } finally {
+    done();
+  }
 }
 
 // ---- emulation records ---------------------------------------------------------------------------
