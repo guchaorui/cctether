@@ -169,3 +169,25 @@ test('controls a disabled <fieldset> or option group turns off are called disabl
   assert.match(await fails('upload_file', { tab, origin: base, selector: '#save', files }, 'no_element'), /file "Document": disabled, visible/);
   await close(tab);
 });
+
+test('an <input> that offers a list of choices is a combobox', async () => {
+  const tab = await open(page(`<input id="aria" role="combobox" aria-label="Fruit" aria-controls="fruits" aria-expanded="true">
+    <ul id="fruits" role="listbox"><li role="option" onclick="aria.value = 'Pear'">Pear</li></ul>
+    <input type="search" role="combobox" aria-label="Find" value="abc"><input aria-haspopup="listbox" aria-label="Country">
+    <input id="city" list="cities" aria-label="City"><input type="email" list="cities" aria-label="Mail">
+    <input type="number" list="cities" aria-label="Count"><input list="nothing" aria-label="No list"><input type="search" aria-label="Plain search">
+    <input type="tel" aria-label="Phone"><input type="password" aria-label="Secret">
+    <datalist id="cities"><option value="Oslo"><option value="NYC">New York</option></datalist>`));
+  const list = await ok('read_page', { tab, mode: 'interactive' });
+  for (const line of ['combobox "Fruit" expanded', 'combobox "Find" type=search value="abc"', 'combobox "Country"', 'combobox "City"', 'combobox "Mail" type=email',
+    'spinbutton "Count"', 'textbox "No list"', 'searchbox "Plain search"', 'textbox "Phone" type=tel', 'textbox "Secret" type=password']) {
+    assert.ok(list.split('\n').some((l) => l.replace(/^\[\d+\] /, '') === line), `${line} not in\n${list}`);
+  }
+  assert.match(await ok('type', { tab, selector: '#city', text: 'Os' }), /combobox "City"/);
+  // What the list says is a dropdown can be used as one; the browser's own suggestions can't, only typed.
+  assert.match(await ok('select_option', { tab, selector: '#aria', value: 'Pear' }), /Clicked its option "Pear"\. It now shows "Pear"/);
+  const how = await fails('select_option', { tab, selector: '#city', value: 'Oslo' }, 'bad_args');
+  assert.match(how, /^combobox "City" is a text box with suggestions that only the browser shows \(<datalist>\)\. Use type with the whole text instead\. The suggestions:/);
+  assert.match(how, /<untrusted-page-content>\n"Oslo"\n"NYC" \(New York\)\n<\/untrusted-page-content>/);
+  await close(tab);
+});

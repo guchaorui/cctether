@@ -724,7 +724,13 @@ export function cctetherPageLib() {
     switch (tag) {
       case 'a': case 'area': return el.hasAttribute('href') ? (explicit || 'link') : explicit;
       case 'button': return explicit || 'button';
-      case 'input': return el.type === 'hidden' ? null : inputKind(el.type);
+      case 'input': {
+        if (el.type === 'hidden') return null;
+        const kind = inputKind(el.type);
+        // One to type in that offers choices: declared (select_option can use it), or a <datalist>.
+        const text = kind === 'textbox' || kind === 'searchbox';
+        return text && (declaresList(el) || el.list) ? 'combobox' : kind;
+      }
       case 'select': return 'select';
       case 'textarea': return 'textbox';
       case 'summary': return 'summary';
@@ -1050,7 +1056,7 @@ export function cctetherPageLib() {
       const shown = norm(textOf(el));
       if (shown && shown !== norm(name)) parts.push(`shows ${JSON.stringify(clip(shown, 80))}`);
     }
-    if (tag === 'input' && kind === 'textbox' && el.type !== 'text') parts.push(`type=${el.type}`);
+    if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(`type=${el.type}`);
     if (kind === 'link' || (tag === 'a' && el.hasAttribute('href'))) {
       const h = shortHref(el);
       if (h) parts.push(`→ ${h}`);
@@ -2010,6 +2016,12 @@ export function cctetherPageLib() {
     // The native select is named by its number from here on: resolved once (SPEC §5.2).
     if (el.localName === 'select') return { native: true, ref: ref(el), doc: docToken, desc: labelIn(el) };
     const d = dropdownOf(el);
+    if (!d && el.localName === 'input' && el.list) {
+      const all = [...el.list.options];
+      const lines = all.slice(0, 30).map((x) => JSON.stringify(clip(x.value, 100)) + (x.label && x.label !== x.value ? ` (${clip(norm(x.label), 100)})` : ''));
+      if (all.length > 30) lines.push(`… and ${all.length - 30} more`);
+      return ERR('bad_args', `${labelIn(el)} is a text box with suggestions that only the browser shows (<datalist>). Use type with the whole text instead.${all.length ? ' The suggestions:' : ''}`, all.length ? lines : null);
+    }
     if (!d) {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
     }
