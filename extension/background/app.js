@@ -132,7 +132,7 @@ function onConnectedChange(connected) {
 
 // --- tool calls from the server ----------------------------------------------------------
 
-async function onCall(tool, args, { live = () => true, cancelled = () => false } = {}) {
+async function onCall(tool, args, { live = () => true, cancelled = () => false, session = null } = {}) {
   // Both from before anything is awaited: the service's time runs since the call arrived, and a
   // pause from now on ends this call for good.
   const startedAt = Date.now();
@@ -147,7 +147,7 @@ async function onCall(tool, args, { live = () => true, cancelled = () => false }
     return { ok: false, error: { code: 'paused', message: PAUSED_MESSAGES[settings.pausedReason] ?? PAUSED_MESSAGES.user } };
   }
   try {
-    const r = await runTool(tool, args, { paused, live, cancelled, startedAt });
+    const r = await runTool(tool, args, { paused, live, cancelled, sessionId: session, startedAt });
     recordActivity(tool, r?.tab ?? null, true, null, args);
     return { ok: true, data: { content: r.content } };
   } catch (e) {

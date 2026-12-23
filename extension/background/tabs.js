@@ -5,7 +5,6 @@ import { GROUP_TITLE } from '../shared/contract.js';
 import { ToolError, pausedError } from './tools/errors.js';
 
 const GROUP_COLOR = 'cyan';
-const CURRENT_KEY = 'currentTab'; // chrome.storage.session
 const NO_GROUP = -1; // chrome.tabGroups.TAB_GROUP_ID_NONE
 
 const SHARE_HINT = 'ask the user to share it (cctether toolbar button → "Share this tab", or drag it into the "cctether" tab group), or open the page yourself with open_tab';
@@ -88,32 +87,73 @@ async function getTab(tabId) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Current tab
+// Current tab: the one a call without `tab` uses, kept for each Claude Code session, so that two
+// sessions don't act in each other's tabs (SPEC §5.2). Calls from a service that doesn't say
+// which session they come from (before 0.11.0) share one entry, under ''.
 
-let currentTabId; // undefined = not loaded from storage yet; null = none
+const CURRENT_KEY = 'currentTabs'; // chrome.storage.session: [[session id, tab id], …], as in `current`
+const MAX_SESSIONS = 100;
+/**
+ * The one used longest ago first. order: that of the call that chose the tab. An entry outlives its
+ * tab: the session is told that it is gone, rather than sent to another one.
+ * @type {Map<string, { tabId: number, order: number }>}
+ */
+const current = new Map();
+/** Everything below waits for the entries of an earlier service-worker instance. */
+const currentLoaded = loadCurrent();
 
-export function setCurrentTab(tabId) {
-  currentTabId = Number.isInteger(tabId) ? tabId : null;
-  chrome.storage.session.set({ [CURRENT_KEY]: currentTabId }).catch(() => {});
+async function loadCurrent() {
+  let saved = null;
+  try { saved = (await chrome.storage.session.get(CURRENT_KEY))?.[CURRENT_KEY]; } catch { /* start empty */ }
+  if (!Array.isArray(saved)) return;
+  for (const e of saved) if (typeof e?.[0] === 'string' && Number.isInteger(e[1])) current.set(e[0], { tabId: e[1], order: 0 });
 }
 
-export async function getCurrentTab() {
-  if (currentTabId === undefined) {
-    try {
-      const r = await chrome.storage.session.get(CURRENT_KEY);
-      if (currentTabId === undefined) currentTabId = Number.isInteger(r[CURRENT_KEY]) ? r[CURRENT_KEY] : null;
-    } catch {
-      currentTabId = null;
-    }
-  }
-  return currentTabId;
+function saveCurrent() {
+  chrome.storage.session.set({ [CURRENT_KEY]: [...current].map(([id, e]) => [id, e.tabId]) }).catch(() => {});
+}
+
+/** The tab the session's calls use when they don't pass `tab`, or null. It may be gone by now. */
+export async function currentTab(sessionId) {
+  await currentLoaded;
+  const id = sessionId ?? '';
+  const e = current.get(id);
+  if (!e) return null;
+  current.delete(id); // used last now
+  current.set(id, e);
+  return e.tabId;
+}
+
+/**
+ * Make a tab the session's current one, for a call that chose it. Calls overlap: the choice of the
+ * call that started last (order) stands, whichever ends last. Returns whether this one does.
+ */
+export async function setCurrentTab(tabId, { sessionId = null, order = 0 } = {}) {
+  await currentLoaded;
+  const id = sessionId ?? '';
+  const e = current.get(id);
+  if (e?.order > order) return false;
+  current.delete(id);
+  current.set(id, { tabId, order });
+  if (current.size > MAX_SESSIONS) current.delete(current.keys().next().value);
+  if (e?.tabId !== tabId) saveCurrent();
+  return true;
+}
+
+/** The session closed its current tab itself: it has none now (nothing to be told about). */
+export async function clearCurrentTab(tabId, sessionId) {
+  await currentLoaded;
+  if (current.get(sessionId ?? '')?.tabId !== tabId) return;
+  current.delete(sessionId ?? '');
+  saveCurrent();
 }
 
 /**
  * Resolve the `tab` argument of a tool (SPEC §5.2 参数约定). Returns a chrome.tabs.Tab that is
- * shared. Throws ToolError no_tab / not_shared / bad_args.
+ * shared. Throws ToolError no_tab / not_shared / bad_args. looks: the tool only looks at the page,
+ * so a session without a current tab may start with the tab the user has in front.
  */
-export async function resolveTab(tabArg) {
+export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}) {
   if (tabArg !== undefined && tabArg !== null) {
     if (!Number.isInteger(tabArg) || tabArg < 0) {
       throw new ToolError('bad_args', '`tab` must be a tab id (an integer) from list_tabs.');
@@ -124,11 +164,21 @@ export async function resolveTab(tabArg) {
     }
     return tab;
   }
+  const cur = await currentTab(sessionId);
+  if (sessionId != null && cur != null) {
+    let tab = null;
+    try { tab = await chrome.tabs.get(cur); } catch { /* closed */ }
+    if (tab && await isShared(tab)) return tab;
+    // Never quietly another tab instead: what this call is about is not there.
+    throw new ToolError(tab ? 'not_shared' : 'no_tab', `Not done: ${goneText(cur, tab)}. Call list_tabs, then pass \`tab\`.`);
+  }
   const shared = await sharedTabs();
   if (!shared.length) {
     throw new ToolError('no_tab', `No tab is shared with cctether yet. Open a page with open_tab, or ${SHARE_HINT.replace('share it', 'share a tab')}.`);
   }
-  const cur = await getCurrentTab();
+  if (sessionId != null && !looks) {
+    throw new ToolError('no_tab', "Not done: cctether doesn't know which tab you mean. Call list_tabs, then pass `tab`.");
+  }
   if (cur != null) {
     const t = shared.find((x) => x.id === cur);
     if (t) return t;
@@ -140,6 +190,9 @@ export async function resolveTab(tabArg) {
   if (shared.length === 1) return shared[0];
   throw new ToolError('no_tab', `${shared.length} tabs are shared and none of them is the current tab. Call list_tabs and pass \`tab\`.`);
 }
+
+/** What became of a session's current tab: tab is what chrome.tabs says about it now, null if it is closed. */
+export const goneText = (tabId, tab) => `your current tab (tab ${tabId}) ${tab ? 'is no longer shared with cctether (it left the "cctether" tab group)' : 'was closed'}`;
 
 // ---------------------------------------------------------------------------------------------
 // Group changes (serialised so two calls can't create two groups in one window)
@@ -266,17 +319,21 @@ export const scopeEventCount = () => scopeEvents;
 const scopeChanged = () => { scopeEvents++; changed(); };
 
 chrome.tabs.onCreated.addListener(changed);
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (currentTabId === tabId) setCurrentTab(null);
-  scopeChanged();
-});
+chrome.tabs.onRemoved.addListener(scopeChanged);
 chrome.tabs.onUpdated.addListener((_id, info) => {
   if ('groupId' in info) scopeChanged();
   else if ('url' in info) changed();
 });
 chrome.tabs.onAttached.addListener(scopeChanged);
 chrome.tabs.onDetached.addListener(scopeChanged);
-chrome.tabs.onReplaced.addListener(scopeChanged);
+chrome.tabs.onReplaced.addListener((tabId, oldId) => {
+  scopeChanged();
+  // The same tab under a new id: still the current one of whoever used it.
+  currentLoaded.then(() => {
+    for (const e of current.values()) if (e.tabId === oldId) e.tabId = tabId;
+    saveCurrent();
+  });
+});
 chrome.tabGroups.onCreated.addListener(scopeChanged);
 chrome.tabGroups.onUpdated.addListener(scopeChanged);
 chrome.tabGroups.onRemoved.addListener(scopeChanged);

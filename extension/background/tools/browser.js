@@ -3,7 +3,7 @@
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { q, clip, normalizeUrl, withTimeout } from './util.js';
 import {
-  sharedTabs, resolveTab, setCurrentTab, openSharedTab,
+  sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
 } from '../tabs.js';
 import { existingSession, session } from '../debugger.js';
@@ -65,15 +65,21 @@ export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
 
 // ---- list_tabs ---------------------------------------------------------------------------------
 
-export async function listTabs() {
+export async function listTabs(_args, { sessionId = null } = {}) {
   const tabs = await sharedTabs();
-  let current = null;
-  try { current = (await resolveTab(undefined)).id; } catch { /* none */ }
+  let current = await currentTab(sessionId);
+  let which = '"current" is the tab used when you don\'t pass `tab`';
+  if (sessionId == null) { // an older service, whose calls without `tab` go where they always went
+    try { current = (await resolveTab(undefined)).id; } catch { /* none */ }
+  } else if (!tabs.some((t) => t.id === current)) {
+    which = current == null ? 'you have no current tab yet, so pass `tab`'
+      : `${goneText(current, await chrome.tabs.get(current).catch(() => null))}, so pass \`tab\``;
+  }
   const lines = [];
   if (!tabs.length) {
     lines.push('No tabs are shared with cctether. Open a page with open_tab, or ask the user to share a tab (cctether toolbar button → "Share this tab", or drag the tab into the "cctether" tab group).');
   } else {
-    lines.push(`Shared tabs (${tabs.length}); "current" is the tab used when you don't pass \`tab\`:`);
+    lines.push(`Shared tabs (${tabs.length}); ${which}:`);
     for (const t of tabs) {
       const flags = [];
       if (t.id === current) flags.push('current');
@@ -99,14 +105,14 @@ export async function listTabs() {
 // ---- open_tab / close_tab ---------------------------------------------------------------------
 
 export async function openTab(args, ctx) {
-  const { paused, deadline } = ctx;
+  const { paused, sessionId, deadline } = ctx;
   const url = normalizeUrl(args.url ?? 'about:blank');
   if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
   const active = args.active === true;
   const muted = args.muted === true; // false or left out: Chrome's own sound settings apply, untouched
   const blank = url === 'about:blank';
   const { id } = await openSharedTab('about:blank', active, ctx);
-  setCurrentTab(id);
+  await setCurrentTab(id, ctx);
   if (muted) await muteNewTab(id, url, ctx);
   let s = null;
   if (!blank) {
@@ -135,16 +141,20 @@ export async function openTab(args, ctx) {
     const now = await chrome.tabs.get(id).then((x) => mutedBy(x.mutedInfo), () => undefined);
     sound = now === undefined ? ', but something unmuted it while it loaded' : ', muted';
   }
+  // A call that started later may have chosen another tab meanwhile.
+  const current = (await currentTab(sessionId)) === id;
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `${loaded ? '' : `. It is still loading after ${Math.round(waitMs / 1000)} s; use wait_for or read_page later`}. It is now the current tab.`;
+    + `${loaded ? '' : `. It is still loading after ${Math.round(waitMs / 1000)} s; use wait_for or read_page later`}. `
+    + (current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
 }
 
 export async function closeTab(args, ctx) {
-  const { id } = await resolveTab(args.tab);
+  const { id } = await resolveTab(args.tab, { sessionId: ctx.sessionId, looks: false });
   const summary = await tabSummary(id);
   await stillAllowed(ctx, id);
   await chrome.tabs.remove(id);
+  await clearCurrentTab(id, ctx.sessionId);
   return { content: [{ type: 'text', text: `Closed tab ${id}: ${q(summary.title, 100)} ${summary.url}` }], tab: summary };
 }
 
@@ -223,7 +233,7 @@ async function muteNewTab(tabId, url, ctx) {
 
 export async function muteTab(args, ctx) {
   const want = args.muted !== false;
-  const tab = await resolveTab(args.tab);
+  const tab = await resolveTab(args.tab, { sessionId: ctx.sessionId, looks: false });
   const { id } = tab;
   const summary = summaryOf(tab);
   // Decided from this read, and written with nothing awaited in between.

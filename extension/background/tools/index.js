@@ -10,7 +10,7 @@
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
-import { resolveTab, setCurrentTab, isRestrictedUrl, restrictedMessage } from '../tabs.js';
+import { resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage } from '../tabs.js';
 import { session, dialogError, takeLostEmulation } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
@@ -55,9 +55,9 @@ function checkDrag(a) {
 
 /**
  * kind: 'browser' = run(args, ctx); 'page' = resolve tab, attach debugger, run({ tab, s, ...ctx }, args).
- *   ctx (made in runTool): { paused, live, cancelled, startedAt, deadline }.
+ *   ctx (made in runTool): { paused, live, cancelled, sessionId, startedAt, deadline, order }.
  * looks: the tool only looks at the page: true, or a function of the arguments. Everything else
- *   acts: repeating it blindly may do harm.
+ *   acts: it needs a tab the session has used or names, and repeating it blindly may do harm.
  * waitMs(args): how long the service waits for the answer, where that isn't DEFAULT_WAIT_MS
  *   (toolTimeoutMs in server/src/tools.js; a test compares them).
  * restrictedOk: the tool works even if the tab shows a restricted page (s is null then).
@@ -276,9 +276,11 @@ async function explained(e, { def, args, tab, s, paused, began }) {
 const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(args) : def.looks === true);
 
 async function runPageTool(def, args, ctx) {
-  const { paused, deadline } = ctx;
-  const tab = await resolveTab(args.tab);
-  setCurrentTab(tab.id);
+  const { paused, sessionId, deadline } = ctx;
+  const tab = await resolveTab(args.tab, { sessionId, looks: looksOnly(def, args) });
+  // Only a call that chose the tab sets it: one that just uses the session's tab must not undo
+  // the choice of a call that started before it and is still under way.
+  if (args.tab != null || tab.id !== await currentTab(sessionId)) await setCurrentTab(tab.id, ctx);
   let summary = null;
   let lost = null;
   let s = null;
@@ -340,22 +342,27 @@ async function runPageTool(def, args, ctx) {
   }
 }
 
+/** Calls so far: which of two started last (the current tab, tabs.js). */
+let calls = 0;
+
 /**
  * Run one tool. Never evaluates anything received here in the extension's own context:
  * `evaluate` sends its expression to the page through CDP.
  * paused(): whether the user has paused cctether since the call started; live(): whether the
  * connection the call came on is still up; cancelled(): whether the client cancelled the call;
+ * sessionId: the Claude Code session it comes from (null: an older service, which doesn't say);
  * startedAt: when it reached the extension.
  * The call must be over by its deadline, a little before the service stops waiting: after it,
  * nothing new is sent to the page.
  */
-export async function runTool(name, args, { paused = () => false, live = () => true, cancelled = () => false, startedAt = Date.now() } = {}) {
+export async function runTool(name, args, { paused = () => false, live = () => true, cancelled = () => false, sessionId = null, startedAt = Date.now() } = {}) {
+  const order = ++calls;
   const def = typeof name === 'string' && Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
   if (!def) throw new ToolError('bad_args', `Unknown tool ${JSON.stringify(String(name)).slice(0, 80)}. Tools: ${TOOL_NAMES.join(', ')}.`);
   try {
     const clean = checkArgs(name, args, def.args, def.required);
     def.check?.(clean);
-    const ctx = { paused, live, cancelled, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS };
+    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order };
     return def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
   } catch (e) {
     if (e instanceof ToolError) throw e;
