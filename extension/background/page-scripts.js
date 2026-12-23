@@ -603,6 +603,9 @@ export function cctetherPageLib() {
   // Their children are not rendered, or not as ordinary ones: innerText knows what to do.
   const OWN_RULES = new Set(['select', 'textarea', 'input', 'img', 'canvas', 'video', 'audio', 'object', 'embed', 'iframe', 'frame', 'meter', 'progress']);
 
+  /** Has el an innerText (SVG has none)? Not by asking for its value: that works out all the text in it. */
+  const isHtml = (el) => 'innerText' in el;
+
   /** Is el in the rendered tree (it may be empty, or have no box of its own: display: contents)? */
   function inRendering(el) {
     for (let p = el; p; p = flatParent(p)) {
@@ -643,7 +646,6 @@ export function cctetherPageLib() {
   function textOf(el) {
     const shadows = patchwork(el.ownerDocument);
     const later = notLaidOut(el);
-    const isHtml = (n) => 'innerText' in n; // asking for its value would work out all the text in it
     const mixed = (n) => shadows.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
     const native = (n) => (n.localName === 'select' && later.has(n) ? [...n.options].map((o) => o.text).join('\n') : n.innerText);
     if (!mixed(el)) return native(el) ?? '';
@@ -738,6 +740,18 @@ export function cctetherPageLib() {
   }
   /** textOf, or for an element without innerText (SVG) all the text in it. */
   const textIn = (el) => textOf(el) || (el.innerText === undefined ? el.textContent || '' : '');
+  const SVG_TEXT = new Set(['text', 'tspan', 'textPath']);
+  /**
+   * The text an SVG element draws: its pieces joined as they are and, if that makes a difference,
+   * with spaces (a label broken into lines). Not a <title>, which has no box, nor what is only
+   * defined in it (<defs>), which has no size.
+   */
+  function drawnText(el) {
+    const parts = [];
+    const texts = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) if (rendered(texts.currentNode.parentElement)) parts.push(texts.currentNode.data);
+    return [...new Set([norm(parts.join('')), norm(parts.join(' '))])].filter(Boolean);
+  }
   /** Does el show exactly this (normalised) text, with or without what is in shadow DOM? */
   const shows = (el, text) => norm(el.innerText || '') === text || norm(textOf(el)) === text;
 
@@ -887,7 +901,7 @@ export function cctetherPageLib() {
   /** "button "Sign in"" etc. — used in tool results. */
   function label(el) {
     const kind = kindOf(el) || el.localName;
-    const name = clip(accName(el), 60);
+    const name = clip((SVG_TEXT.has(el.localName) && drawnText(el)[0]) || accName(el), 60);
     return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${clip(el.id, 30)}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
@@ -927,6 +941,19 @@ export function cctetherPageLib() {
     return out.filter(Boolean);
   }
 
+  /** Is the text (lower case) in el itself in one piece, not in or across the elements in it? */
+  function holdsText(el, low) {
+    let piece = '';
+    for (const n of [...el.childNodes, null]) {
+      if (n?.nodeType === 3) piece += n.data;
+      else if (!n || n.nodeType === 1) {
+        if (norm(piece).toLowerCase().includes(low)) return true;
+        piece = '';
+      }
+    }
+    return false;
+  }
+
   const squash = (s) => String(s).replace(/\s+/g, '').toLowerCase();
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'head']);
 
@@ -938,7 +965,7 @@ export function cctetherPageLib() {
    * name (aria-label, alt, placeholder...) matches. Goes through the flat tree, so open shadow
    * roots are searched too, and a control inside a component whose text comes through a slot is
    * found (only by its whole text). With a selector: the visible elements matching it whose text
-   * or name matches.
+   * or name matches. SVG: the texts drawn in it.
    */
   function textMatches(text, selector, docs = null) {
     const needle = norm(text);
@@ -962,6 +989,7 @@ export function cctetherPageLib() {
           add(el, tierOf(norm(el.innerText || ''), needle, low));
           add(el, tierOf(norm(textOf(el)), needle, low));
           add(el, bestTier([accName(el), accName(el, el.innerText || ''), ...attrNames(el)].map((x) => tierOf(x, needle, low))));
+          if (!isHtml(el)) add(el, bestTier(drawnText(el).map((x) => tierOf(x, needle, low))));
         }
       }
     } else {
@@ -984,11 +1012,22 @@ export function cctetherPageLib() {
         // Around shadow DOM, a part that only contains the text (an icon named "Save draft") does
         // not keep the component from being found by exactly its text.
         const mixed = patchwork(el.ownerDocument).has(el);
-        // Only the innermost holder of the text. Big containers are skipped: text spread over
-        // a whole section names nothing in particular (and reading it all is slow).
+        // Only the innermost holder of the text. In big containers only what is right in them
+        // counts (a log, a text file): text spread over a whole section names nothing in
+        // particular (and reading it all is slow).
         if (!inner || (mixed && inner < 2)) {
           const tc = el.textContent || '';
-          if (tc.length <= 3000 && squash(tc).includes(sq) && rendered(el)) {
+          if (!isHtml(el)) {
+            if (SVG_TEXT.has(el.localName) && squash(tc).includes(sq) && rendered(el)) {
+              let box = el;
+              while (box && !isHtml(box)) box = flatParent(box);
+              for (const own of drawnText(el)) {
+                const t = tierOf(own, needle, low);
+                // A box that shows nothing else is found by its own text.
+                if (t >= 0 && !(box && !isRootEl(box) && shows(box, own))) { add(el, t); got(t); }
+              }
+            }
+          } else if ((tc.length <= 3000 ? squash(tc).includes(sq) : holdsText(el, low)) && rendered(el)) {
             const own = norm(ownText(el));
             const t = tierOf(own, needle, low);
             if (t >= 0 && !(inner && t === 2)) {

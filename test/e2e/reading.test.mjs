@@ -540,7 +540,7 @@ test('content far down that the browser has not drawn yet (content-visibility: a
   const text = await ok('read_page', { tab: lazy });
   for (const t of ['Order 42 was sent on\nMonday.', 'A paragraph with nothing but text.', 'Item\tPrice\nPear\t3 4\nPlum\t\t6', '  kept\n    as   it is', 'SHOUT', 'Drawn label', 'Slotted words', 'In a component', 'Loose words', 'Slotted paragraph']) assert.ok(text.includes(t), `${t} in:\n${text}`);
   assert.doesNotMatch(text, /Never shown|Inside closed|Not drawn|Hidden for good|No script/);
-  for (const want of ['Order 42 was sent on Monday.', 'A paragraph with nothing but text.', 'Pear', 'Ship order', 'Slotted words', 'Focusable box', 'Slotted paragraph']) {
+  for (const want of ['Order 42 was sent on Monday.', 'A paragraph with nothing but text.', 'Pear', 'Ship order', 'Slotted words', 'Focusable box', 'Slotted paragraph', 'Drawn label']) {
     const found = async (tab) => same(await ok('find', { tab, text: want })).replace(/ at \([^)]*\)[^\n]*/g, '').replace(/\(-?\d+, ?-?\d+[^)]*\)|\d+×\d+/g, '');
     assert.equal(await found(lazy), await found(plain), want);
   }
@@ -550,4 +550,63 @@ test('content far down that the browser has not drawn yet (content-visibility: a
   await ok('wait_for', { tab: lazy, selector: 'section', text: 'Drawn label', timeout_ms: 1000 });
   await close(plain);
   await close(lazy);
+});
+
+// ---- finding by text ---------------------------------------------------------------------------
+
+test('text in a long block is found; text spread over a long section still is not', async () => {
+  const log = Array.from({ length: 80 }, (_, i) => `2026-12-23 10:00 INFO request ${i} handled in ${i * 3} ms`).join('\n');
+  const rows = Array.from({ length: 200 }, (_, i) => `<p>Row number ${i} of the table</p>`).join('');
+  const tab = await open(page(`<pre id="log">${log}\nERROR payment   failed code 42\n</pre>
+    <div id="mixed">Total due<!-- a comment -->: 99 euros<div>${rows}</div>Goods <b>and</b> services<script>const secret = 'in a script';</script></div>
+    <div id="hidden" hidden>${log} not shown at all</div>`));
+  const found = await ok('find', { tab, text: 'payment failed code 42' });
+  assert.match(found, /^1 (element|match)[\s\S]*pre#log/m);
+  assert.match(found, /contains/);
+  assert.match(await ok('find', { tab, text: 'total due: 99' }), /div#mixed/);
+  const near = await fails('click', { tab, text: 'payment failed code 42' }, 'no_element');
+  assert.match(near, /No visible element has exactly the text "payment failed code 42"; one contains it[\s\S]*\[\d+\] pre "2026-12-23 /);
+  assert.match(await ok('wait_for', { tab, text: 'ERROR payment', timeout_ms: 1000 }), /\[\d+\] pre/);
+  // Not in one piece, not shown, or in a script.
+  for (const text of ['Goods services', 'Goods and services', 'not shown at all', 'in a script', '42 Total due']) {
+    assert.match(await ok('find', { tab, text }), /^No visible element/, text);
+  }
+  await close(tab);
+});
+
+test('text drawn in an SVG picture is found and can be clicked; titles, definitions and styles are not text', async () => {
+  const tab = await open(page(`<div id="chart"><svg width="400" height="260"><title>Sales chart</title><desc>Made with care</desc>
+      <style>.x { fill: red }</style><defs><text id="def">Template label</text></defs><clipPath id="c"><text>Clip label</text></clipPath>
+      <g style="cursor:pointer" onclick="document.title = 'toggled A'"><circle cx="5" cy="15" r="4"></circle><text x="20" y="20">Series A<title>Click to hide</title></text></g>
+      <text x="20" y="50">Series B</text><text x="20" y="80"><tspan x="20">United</tspan><tspan x="20" dy="14">States</tspan></text>
+      <text x="20" y="130" visibility="hidden">Unseen label</text><text x="20" y="130" display="none">Gone label</text>
+      <a href="#more"><text x="20" y="160">More data</text></a><text x="20" y="190">Total</text></svg></div>
+    <button onclick="document.title = 'saved'"><svg width="60" height="20"><g><g><text y="14">Save</text></g></g></svg></button><h2>Total</h2>
+    <div id="logo" style="width:200px"><svg width="90" height="20" style="pointer-events:none"><text y="14">Brand</text></svg></div>`, 'Chart'));
+  let t = await ok('find', { tab, text: 'Series A' });
+  assert.match(t, /\[\d+\] text[^\n]*"Series A/);
+  assert.doesNotMatch(t, /div#chart/, 'the label, not the box around the chart');
+  assert.match(await ok('click', { tab, text: 'Series A' }), /^Clicked text "Series A" at \(\d+, \d+\)/);
+  assert.match(await ok('list_tabs'), /toggled A/);
+  assert.match(await ok('find', { tab, text: 'United States' }), /\[\d+\] text/);
+  assert.match(await ok('find', { tab, text: 'series' }), /^2 /m);
+  // The box or control around it, when that shows nothing else.
+  assert.match(await ok('click', { tab, text: 'Save' }), /^Clicked button "Save"/);
+  assert.match(await ok('find', { tab, text: 'Brand' }), /^1 element [\s\S]*\[\d+\] div#logo "Brand"/);
+  assert.match(await ok('click', { tab, text: 'Brand' }), /^Clicked div "Brand"/);
+  assert.match(await ok('click', { tab, text: 'More data' }), /^Clicked (text|link)/);
+  assert.match(await ok('list_tabs'), /#more/);
+  // By selector and text: also a group.
+  assert.match(await ok('click', { tab, selector: 'svg text', text: 'Series B' }), /^Clicked text "Series B"/);
+  assert.match(await ok('find', { tab, selector: 'svg g', text: 'Series A' }), /\[\d+\] g/);
+  // A label and a heading with the same words: say so.
+  assert.match(await fails('click', { tab, text: 'Total' }, 'ambiguous'), /text "Total" at [\s\S]*h2 "Total" at /);
+  for (const text of ['Sales chart', 'Click to hide', 'Made with care', 'fill: red', 'Unseen label', 'Gone label']) {
+    assert.match(await ok('find', { tab, text }), /^No visible element/, text);
+  }
+  // (By selector a <title> counts: it names the picture.)
+  for (const text of ['Made with care', 'fill: red', 'Template label', 'Clip label', 'Unseen label', 'Gone label']) {
+    assert.match(await ok('find', { tab, selector: 'svg, svg *', text }), /^No visible element/, `${text}, by selector`);
+  }
+  await close(tab);
 });
