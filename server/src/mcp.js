@@ -113,7 +113,7 @@ export function createMcpSession({
 
   /** Send a call to the browser, as this session. */
   function toBrowser(name, args, opts) {
-    lastCalls.set(sessionId, now());
+    if (browser.status?.()?.connected) lastCalls.set(sessionId, now());
     return browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
   }
 

@@ -145,6 +145,11 @@ test('the guard: only for older extensions, and only for half an hour after the 
   // No browser: that is what the client is told, not this.
   status = { connected: false };
   assert.equal(await a('click', { ref: 1 }), 'sent');
+  // And a call that found no browser hasn't used it.
+  time += 31 * 60_000;
+  assert.equal(await b('read_page', {}), 'sent');
+  status = { connected: true, info: { extension: '0.10.2' } };
+  assert.equal(await a('click', { ref: 1 }), 'sent');
 });
 
 test('the client is told that its own agents share a current tab', () => {
