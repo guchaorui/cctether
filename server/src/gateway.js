@@ -18,6 +18,8 @@ import { hideAndLimit } from './logins.js';
 export const MAX_FRAME = 1024 * 1024;
 const MAX_HANDSHAKE_MESSAGE = 2048;
 const MAX_PENDING_HANDSHAKES = 16;
+/** A connection that was turned away is cut off after this, if it hasn't closed by then. */
+const REFUSED_LINGER_MS = 1000;
 /**
  * While fragments go to the extension, the next one is sent only once the socket's own buffer is
  * below this: memory stays bounded, and a pong isn't stuck behind all of them (SPEC §4.4).
@@ -84,15 +86,17 @@ export class Gateway extends EventEmitter {
   #browser = null;
   #handshakeTimeoutMs;
   #idleTimeoutMs;
+  #refusedLingerMs;
 
   constructor({
     key, extensionIds, path = '/cctether', version, log = () => {}, limiter = new FailureLimiter(),
-    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS, trustProxy = false,
+    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS, refusedLingerMs = REFUSED_LINGER_MS, trustProxy = false,
   }) {
     super();
     this.trustProxy = trustProxy;
     this.#handshakeTimeoutMs = handshakeTimeoutMs;
     this.#idleTimeoutMs = idleTimeoutMs;
+    this.#refusedLingerMs = refusedLingerMs;
     this.#key = key;
     this.#origins = new Set(extensionIds.map((id) => `chrome-extension://${id}`));
     this.#path = path;
@@ -170,6 +174,7 @@ export class Gateway extends EventEmitter {
     const ip = clientIp(req, { trustProxy: this.trustProxy });
     const reject = (status, text) => {
       socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      this.#cutOffSoon(socket);
     };
     socket.on('error', () => {});
     let pathname;
@@ -192,17 +197,33 @@ export class Gateway extends EventEmitter {
       refusal = 'rate_limited';
       this.#log(`refused ${ip}: too many failed attempts`);
     }
-    this.#wss.handleUpgrade(req, socket, head, (ws) => {
-      if (refusal) {
-        ws.send(JSON.stringify({ t: 'error', code: refusal }));
-        ws.close(refusal === 'origin_rejected' ? CLOSE.originRejected : CLOSE.authFailed);
-        return;
-      }
-      this.#handshake(ws, ip);
+    // What a refused client sent along with its request is dropped here.
+    this.#wss.handleUpgrade(req, socket, refusal ? Buffer.alloc(0) : head, (ws) => {
+      if (refusal) this.#turnAway(ws, socket, refusal === 'origin_rejected' ? CLOSE.originRejected : CLOSE.authFailed, { t: 'error', code: refusal });
+      else this.#handshake(ws, socket, ip);
     });
   }
 
-  #handshake(ws, ip) {
+  /**
+   * End a connection that wasn't let in: say why, and read nothing more from it. Whatever a
+   * stranger went on sending would be kept in memory, and these connections are counted nowhere
+   * (counted, they could keep the user's own browser out).
+   */
+  #turnAway(ws, socket, code, error) {
+    ws.on('error', () => {}); // a broken frame may still come out of what was read already
+    if (error) ws.send(JSON.stringify(error));
+    ws.close(code);
+    ws.pause();
+    socket.end(); // an ordinary client is done with this: it waits for nothing but our end
+    this.#cutOffSoon(socket);
+  }
+
+  #cutOffSoon(socket) {
+    const timer = setTimeout(() => socket.destroy(), this.#refusedLingerMs);
+    socket.once('close', () => clearTimeout(timer));
+  }
+
+  #handshake(ws, socket, ip) {
     this.#pendingHandshakes++;
     let done = false;
     const key = this.#key;
@@ -222,8 +243,7 @@ export class Gateway extends EventEmitter {
       finish();
       if (count) this.#limiter.fail(ip);
       this.#log(`handshake failed from ${ip}: ${why}`);
-      if (error) ws.send(JSON.stringify(error));
-      ws.close(code);
+      this.#turnAway(ws, socket, code, error);
     };
     const timer = setTimeout(() => fail('timeout', { code: CLOSE.timeout }), this.#handshakeTimeoutMs);
 
@@ -272,7 +292,8 @@ export class Gateway extends EventEmitter {
     // A client that hangs up after reading our challenge is usually the extension refusing a
     // server whose proof didn't match its key — not an attack, so it is not counted.
     ws.on('close', () => finish());
-    ws.on('error', () => {});
+    // A frame that breaks the WebSocket rules, or a bigger one than any may be.
+    ws.on('error', (e) => fail(`bad frame (${e.code ?? e.message})`));
   }
 
   #adopt(conn) {
