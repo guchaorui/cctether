@@ -6,6 +6,7 @@ import { validate } from './schema.js';
 import { expandEvalFile } from './evalfile.js';
 import { readUploads, UploadError } from './uploads.js';
 import { hideAndLimit } from './logins.js';
+import { retryAdvice, TRY_AGAIN } from './retry.js';
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_TEXT = 2_000_000;
@@ -64,6 +65,14 @@ export function createMcpSession({
       + 'Ask the user to update the extension; until then, use the arguments the error says it accepts.)';
   }
 
+  // An extension older than 0.11.0 ends its own timeouts with "try again", also after a click.
+  function withRetryAdvice(message, name, args) {
+    const ext = browser?.status?.()?.info?.extension;
+    const advice = retryAdvice(name, args);
+    if (advice === TRY_AGAIN || (typeof ext === 'string' && compareVersions(ext, '0.11.0') >= 0)) return message;
+    return `${message} ${advice}`;
+  }
+
   /** Uploads in progress in this session, by JSON-RPC request id: the client may cancel them. */
   const uploadsInFlight = new Map();
 
@@ -106,10 +115,8 @@ export function createMcpSession({
       } catch (e) {
         if (e.code === 'cancelled') return { result: errorResult(`Cancelled. Nothing was uploaded: ${e.message}`) };
         if (e.code === 'no_browser') return { result: errorResult(NOT_CONNECTED) };
-        const nothing = /Nothing was run|nothing was run/.test(e.message);
-        if (e.code === 'timeout' || (e.code === 'disconnected' && !nothing)) {
-          return { result: errorResult(`${e.message} The files may or may not have been given to the page: check the page (screenshot or read_page) before trying again, so that they are not given twice.`) };
-        }
+        if ((e.code === 'timeout' || e.code === 'disconnected') && !nothingRan(e)) return { result: errorResult(`${e.message} ${retryAdvice('upload_file', args)}`) };
+        if (e.code === 'timeout') return { result: errorResult(`Nothing was uploaded: ${e.message} ${TRY_AGAIN}`) };
         if (e.code === 'disconnected' || e.code === 'send_timeout') return { result: errorResult(`Nothing was uploaded: ${e.message} It may reconnect in a few seconds; then try again.`) };
         if (e.code === 'too_large' || e.code === 'busy') return { result: errorResult(`Nothing was uploaded: ${e.message}`) };
         log(`tool upload_file failed: ${e.code ?? 'error'}`);
@@ -154,12 +161,14 @@ export function createMcpSession({
       const r = await browser.call(name, args, toolTimeoutMs(name, args), pinned !== undefined ? { connection: pinned } : undefined);
       if (!r.ok && isUnknownToolAnswer(r.error)) return { result: errorResult(outdatedExtension(name)) };
       if (!r.ok && r.error?.code === 'bad_args') return { result: errorResult(withVersionNote(r.error.message)) };
+      if (!r.ok && r.error?.code === 'timeout') return { result: errorResult(withRetryAdvice(r.error.message, name, args)) };
       if (!r.ok) return { result: errorResult(r.error.message) };
       return { result: { content: sanitizeContent(r.data?.content) } };
     } catch (e) {
       if (e.code === 'no_browser') return { result: errorResult(NOT_CONNECTED) };
-      if (e.code === 'timeout') return { result: errorResult(`${e.message} The page may be busy or frozen; try again, or check the tab.`) };
-      if (e.code === 'disconnected') return { result: errorResult(`${e.message} It may reconnect in a few seconds; try again.`) };
+      const advice = nothingRan(e) ? TRY_AGAIN : retryAdvice(name, args);
+      if (e.code === 'timeout') return { result: errorResult(`${e.message}${nothingRan(e) ? '' : ' The page may be busy or frozen.'} ${advice}`) };
+      if (e.code === 'disconnected') return { result: errorResult(`${e.message} It may reconnect in a few seconds. ${advice}`) };
       if (e.code === 'too_large') return { result: errorResult(`${e.message} Nothing was sent; the connection is fine. Send less (e.g. a shorter script).`) };
       log(`tool ${name} failed: ${e.message}`);
       return { result: errorResult(`cctether error: ${e.message}`) };
@@ -222,6 +231,9 @@ export function createMcpSession({
     },
   };
 }
+
+/** The gateway knows that the call never got to the browser, and says so in these words. */
+const nothingRan = (e) => /nothing was run/i.test(e.message);
 
 // Errors can carry what the browser reported (a tab's address, say): logins in addresses are hidden.
 function errorResult(text) {

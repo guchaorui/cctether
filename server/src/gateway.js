@@ -342,7 +342,7 @@ export class BrowserConnection extends EventEmitter {
   call(tool, args, timeoutMs, { fragments = false, signal } = {}) {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      if (this.#closed) return reject(new GatewayError('disconnected', 'The browser disconnected.'));
+      if (this.#closed) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
       if (signal?.aborted) return reject(cancelledError());
       const text = JSON.stringify({ t: 'call', id, tool, args });
       let plain = null;
@@ -365,8 +365,10 @@ export class BrowserConnection extends EventEmitter {
       const sending = { on: !!slices };
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        // Still waiting behind fragments: never sent now (the caller is told it timed out).
+        // Still waiting behind fragments: never sent now.
+        const held = this.#held.some((h) => h.id === id);
         this.#held = this.#held.filter((h) => h.id !== id);
+        if (held) return reject(new GatewayError('timeout', `It waited ${Math.round(timeoutMs / 1000)} s for a large upload to the browser to finish and was not sent. Nothing was run.`));
         // The extension holds part of a message: only a new connection starts it afresh.
         if (sending.on) {
           this.log('timed out sending a large message to the browser: disconnecting');
@@ -547,12 +549,14 @@ export class BrowserConnection extends EventEmitter {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#idleTimer);
+    const held = new Set(this.#held.map((h) => h.id));
     this.#held = [];
     this.#fragments = null;
-    for (const p of this.#pending.values()) {
+    for (const [id, p] of this.#pending) {
       clearTimeout(p.timer);
-      // Part of a fragmented message never left: the extension can't have run it.
-      p.reject(new GatewayError('disconnected', p.sending?.on ? 'The browser disconnected before the whole message reached it. Nothing was run.' : 'The browser disconnected before answering.'));
+      // Not sent, or part of a fragmented message never left: the extension can't have run it.
+      const unsent = held.has(id) || p.sending?.on;
+      p.reject(new GatewayError('disconnected', unsent ? 'The browser disconnected before the whole message reached it. Nothing was run.' : 'The browser disconnected before answering.'));
     }
     this.#pending.clear();
     this.emit('closed', why);
