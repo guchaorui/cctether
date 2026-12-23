@@ -1,0 +1,134 @@
+// End-to-end tests for what Claude is shown: page text, lists and names (read_page, find), the
+// console and the network list. Each test writes its own small page. Same setup as tools.test.mjs:
+// headless Chrome for Testing with the extension, driven through self.cctether.runTool.
+//
+// Run: node --test test/e2e/reading.test.mjs
+
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { launchChrome } from './lib/chrome.js';
+
+const EXT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'extension');
+const EXT_ID = 'nfebjhhcnoilmfjacolkofphfekkjioh';
+
+let browser;
+let sw;
+let base;
+let server;
+
+// ---- pages and helpers ------------------------------------------------------------------------
+
+const routes = new Map(); // path → html, or (req, res, url) => void
+let pages = 0;
+/** Serve this HTML; returns its address. */
+function page(html, title = 'Test page') {
+  const path = `/p${++pages}`;
+  routes.set(path, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body>${html}</body></html>`);
+  return base + path;
+}
+
+async function call(name, args = {}) {
+  return sw.evaluate(`self.cctether.runTool(${JSON.stringify(name)}, ${JSON.stringify(args)})
+    .then((r) => ({ ok: true, r }), (e) => ({ ok: false, code: e.code, message: e.message }))`);
+}
+
+/** Call a tool that must succeed; returns its text. */
+async function ok(name, args = {}) {
+  const res = await call(name, args);
+  assert.ok(res.ok, `${name} ${JSON.stringify(args)} failed: ${res.code}: ${res.message}`);
+  return res.r.content.map((c) => c.text ?? '').join('\n');
+}
+
+/** Call a tool that must fail with this code; returns the message. */
+async function fails(name, args, code) {
+  const res = await call(name, args);
+  assert.ok(!res.ok, `${name} ${JSON.stringify(args)} should have failed`);
+  assert.equal(res.code, code, res.message);
+  return res.message;
+}
+
+/** Open an address in the group; returns the tab id. */
+async function open(url) {
+  const res = await call('open_tab', { url });
+  assert.ok(res.ok, `open_tab ${url} failed: ${res.message}`);
+  return res.r.tab.id;
+}
+const close = (tab) => ok('close_tab', { tab });
+
+/** Run a script in the page (awaited). */
+const inPage = (tab, expression) => ok('evaluate', { tab, expression });
+
+/** What the page itself says, without cctether's sentences around it. */
+const content = (text) => /<untrusted-page-content>\n([\s\S]*)\n<\/untrusted-page-content>/.exec(text)?.[1] ?? '';
+
+/** The number of the element that `re` finds in a list or a find result. */
+const refOf = (text, re) => {
+  const line = text.split('\n').find((l) => re.test(l));
+  assert.ok(line, `${re} not in:\n${text}`);
+  return Number(/\[(\d+)\]/.exec(line)[1]);
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Ask until `ready` accepts the answer (events arrive a little after the page is done). */
+async function until(name, args, ready) {
+  let text;
+  for (let i = 0; i < 50; i++) {
+    text = await ok(name, args);
+    if (ready(text)) return text;
+    await sleep(100);
+  }
+  assert.fail(`${name} never gave what was waited for:\n${text}`);
+}
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const r = routes.get(u.pathname);
+    if (typeof r === 'function') { r(req, res, u); return; }
+    res.statusCode = r == null ? 404 : 200;
+    res.setHeader('content-type', r == null ? 'text/plain' : 'text/html; charset=utf-8');
+    res.end(r ?? 'not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+  browser = await launchChrome({ extensions: [EXT] });
+  sw = await browser.extensionWorker(EXT_ID);
+}, { timeout: 60000 });
+
+after(async () => {
+  await browser?.close();
+  server?.closeAllConnections?.();
+  await new Promise((r) => (server ? server.close(r) : r()));
+}, { timeout: 30000 });
+
+// ---- read_page and find -------------------------------------------------------------------------
+
+test('read_page html: what is typed in a password field is only a length', async () => {
+  // What React does: the typed value is written to the value attribute too.
+  const tab = await open(page(`<form><label>Name <input id="user" value="ann"></label>
+    <label>Password <input id="pw" type="password" autocomplete="current-password"></label>
+    <input id="odd" type="PassWord" value="Zq7-old-value"><input id="long" type="password" value="${'Kx9'.repeat(150)}">
+    <input id="empty" type="password" value=""><input id="shown" type="text" value="seen by everybody"></form>
+    <script>pw.addEventListener('input', () => pw.setAttribute('value', pw.value));</script>`));
+  const list = await ok('read_page', { tab, mode: 'interactive' });
+  await ok('type', { tab, ref: refOf(list, /type=password/), text: 'Tr0ub4dor&3' });
+  for (const args of [{}, { selector: 'form' }, { selector: '#pw' }, { selector: '#long' }]) {
+    const html = await ok('read_page', { tab, mode: 'html', ...args });
+    for (const secret of ['Tr0u', 'ub4dor', '&3', 'Zq7', 'old-value', 'Kx9']) assert.ok(!html.includes(secret), `${JSON.stringify(args)}: ${secret} in\n${html}`);
+    assert.match(html, /type="password"/);
+  }
+  const form = await ok('read_page', { tab, mode: 'html', selector: 'form' });
+  assert.match(form, /id="pw"[^>]* value="\[hidden by cctether, 11 characters\]"/);
+  assert.match(form, /id="odd"[^>]* value="\[hidden by cctether, 13 characters\]"/);
+  assert.match(form, /id="long"[^>]* value="\[hidden by cctether, 450 characters\]"/);
+  assert.match(form, /id="user" value="ann"/);
+  assert.match(form, /id="empty" type="password" value=""/);
+  assert.match(form, /id="shown" type="text" value="seen by everybody"/);
+  // Only in the copy that is shown: the page keeps its value.
+  assert.match(await inPage(tab, 'pw.value === "Tr0ub4dor&3" && pw.getAttribute("value") === pw.value'), /true/);
+  await close(tab);
+});

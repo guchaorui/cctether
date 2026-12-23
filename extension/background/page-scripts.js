@@ -1313,6 +1313,11 @@ export function cctetherPageLib() {
         e.textContent = `/* ${n} chars removed */`;
         if (e.localName === 'script') scripts++; else styles++;
       }
+      // React and others copy what is typed into the value attribute, passwords too.
+      if (e.localName === 'input' && e.type === 'password' && e.getAttribute('value')) {
+        const n = e.getAttribute('value').length;
+        e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
+      }
       for (const a of [...(e.attributes || [])]) {
         if (a.value.length > 300) {
           e.setAttribute(a.name, `${a.value.slice(0, 200)}…(${a.value.length} chars)`);
