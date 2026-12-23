@@ -20,6 +20,8 @@ const MAX_HANDSHAKE_MESSAGE = 2048;
 const MAX_PENDING_HANDSHAKES = 16;
 /** A connection that was turned away is cut off after this, if it hasn't closed by then. */
 const REFUSED_LINGER_MS = 1000;
+/** While bytes come from the extension and nothing was sent to it for this long, it gets a pong unasked. */
+const QUIET_MS = 3000;
 /**
  * While fragments go to the extension, the next one is sent only once the socket's own buffer is
  * below this: memory stays bounded, and a pong isn't stuck behind all of them (SPEC §4.4).
@@ -87,16 +89,19 @@ export class Gateway extends EventEmitter {
   #handshakeTimeoutMs;
   #idleTimeoutMs;
   #refusedLingerMs;
+  #quietMs;
 
   constructor({
     key, extensionIds, path = '/cctether', version, log = () => {}, limiter = new FailureLimiter(),
-    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS, refusedLingerMs = REFUSED_LINGER_MS, trustProxy = false,
+    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS, refusedLingerMs = REFUSED_LINGER_MS,
+    quietMs = QUIET_MS, trustProxy = false,
   }) {
     super();
     this.trustProxy = trustProxy;
     this.#handshakeTimeoutMs = handshakeTimeoutMs;
     this.#idleTimeoutMs = idleTimeoutMs;
     this.#refusedLingerMs = refusedLingerMs;
+    this.#quietMs = quietMs;
     this.#key = key;
     this.#origins = new Set(extensionIds.map((id) => `chrome-extension://${id}`));
     this.#path = path;
@@ -285,7 +290,9 @@ export class Gateway extends EventEmitter {
       }
       finish();
       const { c2s, s2c } = deriveSessionKeys(key, cn, sn);
-      this.#adopt(new BrowserConnection(ws, new SessionCipher(s2c, c2s), ip, this.#version, this.#log, this.#idleTimeoutMs));
+      this.#adopt(new BrowserConnection(ws, new SessionCipher(s2c, c2s), ip, this.#version, this.#log, {
+        idleTimeoutMs: this.#idleTimeoutMs, socket, quietMs: this.#quietMs,
+      }));
     };
 
     ws.on('message', onMessage);
@@ -332,10 +339,16 @@ export class BrowserConnection extends EventEmitter {
   #held = [];
 
   #idleTimeoutMs;
+  /** The TCP socket under #ws: bytes show up here before the frame they belong to is complete. */
+  #socket;
+  #quietMs;
+  #lastSent = 0;
 
-  constructor(ws, cipher, ip, version, log, idleTimeoutMs = IDLE_TIMEOUT_MS) {
+  constructor(ws, cipher, ip, version, log, { idleTimeoutMs = IDLE_TIMEOUT_MS, socket = null, quietMs = QUIET_MS } = {}) {
     super();
     this.#idleTimeoutMs = idleTimeoutMs;
+    this.#socket = socket;
+    this.#quietMs = quietMs;
     this.#ws = ws;
     this.#cipher = cipher;
     this.ip = ip;
@@ -351,7 +364,17 @@ export class BrowserConnection extends EventEmitter {
     this.#ws.on('error', () => {});
     this.#touch();
     this.#send({ t: 'welcome', server: this.version });
+    this.#socket?.on('data', this.#onBytes);
   }
+
+  /**
+   * Bytes came in, maybe in the middle of a frame. On a slow line the extension's ping waits behind
+   * a large result, gets no pong in time, and the extension would drop a connection that is busy
+   * delivering: tell it unasked that we are here. (Not a message from it: the idle timer runs on.)
+   */
+  #onBytes = () => {
+    if (!this.#closed && performance.now() - this.#lastSent >= this.#quietMs) this.#send({ t: 'pong' });
+  };
 
   /**
    * Run a tool in the browser. `fragments`: the call is sent in fragments if it is bigger than one
@@ -455,7 +478,12 @@ export class BrowserConnection extends EventEmitter {
       this.#held.push({ plain, id });
       return;
     }
+    this.#sealAndSend(plain);
+  }
+
+  #sealAndSend(plain) {
     this.#ws.send(this.#cipher.sealBytes(plain, MAX_TO_EXTENSION));
+    this.#lastSent = performance.now();
   }
 
   /** Send the fragments one by one, sealed as they go, then what waited for them. */
@@ -468,7 +496,7 @@ export class BrowserConnection extends EventEmitter {
         if (this.#closed) return;
         const plain = Buffer.from(JSON.stringify({ t: 'frag', i, n, s: slices[i] }), 'utf8');
         slices[i] = null;
-        this.#ws.send(this.#cipher.sealBytes(plain, MAX_TO_EXTENSION));
+        this.#sealAndSend(plain);
       }
     } catch (e) {
       this.log(`could not send a large message to the browser (${e.message}): disconnecting`);
@@ -570,6 +598,7 @@ export class BrowserConnection extends EventEmitter {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#idleTimer);
+    this.#socket?.off('data', this.#onBytes);
     const held = new Set(this.#held.map((h) => h.id));
     this.#held = [];
     this.#fragments = null;
