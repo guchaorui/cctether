@@ -2,8 +2,8 @@
 //
 // Secrets are dropped the moment an event arrives, so they never sit in memory or reach a tool
 // result: cookie values (Cookie, Set-Cookie, Chrome's cookie lists), the credentials in
-// Authorization / Proxy-Authorization and the values of a few common token headers. Cookie
-// names, validated attributes and expiry are kept. Anything that can't be parsed with
+// Authorization / Proxy-Authorization and the values of headers named like a token or key.
+// Cookie names, validated attributes and expiry are kept. Anything that can't be parsed with
 // confidence is hidden whole.
 //
 // Also matches Chrome's *ExtraInfo events (the headers actually sent and received, and the
@@ -32,6 +32,21 @@ const TOKEN_HEADERS = new Set([
   'x-xsrf-token', 'x-csrf-token', 'x-csrftoken', 'csrf-token', 'xsrf-token', 'x-api-key', 'api-key',
   'x-auth-token', 'x-access-token', 'x-amz-security-token', 'x-goog-api-key', 'set-cookie2',
 ]);
+/** Shown although they end in "key": not credentials, and wanted when looking at caching. Full names only. */
+const PLAIN_KEYS = new Set(['sec-websocket-key', 'surrogate-key', 'cache-key', 'x-cache-key', 'idempotency-key', 'x-idempotency-key']);
+/** Shown too: how much of a rate limit is left ("x-ratelimit-token-remaining"). */
+const RATE_LIMIT = /^(x[-_])?ratelimit[-_](.*[-_])?(limit|remaining|reset|used|policy)$/;
+const SECRET_WORDS = new Set(['secret', 'apikey', 'jwt', 'password', 'passwd', 'csrf', 'xsrf']);
+
+/** Is a header's value a secret, going by its name (in lower case)? The rule is in SPEC §5.2. */
+function secretHeader(name) {
+  if (TOKEN_HEADERS.has(name)) return true;
+  if (PLAIN_KEYS.has(name) || RATE_LIMIT.test(name)) return false;
+  const words = name.split(/[-_]/);
+  const last = words[words.length - 1];
+  return name.includes('token') || last === 'key' || last === 'auth'
+    || words.some((w, i) => SECRET_WORDS.has(w) || (w === 'api' && words[i + 1] === 'key'));
+}
 /** Authorization schemes shown by name (canonical spelling); anything else is hidden whole. */
 const AUTH_SCHEMES = new Map([
   'Basic', 'Bearer', 'Digest', 'Negotiate', 'NTLM', 'DPoP', 'Token', 'OAuth', 'HOBA', 'Mutual',
@@ -194,7 +209,7 @@ export function redactHeaders(headers, { blocked, exempted } = {}) {
         return redactSetCookieLine(l);
       }).join('\n');
     } else if (name === 'authorization' || name === 'proxy-authorization') out[key] = values.map(redactAuthorization).join('\n');
-    else if (TOKEN_HEADERS.has(name)) out[key] = values.map(hidden).join('\n');
+    else if (secretHeader(name)) out[key] = values.map(hidden).join('\n');
     else out[key] = values.map((l) => tidy(l, HEADER_MAX)).join('\n');
   }
   const rest = [];

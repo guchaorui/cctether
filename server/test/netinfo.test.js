@@ -114,6 +114,30 @@ test('token headers are hidden; other headers kept, one line each, control chara
   assert.equal(Object.keys(redactHeaders(undefined)).length, 0);
 });
 
+const isHidden = (name) => {
+  const v = redactHeaders({ [name]: 'tok_live_42' })[name];
+  if (v === '[hidden by cctether, 11 characters]') return true;
+  assert.equal(v, 'tok_live_42', name);
+  return false;
+};
+
+test('headers named like a secret are hidden', () => {
+  for (const name of [
+    // Seen in the API documentation of real services.
+    'apikey', 'X-ApiKey', 'X-Shopify-Access-Token', 'Private-Token', 'Ocp-Apim-Subscription-Key', 'X-RapidAPI-Key',
+    'x-hasura-admin-secret', 'x-session-token', 'RequestVerificationToken', 'X-Auth', 'Token', 'Access-Token',
+    'x-functions-key', 'X-Client-Secret', 'Cf-Access-Jwt-Assertion', 'X-Vault-Token', 'X-Figma-Token',
+    'X-Parse-Session-Token', 'X-Algolia-API-Key', 'X-JWT', 'X-Password', 'X-Passwd', 'X-CSRF', 'x-xsrf', 'X-Api-Key-Id',
+    'x_api_key', 'API_KEY', 'x-amz-server-side-encryption-customer-key', 'x-goog-iam-authorization-token', 'Key',
+    // Near the exceptions, but not them: those are full names, and a rate limit's own words.
+    'x-surrogate-key', 'my-cache-key', 'sec-websocket-key2-key', 'x-ratelimit-token', 'x-ratelimit-api-key', 'ratelimited-token-limit', 'my-ratelimit-token-limit',
+  ]) assert.ok(isHidden(name), name);
+  // Several values: each hidden.
+  const h = redactHeaders({ 'X-Vault-Token': 'S3CR3T\nhunter2' });
+  assert.equal(h['X-Vault-Token'], '[hidden by cctether, 6 characters]\n[hidden by cctether, 7 characters]');
+  noSecrets(h);
+});
+
 test('safeHeaders redacts anything that was not redacted yet, and only once', () => {
   const raw = { Cookie: 'sid=SECRET1', Authorization: 'Bearer S3CR3T' };
   noSecrets(safeHeaders(raw));
