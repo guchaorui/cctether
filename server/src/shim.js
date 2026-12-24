@@ -40,6 +40,9 @@ const SYSTEMD_TIMEOUT_MS = 1000;
 const SERVICE_LINE_MAX = 2 * MAX_FROM_EXTENSION;
 /** A message of the client that is too long for the service is still read here, up to this: it needs an answer. */
 const CLIENT_LINE_MAX = 8 * MAX_LINE;
+/** Why a message can't be sent on. */
+const TOO_LONG = `this is more than ${MAX_LINE / 1024 / 1024} MB, and the browser takes at most 1 MB. Send less (e.g. a shorter script).`;
+const TOO_DEEP = 'its arguments are nested too deep.';
 const LIST_CHANGED = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
 
 const TIMES = {
@@ -146,23 +149,32 @@ export function runShim({
     if (!Array.isArray(m)) return onMessage(m, line);
     // One by one, so that each has its own place and can be cancelled. An array among them is no
     // message, but alone on a line it would be the next batch: it stays inside of one.
-    let lines;
-    try { lines = m.map((x) => JSON.stringify(Array.isArray(x) ? [x] : x)); } catch { return onMessage(null, line); } // nested too deep
-    m.forEach((x, i) => onMessage(x, lines[i]));
+    for (const x of m) {
+      let one = null;
+      try { one = JSON.stringify(Array.isArray(x) ? [x] : x); } catch { /* reading takes deeper nesting than writing */ }
+      onMessage(x, one);
+    }
   }
 
+  /** One message; `line` is what to send on, null if it can't be written again. */
   function onMessage(m, line) {
-    if (line.length > MAX_LINE) return tooLong(m);
     const params = m?.params && typeof m.params === 'object' ? m.params : {};
+    const cancels = m?.method === 'notifications/cancelled' && m.id === undefined && isId(params.requestId);
+    if (cancels) {
+      held = held.filter((x) => x.req?.id !== params.requestId);
+      // The reply of one that was sent, if it still comes, is passed on as it is but counts for nothing here.
+      for (const r of sent) if (r.id === params.requestId) r.cancelled = true;
+    }
+    const why = line === null ? TOO_DEEP : line.length > MAX_LINE ? TOO_LONG : null;
+    if (why && !cancels) return refuse(m, why);
+    // A cancellation counts whatever its reason is.
+    if (why) line = JSON.stringify({ jsonrpc: '2.0', method: m.method, params: { requestId: params.requestId } });
+    if (line.length > MAX_LINE) return;
     let req = null;
     if (typeof m?.method === 'string' && isId(m.id)) {
       req = { id: m.id, method: m.method, at: Date.now(), cursor: params.cursor != null, cancelled: false };
       if (m.method === 'tools/call') req.advice = retryAdvice(params.name, params.arguments);
       else req.line = line;
-    } else if (m?.method === 'notifications/cancelled' && isId(params.requestId)) {
-      held = held.filter((x) => x.req?.id !== params.requestId);
-      // The reply of one that was sent, if it still comes, is passed on as it is but counts for nothing here.
-      for (const r of sent) if (r.id === params.requestId) r.cancelled = true;
     }
     if (sock) give({ line, req }, toService);
     else {
@@ -173,9 +185,11 @@ export function runShim({
     checkTools(); // it may have waited for the end of the client's handshake
   }
 
-  /** Answers a message that the service would hang up on. Without `m` it was too long even for here. */
-  function tooLong(m) {
-    const text = `Nothing was done: this is more than ${MAX_LINE / 1024 / 1024} MB, and the browser takes at most 1 MB. Send less (e.g. a shorter script).`;
+  /** Answers a message that can't be sent on, if it is one that gets an answer. Without `m` it was too long even for here. */
+  function refuse(m, why) {
+    const isObject = m && typeof m === 'object' && !Array.isArray(m);
+    if (isObject && ('method' in m) !== ('id' in m)) return; // a notification, or a reply
+    const text = `Nothing was done: ${why}`;
     const id = isId(m?.id) ? m.id : null;
     if (id !== null && m.method === 'tools/call') writeOut(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } }));
     else writeOut(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: text } }));
@@ -272,14 +286,14 @@ export function runShim({
     reconnect();
   }
 
-  /** Look for `ms`, at least once. True if the service was found, or if nobody needs it any more. */
-  async function lookFor(ms) {
+  /** Look for `ms`, at least once. True if the service was found, or if it is `over`: nobody here needs it any more. */
+  async function lookFor(ms, over = () => closing) {
     const until = performance.now() + ms;
     do {
       await sleep(T.pollMs);
-      if (closing || await look()) return true;
+      if (over() || await look()) return true;
     } while (performance.now() < until);
-    return closing;
+    return over();
   }
 
   function tryStart() {
@@ -296,7 +310,7 @@ export function runShim({
     const over = () => closing || sock || down !== me; // the last: it was there for a moment, and reconnect() is at it
     if (await look() || over()) return false;
     const coming = await systemd(dir).catch(() => false);
-    if (over() || (coming && await lookFor(T.systemdStartMs)) || over()) return false;
+    if (over() || (coming && await lookFor(T.systemdStartMs, over)) || over()) return false;
     tryStart();
     return true;
   }
@@ -338,7 +352,7 @@ export function runShim({
   }
 
   stdin.setEncoding('utf8');
-  stdin.on('data', lineSplitter(onLine, { maxLine: CLIENT_LINE_MAX, onOverflow: () => tooLong(null) }));
+  stdin.on('data', lineSplitter(onLine, { maxLine: CLIENT_LINE_MAX, onOverflow: () => refuse(null, TOO_LONG) }));
   stdin.on('end', () => {
     closing = true;
     sock?.end();

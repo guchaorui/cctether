@@ -197,9 +197,10 @@ test('after a start of the service: how long, and what makes the current tab a s
   let time = 1_000_000;
   let extension = '0.10.2';
   let answer = { ok: true, data: { content: [] } };
+  let connection = {};
   const mk = () => {
     const out = [];
-    const browser = { status: () => ({ connected: true, info: { extension } }), call: async () => answer };
+    const browser = { status: () => ({ connected: true, info: { extension } }), get browser() { return connection; }, call: async () => answer };
     const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.11.0', sessionId: 'session-a', startedAt: 1_000_000, now: () => time });
     return async (name, args = {}) => {
       await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }));
@@ -207,6 +208,9 @@ test('after a start of the service: how long, and what makes the current tab a s
     };
   };
   let a = mk();
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  // To mute a tab doesn't make it the current one.
+  await a('mute_tab', { tab: 3 });
   assert.equal(await a('click', { ref: 1 }), 'refused');
   // A tab it opened is its own, until it closes it.
   await a('open_tab');
@@ -217,6 +221,12 @@ test('after a start of the service: how long, and what makes the current tab a s
   answer = { ok: false, error: { code: 'no_tab', message: 'There is no tab with id 9.' } };
   await a('click', { ref: 1, tab: 9 });
   answer = { ok: true, data: { content: [] } };
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  // It names one, and another browser takes over: that one has a current tab from before too.
+  await a('click', { ref: 1, tab: 3 });
+  await a('mute_tab', { tab: 4 });
+  assert.equal(await a('click', { ref: 1 }), 'sent');
+  connection = {};
   assert.equal(await a('click', { ref: 1 }), 'refused');
   // Half an hour later no session from before is at it any more.
   time += 30 * 60_000;

@@ -523,6 +523,31 @@ test('down, and back for a moment while systemd is asked: only one of the two th
   await until(() => c.starts.length === 2);
 });
 
+test('down, and back for a moment while it waits for systemd: after that only one looks for the service, not two', async (t) => {
+  let there = null;
+  let coming = false;
+  const c = shim(t, tempDir(), {
+    // Two looks are far enough apart for a service to come and go in between.
+    times: { pollMs: 150, startMs: 20, quietMs: 10_000, systemdStartMs: 10_000, downLookMs: 60_000, downStartsMs: [50] },
+    connect: async () => there,
+    systemd: async () => coming,
+  });
+  await c.initialize();
+  assert.equal(c.starts.length, 1);
+  coming = true;
+  const looks = c.looks;
+  await until(() => c.looks >= looks + 3); // stayDown() waits for systemd, and looks meanwhile
+  const s = there = fakeSocket();
+  c.call(1, 'find', { text: 'x' });
+  await until(() => s.ids().includes(1));
+  there = null;
+  s.emit('close');
+  // From here on reconnect() is at it.
+  const from = c.looks;
+  await sleep(1200);
+  assert.ok(c.looks - from >= 2 && c.looks - from <= 9, `${c.looks - from} looks in 1.2 s, one each 150 ms`);
+});
+
 test('systemdBringsBack: asks only about a unit that serves this folder, and never waits long', async (t) => {
   const dir = tempDir();
   const root = join(dir, '..');
@@ -754,6 +779,44 @@ test('an array inside such an array is no message: the service says so, and noth
   assert.equal(textOf(await c.answer(5)), 'find:ok');
   assert.deepEqual(ran, ['hover', 'find']);
   assert.equal(c.lines.filter((m) => m.id === null && m.error?.message === 'Invalid request').length, 4);
+});
+
+test('one that can\'t be written again, as it is nested too deep, takes nothing from the others in the array', async (t) => {
+  const { dir, svc, c } = await connected(t, { times: { quietMs: 3000 } });
+  const deep = '['.repeat(20_000) + ']'.repeat(20_000);
+  const NOTHING = /^Nothing was done: its arguments are nested too deep\.$/;
+  const call = (id, args) => `{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"click","arguments":${args}}}`;
+  await goesAway(svc, c);
+  c.raw(`[${call(1, '{"ref":1}')},${call(2, deep)},{"jsonrpc":"2.0","method":"notifications/x","params":${deep}},${call(3, '{"ref":3}')},${deep}]`);
+  assert.match(textOf(await c.answer(2)), NOTHING);
+  assert.equal(c.lines.filter((m) => m.id === null).length, 1, 'only the last one is neither a request nor a notification');
+  c.cancel(1);
+  const next = await service(t, dir);
+  assert.equal(textOf(await c.answer(3)), 'click:ok');
+  assert.deepEqual(next.ids(), [3]);
+  assert.deepEqual(next.garbage, []);
+});
+
+test('a cancellation counts however long its reason is, and gets no answer', async (t) => {
+  const { dir, svc, c } = await connected(t, { times: { quietMs: 3000 }, service: { answer: (m, reply) => { if (m.params.name === 'find') reply('find:ok'); } } });
+  const reason = 'x'.repeat(4.5 * 1024 * 1024);
+  const cancel = (id) => c.send({ method: 'notifications/cancelled', params: { requestId: id, reason } });
+  c.call(1, 'upload_file', {});
+  await until(() => svc.ids().includes(1));
+  cancel(1); // it was sent: the service has to know, it can still stop an upload
+  await until(() => svc.seen.some((m) => m.method === 'notifications/cancelled'));
+  assert.deepEqual(svc.seen.at(-1).params, { requestId: 1 });
+  await goesAway(svc, c);
+  c.call(2, 'click', { ref: 1 });
+  cancel(2);
+  c.send({ method: 'notifications/x', params: { reason } });
+  c.call(3, 'find', { text: 'x' });
+  const next = await service(t, dir);
+  assert.equal(textOf(await c.answer(3)), 'find:ok');
+  assert.deepEqual(next.ids(), [3]);
+  assert.deepEqual(next.garbage, []);
+  assert.deepEqual(c.lines.filter((m) => m.id === null || m.error), []);
+  assert.equal(svc.connections, 1, 'the service hung up');
 });
 
 test('what is too long for the service is answered here, whether that is there or not', async (t) => {

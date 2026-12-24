@@ -100,8 +100,8 @@ export function createMcpSession({
     return message.startsWith('cctether lost its connection to tab ') ? message.replace('Call list_tabs and try again.', () => advice) : message;
   }
 
-  /** This session was the last to name a tab, or to open one, as far as this service knows. */
-  let choseTab = false;
+  /** The connection on which this session last gave such an extension its current tab: by naming a tab, or opening one. */
+  let choseTab = null;
 
   /**
    * An extension older than 0.11.0 has one current tab for all sessions: while another session uses
@@ -115,7 +115,7 @@ export function createMcpSession({
     if (!st?.connected || (typeof ext === 'string' && compareVersions(ext, '0.11.0') >= 0)) return null;
     const recent = (at) => now() - at <= OTHER_SESSION_MS;
     const others = [...lastCalls].some(([id, at]) => id !== sessionId && recent(at));
-    if (!others && (choseTab || !recent(startedAt))) return null;
+    if (!others && ((choseTab && choseTab === browser.browser) || !recent(startedAt))) return null;
     // Right after connecting it hasn't said its version yet.
     const why = ext ? `the connected extension (version ${ext}) keeps one current tab for all sessions` : 'the connected extension, whose version is not known yet, may keep one current tab for all sessions';
     return `Nothing was done: ${others ? 'another cctether session has used the browser in the last 30 minutes'
@@ -130,8 +130,11 @@ export function createMcpSession({
       for (const [id, at] of lastCalls) if (now() - at > OTHER_SESSION_MS) lastCalls.delete(id);
       lastCalls.set(sessionId, now());
     }
+    const conn = browser.browser;
     const r = await browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
-    if (r.ok) choseTab = name !== 'close_tab' && (choseTab || name === 'open_tab' || args.tab !== undefined);
+    if (r.ok && name === 'close_tab') choseTab = null;
+    // mute_tab leaves the current tab as it is.
+    else if (r.ok && (name === 'open_tab' || (args.tab !== undefined && name !== 'mute_tab'))) choseTab = conn;
     return r;
   }
 

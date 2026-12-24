@@ -23,6 +23,11 @@ function keepTalking(c) {
   c.socket.on('close', () => clearInterval(timer));
 }
 
+setFlagsFromString('--expose_gc');
+const gc = runInNewContext('gc');
+/** What is kept of what came in, once it is over. */
+const memory = async () => { await sleep(300); gc(); await sleep(50); gc(); return process.memoryUsage().arrayBuffers; };
+
 /** Every way to be turned away: [name, what the client does, HTTP status, close code, error code]. */
 const WAYS = [
   ['a web page (Origin not allowed)', (g) => tcpClient(g.port, { origin: EVIL }), 101, 4403, 'origin_rejected'],
@@ -92,11 +97,8 @@ test('an ordinary client gets the reason and the close code, and is not kept wai
 });
 
 test('what a client sends after it was turned away is not kept in memory', async (t) => {
-  setFlagsFromString('--expose_gc');
-  const gc = runInNewContext('gc');
   const g = await startGateway({ refusedLingerMs: 60_000 }); // long, to measure without hurry
   finallyClose(t, g);
-  const memory = async () => { await sleep(300); gc(); await sleep(50); gc(); return process.memoryUsage().arrayBuffers; };
   const N = 40;
   const start = wsFrame(Buffer.alloc(0), { length: 1_000_000 }); // a frame that says 1,000,000 bytes and never ends
   const rest = Buffer.alloc(999_000);
@@ -123,10 +125,8 @@ test('what a client sends after it was turned away is not kept in memory', async
 });
 
 test('a client that sends more than a handshake takes is turned away, and not read to the end', async (t) => {
-  const gc = runInNewContext('gc');
   const g = await startGateway({ handshakeTimeoutMs: 20_000, refusedLingerMs: 60_000 });
   finallyClose(t, g);
-  const memory = async () => { await sleep(300); gc(); await sleep(50); gc(); return process.memoryUsage().arrayBuffers; };
   const N = 16;
   const clients = Array.from({ length: N }, () => tcpClient(g.port));
   t.after(() => clients.forEach((c) => c.socket.destroy()));
