@@ -631,7 +631,9 @@ test('what a field held is gone if clearing worked and typing did not: the answe
   // Taken away from cctether right then.
   await inPage("one.value = 'precious', wait = 9999");
   await beforeReady(`chrome.tabs.ungroup(${tab})`);
-  assert.match(await fails('type', { selector: '#one', text: 'new', clear: true }, 'not_shared'), /What textbox "One" held before is gone: it had been cleared by then\. The new text may have gone in, or some of it\./);
+  const taken = await fails('type', { selector: '#one', text: 'new', clear: true }, 'not_shared');
+  assert.match(taken, /What the field held before is gone: it had been cleared by then\. Whether the new text went in is not known\./);
+  assert.doesNotMatch(taken, /One/); // nothing of the page any more
 });
 
 test('text that the page takes long to take in: it may still arrive, so read the field first', async () => {

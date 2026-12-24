@@ -193,14 +193,14 @@ export async function navigate(ctx, args) {
       ({ t, st, to } = await arrivedSummary(s, w, tab.id));
       if (!t.shared || s.taken) throw takenAway(s);
       if (wait?.met && (wait.doc !== st.commits || st.pending)) wait = { met: false, looked: false }; // in a page that is being left
-      if (wait?.met || s.dialog || arrived(st) || !left()) break;
+      if (wait?.met || s.dialog || st.crashed || arrived(st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
       // refresh of 0 s), and that one is meant. But not for ever.
       endless = hops >= HOPS_MAX;
       if (endless) break;
     }
     const { commits } = st;
-    s.resetWorld();
+    if (commits) s.resetWorld(); // (else it is the page that was there, and another call may be at work in it)
     const title = q(t.title || '(no title)', 100);
     let msg;
     if (s.dialog) {
@@ -208,7 +208,7 @@ export async function navigate(ctx, args) {
         : `${dialogError(tab.id, s.dialog).message} The navigation waits for it.`;
       return { content: [text(msg)], tab: t };
     }
-    if (s.crashed) throw crashedError(tab.id);
+    if (st.crashed && !st.pending) throw crashedError(tab.id); // (not the page before: s.crashed)
     if (st.error) throw notLoaded(t.url, st.error, st.status);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
     if (!args.wait_for) {
@@ -857,9 +857,10 @@ async function pageShot(ctx, args) {
   });
   // Is the control in it that a click at a point was refused for? From now on it may be meant.
   // (By this session: what another one sees, this one doesn't know.)
-  const asked = s.cameUp && !s.cameUp.shown && s.cameUp.session === ctx.sessionId ? s.cameUp : null;
+  const up = s.cameUp?.shown.has(ctx.sessionId) ? null : s.cameUp;
+  const asked = up && { doc: up.doc, ref: up.ref, desc: up.desc, x: up.x, y: up.y };
   const at = await s.lib('pictureTaken', [{ key: m.key, clip, asked }]).catch(() => null);
-  if (at) Object.assign(asked, { shown: id, at });
+  if (at) up.shown.set(ctx.sessionId, { id, at });
   let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;
   desc += ` This is screenshot ${id}: to click, hover or scroll at a point you see in it, pass the point's image x, y with screenshot: ${id}`
     + `${mode === 'full page' ? ' (the page is scrolled to it first if needed)' : ''}; cctether converts them.`;
@@ -932,7 +933,7 @@ async function scrollerShot(ctx, args) {
   try {
     let steps = 0;
     const look = async (top) => {
-      const r = await s.lib('scrollerStep', [{ ref: info.ref, top, doc: info.doc, first: steps === 0 }]);
+      const r = await s.lib('scrollerStep', [{ ref: info.ref, top, doc: info.doc, n: info.n, first: steps === 0 }]);
       if (r.doc !== info.doc) throw new ToolError('navigated', 'The page navigated while cctether was scrolling through the element to capture it.');
       return r;
     };
@@ -1622,7 +1623,7 @@ async function look(s, c, deadline) {
       timeoutMs: end - Date.now(), check: () => { if (Date.now() >= end) throw late(); },
     }), end - Date.now(), late);
   } catch (e) {
-    if (e instanceof ToolError && ['bad_args', 'dialog_open', 'stale_ref'].includes(e.code)) throw e;
+    if (e instanceof ToolError && (e.crashed || ['bad_args', 'dialog_open', 'stale_ref'].includes(e.code))) throw e;
     return null; // (also when the tab was just lost, which the session may only hear a moment later)
   }
 }
@@ -1641,7 +1642,7 @@ const STILL_MET_MS = 500;
  */
 async function metWhileLoading(s, w, c, deadline, refused) {
   const { st } = w;
-  const over = () => refused() || (!st.pending && (st.loaded || st.stopped || (st.sameDoc && !st.committed)));
+  const over = () => refused() || (!st.pending && (st.loaded || st.stopped || st.crashed || (st.sameDoc && !st.committed)));
   const left = () => deadline - Date.now();
   let doc = 0; // the document looked at, by its commit
   let since = 0;
@@ -1659,7 +1660,7 @@ async function metWhileLoading(s, w, c, deadline, refused) {
       }
       let r;
       try { r = await look(s, c, deadline); } catch (e) {
-        if (s.dialog || s.closed) continue;
+        if (s.dialog || s.closed || st.crashed) continue;
         throw e;
       }
       if (doc !== st.commits || st.pending) { found = null; continue; } // it may have been another one

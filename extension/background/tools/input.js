@@ -4,8 +4,8 @@
 import { ToolError, tooLateError } from './errors.js';
 import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { isShared } from '../tabs.js';
-import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
-import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac } from './browser.js';
+import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedError } from '../debugger.js';
+import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac, chromiumMajor } from './browser.js';
 import { bringIn, pageZoom, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
@@ -149,7 +149,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
   let st;
   let to;
   for (let hops = 0; ; hops++) {
-    if (started) loading = !(await w.until(arrived, end - Date.now()));
+    if (started) loading = !(await w.until(arrived, end - Date.now())) && !w.st.crashed;
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
     ({ t, st, to } = await arrivedSummary(s, w, tabId));
@@ -157,7 +157,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       started = await w.until(begun, 300);
       if (started) continue;
     }
-    if (!started || loading || arrived(st) || s.closed || s.dialog) break;
+    if (!started || loading || arrived(st) || s.closed || s.dialog || st.crashed) break;
     if (hops === HOPS_MAX) { loading = true; break; }
   }
   if (st.committed) s.resetWorld();
@@ -200,6 +200,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       notes.push(`Its title is still the one from before, so the ${MAY_CHANGE}`);
     }
   } else if (s.closed && st.requested && !loading) notes.push(`No new page came: ${OTHER_PROGRAM}`);
+  if (st.crashed && !st.pending) notes.push(crashedError(tabId).message);
   for (const { tab: nt, asked, shared: usable } of opened) {
     if (usable) {
       notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
@@ -273,15 +274,19 @@ async function moveToPoint(ctx, p, { modifiers, shot }) {
   const { s, deadline } = ctx;
   const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
+  // Whichever session it was refused for; but only a picture of its own shows a control to a session.
   const last = s.cameUp?.doc === p.was.doc ? s.cameUp : null;
-  const shown = last?.shown;
+  const shown = last?.shown.get(ctx.sessionId);
+  const it = last && { ref: last.ref, desc: last.desc, x: last.x, y: last.y, at: shown?.at ?? last.at };
   const c = await lastLook(ctx, 'atCheck', {
     x: p.x, y: p.y, was: p.was, shot: p.shot,
-    not: last && !(shown && (shot == null || shot >= shown)) ? last : null,
-    meant: last && shown && shot == null ? last : null, // (of a point on a picture that one says it: shot)
+    not: it && !(shown && (shot == null || shot >= shown.id)) ? it : null,
+    meant: it && shown && shot == null ? it : null, // (of a point on a picture that one says it: shot)
   });
   if (c.why) {
-    s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y, session: ctx.sessionId };
+    const others = last?.ref === c.new.ref ? last.shown : new Map();
+    others.delete(ctx.sessionId);
+    s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y, shown: others };
     const on = p.was.seen === false ? '' : `, on ${p.desc}`; // (that is what lies there transparent, not what can be seen)
     throw new ToolError('no_element', `Did not click at (${r0(p.x)}, ${r0(p.y)})${p.from}${on}: ${c.why}, so that would get the click. ${c.meant} Else take a screenshot and check before trying again.`);
   }
@@ -522,8 +527,8 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
       stop ??= await halt();
       if (!stop) {
         released = 'sent';
-        s.dragAt = null;
         const r = await input({ type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+        s.dragAt = null; // (not before: it may still have been stopped)
         if (r.dialog) stop = `${describeDialog(dialog)} opened as it was released`;
         else released = 'yes';
       }
@@ -924,7 +929,7 @@ async function typeInto(t, args) {
     emptied = c.emptied;
   }
   const p = await putText({ ...t, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args).catch((e) => {
-    throw emptied ? withLoss(e, `What ${desc} held before is gone: it had been cleared by then.`, ' The new text may have gone in, or some of it.') : e;
+    throw emptied ? withLoss(e, (field) => `What ${field} held before is gone: it had been cleared by then.`, desc, ' Whether the new text went in is not known.') : e;
   });
   lines.push(...p.lines);
   if (p.dialog) {
@@ -957,10 +962,13 @@ async function typeInto(t, args) {
   }
 }
 
-/** An error that also tells what is gone. more: only if the call was cut short (tools/index.js words that anew, and keeps e.account). */
-function withLoss(e, gone, more = '') {
-  e.message += ` ${gone}`;
-  e.account = gone + more;
+/**
+ * An error that also tells what is gone: gone(name of the field). Was the call cut short, tools/index.js words that
+ * anew and keeps only e.account: without the name, which is from the page, and with `more`.
+ */
+function withLoss(e, gone, desc, more = '') {
+  e.message += ` ${gone(desc)}`;
+  e.account = gone('the field') + more;
   return e;
 }
 
@@ -995,7 +1003,7 @@ async function clearFocused(t) {
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
   const left = async () => {
     try { return (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left; } catch (e) {
-      throw withLoss(e, `Backspace had been pressed with everything in ${desc} selected, so what it held is most likely gone.`);
+      throw withLoss(e, (field) => `Backspace had been pressed with everything in ${field} selected, so what it held is most likely gone.`, desc);
     }
   };
   if (kind === 'field') {
@@ -1224,8 +1232,9 @@ async function scrollNow(ctx, args) {
     }
     return s.lib('wheelWatch', [{ x, y }]);
   };
-  // Chrome takes the way the wheel turns in px at 100 % zoom (the point itself is in CSS px).
-  const zoom = await pageZoom(tab.id);
+  // Up to 157 Chrome takes the way the wheel turns in px at 100 % zoom, since 158 in CSS px (as it
+  // always did the point).
+  const zoom = chromiumMajor() < 158 ? await pageZoom(tab.id) : 1;
   const before = await lookDrawn(s, aim);
   const again = { chain: before.chain.map((c) => c.ref), doc: before.doc };
   const vertical = dir === 'up' || dir === 'down';
@@ -1326,7 +1335,9 @@ async function pickCustom(ctx, t, value) {
     if (p.covered && !p.own) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
     const m = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
     if (m.dialog) return { content: [text(`Moved the mouse onto ${t.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
-    const r = await s.input(deadline, clickEvents(p.x, p.y));
+    const now = await lastLook(ctx, 'pointNow', { ref: p.ref, doc: p.doc });
+    if (now.covered && !now.own) throw new ToolError('no_element', `Did not open ${t.desc}: ${now.covered} came on top of it when the mouse went over it. Take a screenshot and check before trying again.`);
+    const r = await s.input(deadline, clickEvents(now.x, now.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };
     opened = true;
   }

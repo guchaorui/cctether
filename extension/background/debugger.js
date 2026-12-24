@@ -245,6 +245,8 @@ class TabSession {
     this.docSince = 0;
     /** The page there has crashed. What is sent to it then never gets an answer. */
     this.crashed = false;
+    /** It had crashed before cctether attached: then nothing of the next page is heard either (tools/index.js). */
+    this.deaf = false;
     this.busy = 0;
     /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
     this.lanes = new Map();
@@ -470,6 +472,11 @@ class TabSession {
     try {
       for (const event of events) {
         const [method, params] = event;
+        // Did the click before this one lead to another page? Chrome tells of that right before or right after
+        // it has answered the click, but before the page answers anything else.
+        if (params.type === 'mousePressed' && params.clickCount > 1 && !together && !left && !this.dialog && !unanswered) {
+          await this.raceDialog(Promise.race([this.send('Runtime.getIsolateId', {}, { timeoutMs: 1000 }).catch(() => {}), gone]));
+        }
         // send() would wait for that check too, but after what is looked at here.
         while (!together && !this.closed) {
           if (this.scopeCheck) await this.scopeCheck;
@@ -569,10 +576,11 @@ class TabSession {
    * - sameDoc: the address (url) changed without a new document since the last commit.
    * - came to nothing (a download, an empty answer, called off, "Leave site?" answered with no):
    *   stopped, if no document had been committed before; else the one that is there goes on.
+   * - crashed: the page that is there has, since the watch began. (One on its way still comes.)
    * told counts the news, so that one that came meanwhile is noticed.
    *
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
-   * or the time is over. look(): something else that pred depends on has changed. expect(from, to): the
+   * the page has crashed and no other is on its way, or the time is over. look(): something else that pred depends on has changed. expect(from, to): the
    * tab says that it is on its way to the address `to`, and the debugger has told nothing of it; from is pendingFrom.
    * calledOff(): Chrome says that what is under way came to nothing. statusOf(loader): before its
    * document is there.
@@ -582,7 +590,7 @@ class TabSession {
   navWatch({ fresh = false, own = false } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
-      pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0,
+      pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0, crashed: false,
     };
     const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
@@ -622,7 +630,7 @@ class TabSession {
     const came = (doc) => {
       news(null, null);
       st.commits++;
-      Object.assign(st, { requested: true, committed: true, sameDoc: false, stopped: false }, doc);
+      Object.assign(st, { requested: true, committed: true, sameDoc: false, stopped: false, crashed: false }, doc);
     };
     /**
      * Ask the tab about the page on its way, once there has been no news of it for a while. Not at
@@ -764,6 +772,9 @@ class TabSession {
             return;
           }
           break;
+        case 'Inspector.targetCrashed':
+          st.crashed = true;
+          break;
         case 'Page.windowOpen':
           st.windowOpens.push(p.url);
           return;
@@ -776,7 +787,7 @@ class TabSession {
       look();
     });
     const until = (pred, ms) => new Promise((resolve) => {
-      const over = () => pred(st) || this.closed || this.dialog;
+      const over = () => pred(st) || this.closed || this.dialog || (st.crashed && !st.pending);
       if (over()) { resolve(!!pred(st)); return; }
       const time = setTimeout(() => { notify = null; resolve(false); }, Math.max(0, ms));
       notify = () => {
@@ -960,6 +971,7 @@ class TabSession {
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
           this.crashed = false;
+          this.dragAt = null; // that page has gone, and Chrome has ended the drag with it
           this.cleared = false;
           this.mainFrameId = p.frame.id;
           this.docGen++;
@@ -1290,8 +1302,8 @@ async function attach(tabId) {
   ];
   const cut = cutDrags.get(tabId);
   if (cut) {
-    cutDrags.delete(tabId);
-    steps.push(s.send('Input.dispatchDragEvent', { type: 'dragCancel', x: cut.x, y: cut.y, data: { items: [], dragOperationsMask: 1 } }, { timeoutMs: ENABLE_TIMEOUT_MS }));
+    steps.push(s.send('Input.dispatchDragEvent', { type: 'dragCancel', x: cut.x, y: cut.y, data: { items: [], dragOperationsMask: 1 } }, { timeoutMs: ENABLE_TIMEOUT_MS })
+      .then(() => { if (!s.dialog && cutDrags.get(tabId) === cut) cutDrags.delete(tabId); })); // (with a dialog open Chrome drops it)
   }
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);

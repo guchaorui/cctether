@@ -13,7 +13,7 @@ import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, chec
 import {
   resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
 } from '../tabs.js';
-import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession } from '../debugger.js';
+import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -71,6 +71,8 @@ function checkDrag(a) {
  * check(args): argument combinations to refuse before any tab is touched.
  * lane: calls of this lane on one tab run one after another (debugger.js inTurn).
  * records: it tells what cctether has recorded, also of a page that has crashed.
+ * reads: it may act, but what it answers is from the page: nothing to hand over once the user has
+ *   taken the page away (like that of the tools that look).
  * gesture: the tool holds the mouse button (drag): it runs alone on its tab.
  */
 const unlessCleared = (a) => a.clear !== true;
@@ -166,7 +168,7 @@ const TOOLS = {
     run: waitFor,
   },
   evaluate: {
-    kind: 'page', waitMs: (a) => (a.timeout_ms ?? 10000) + 5000,
+    kind: 'page', reads: true, waitMs: (a) => (a.timeout_ms ?? 10000) + 5000,
     args: { expression: str(1, 200000), world: oneOf('page', 'isolated'), timeout_ms: A.timeout(120000), tab: A.tab },
     required: ['expression'],
     run: evaluate,
@@ -260,7 +262,10 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
   const now = e.detached ? null : await chrome.tabs.get(tab.id).catch(() => null);
-  if (e.noAnswer && now && noPage(now)) e = crashedError(tab.id); // before cctether came to the tab
+  if (e.noAnswer && now && noPage(now)) { // before cctether came to the tab
+    e = crashedError(tab.id);
+    if (s && !s.mainFrameId) s.deaf = true;
+  }
   if (e.crashed) {
     if (began && !again) e.message += ' What was running may already have taken effect.';
     return e;
@@ -318,6 +323,9 @@ async function runPageTool(def, args, ctx) {
       const known = existingSession(tab.id);
       const blind = noPage(tab) && !known?.mainFrameId;
       if ((known?.crashed || (known && blind)) && !def.restrictedOk && !def.records) throw crashedError(tab.id);
+      // And if it is attached to the tab since then: nothing of the next page will reach that session.
+      if (known && blind) known.deaf = true;
+      if (known?.deaf && (!blind || def.restrictedOk)) await detach(tab.id, 'chrome');
       if (!blind || !def.restrictedOk) s = await session(tab.id, ctx);
     }
     if (s && s.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
@@ -354,6 +362,12 @@ async function runPageTool(def, args, ctx) {
       };
       const result = await (s && def.lane ? inTurn(s, def.lane, deadline, run) : run());
       result.tab ??= await tabSummary(tab.id);
+      // The user has taken the page away since it answered: what it showed is not handed over any
+      // more. (One that acted still tells what it did.)
+      if (s && (def.looks || def.reads)) {
+        if (paused()) throw detachedError(tab.id, 'paused');
+        if (cameBackSince(tab.id, since) || s.taken) throw detachedError(tab.id, s.endReason ?? 'left_group');
+      }
       if (lost) result.content.push({ type: 'text', text: lostNote(lost) });
       return result;
     } finally {

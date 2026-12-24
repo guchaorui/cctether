@@ -57,6 +57,14 @@ const PAGES = {
         for (let row = 0; row < 2; row++) for (let col = 0; col < 3; col++) mark(b, col, row);
       }
     </script>`),
+  '/inner-bars': html('Inner bars', `<style>body { margin: 0; height: 2400px; position: relative } .b { overflow: auto; width: 200px; height: 150px; background: #eee } .b p { margin: 0; height: 900px }
+      .b i { display: block; margin-left: auto; width: 20px; height: 20px; background: #00f }</style>
+    <aside class="b" id="fixed" style="position: fixed; left: 0; top: 0"><i></i><p>1</p></aside>
+    <div class="b" id="abs" style="position: absolute; left: 220px; top: 0; border: 3px solid #000"><i></i><p>2</p></div>
+    <div class="b" id="both" style="position: absolute; left: 0; top: 200px"><p style="width: 900px">3</p></div>
+    <div class="b" id="below" style="position: absolute; left: 220px; top: 200px"><p style="width: 900px; height: 20px">4</p></div>
+    <div class="b" id="rtl" style="position: absolute; left: 440px; top: 0; direction: rtl"><p>5</p></div>
+    <iframe id="frame" style="position: absolute; left: 440px; top: 200px; width: 200px; height: 150px" srcdoc="<body style='margin:0'><p style='height:900px'>6</p>"></iframe>`),
   '/blocks': html('Blocks', `<style>body { margin: 0; background: #fff } div { position: absolute; left: 0 }</style>
     <div id="a" style="top: 0; width: 200px; height: 90px; background: #00f"></div>
     <div id="b" style="top: 100px; width: 320px; height: 130px; background: #f00"></div>
@@ -1118,6 +1126,26 @@ test("the first picture after cctether attaches, while Chrome's bar slides in: r
   const { image, text } = await ok('screenshot', { tab, full_page: true, format: 'png' });
   await showsAllBlocks(image, 'first');
   await ok('click', { tab, x: 5, y: 5, screenshot: shotNumber(text) });
+  await closeTabs(tab);
+});
+
+test('the boxes of a page keep their scrollbars when more than the window is taken, and are drawn as wide as they are', async () => {
+  const tab = await newTab('/inner-bars', { active: true });
+  const page = await pageOf(tab);
+  const sizes = () => page.evaluate(`JSON.stringify([...document.querySelectorAll('.b')].map((b) => [b.id, b.offsetWidth - b.clientWidth, b.offsetHeight - b.clientHeight, b.scrollTop, b.scrollLeft])
+    .concat([[frame.contentDocument.documentElement.clientWidth, document.documentElement.clientWidth, document.getAnimations().length]]))`);
+  await page.evaluate("for (const b of document.querySelectorAll('.b')) { b.scrollTop = 5; b.scrollLeft = b.id === 'rtl' ? 0 : 5; }");
+  const before = await sizes();
+  for (const what of [{ full_page: true }, { full_page: true }, { selector: 'body' }]) {
+    const { image } = await ok('screenshot', { tab, ...what, format: 'png' });
+    assert.equal(await sizes(), before, JSON.stringify(what));
+    if (!what.full_page) continue;
+    // What is at the right edge in a box is beside its scrollbar.
+    const k = pngSize(image.data)[0] / await page.evaluate('document.documentElement.scrollWidth');
+    const at = JSON.parse(await page.evaluate("JSON.stringify([...document.querySelectorAll('.b i')].map((i) => { const r = i.getBoundingClientRect(); return [[r.left + 2, r.top + 8], [r.left - 3, r.top + 8]]; }).flat())"));
+    const px = await pixels(image.data, at.map(([x, y]) => [Math.round(x * k), Math.round(y * k)]));
+    px.forEach((p, i) => assert.ok(like(p, i % 2 ? [238, 238, 238] : [0, 0, 255]), `${i}: ${p}`));
+  }
   await closeTabs(tab);
 });
 

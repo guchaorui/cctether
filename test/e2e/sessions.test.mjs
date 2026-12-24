@@ -45,6 +45,8 @@ const PAGES = {
   '/mouse': `<!doctype html><title>Mouse</title><body style="margin:20px"><div style="position:relative;width:200px;height:40px"><p id="under" style="margin:0">Text</p><button id="over" style="position:absolute;inset:0">Undo</button></div>
     <div id="box" role="combobox" tabindex="0" aria-haspopup="listbox" aria-controls="list" aria-expanded="false" style="width:200px">Basic</div><div id="list" role="listbox" hidden><div role="option">Basic</div><div role="option">Pro</div></div>
     <div style="height:3000px"></div><button id="end">End</button><script>box.onclick = () => { list.hidden = false; box.ariaExpanded = 'true'; }; list.onclick = (e) => { box.textContent = e.target.textContent; list.hidden = true; box.ariaExpanded = 'false'; };</script>`,
+  '/pane': `<!doctype html><title>Pane</title><style>body { margin: 0 } #pane { height: 200px; width: 300px; overflow: auto } #pane p { height: 1500px; margin: 0; background: linear-gradient(#f00, #00f) }</style>
+    <h1 id="there">Pane</h1><div id="pane"><p>long</p></div>`,
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
   '/doc.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
     + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF',
@@ -168,6 +170,17 @@ async function inPage(tab, expression) {
 const hold = (what, n = 1) => sw.evaluate(`Object.assign(self.trace, { calls: [], holdAt: ${n}, skip: /^(?!${what})/, reached: null, release: null, mark: null, atOnce: false }), true`);
 const held = () => until(() => sw.evaluate('self.trace.release !== null'), 'the call to be held');
 const letGo = () => sw.evaluate('self.trace.release(), true');
+/** The same for the next call of a function of the page library: held before it goes out. */
+const holdLib = (tab, fn) => sw.evaluate(`(() => {
+  const s = self.cctether.existingSession(${tab});
+  const { lib } = s;
+  self.trace.release = null;
+  s.lib = async function (name, ...a) {
+    if (name === ${js(fn)}) { s.lib = lib; await new Promise((r) => { self.trace.release = r; }); }
+    return lib.call(s, name, ...a);
+  };
+  return true;
+})()`);
 
 /** Change the time limits in the worker: ms → ms (a function of nothing else), or null for the real ones. */
 const shorterWaits = (change) => sw.evaluate(`(() => {
@@ -1326,6 +1339,51 @@ test('of a new tab that is not shared, only the address the page itself asked fo
   assert.match(text, new RegExp(` It opened a new tab ${id} \\(${base}/hop\\); that tab is not shared with cctether, so to use it, open its URL with open_tab\\.$`));
 });
 
+test('stopped right after the page has answered: what it showed is not handed over any more', async () => {
+  const tab = await newTab('/form?stopped', { active: true });
+  await ok('find', { tab, selector: '#go' }, S(12));
+  const stopped = async (how, tool, args) => {
+    const running = call(tool, { tab, ...args }, S(12));
+    await held();
+    await (how === 'leave' ? leaveGroup(tab) : setPaused(true));
+    if (how === 'moment') await setPaused(false);
+    await sleep(50);
+    await letGo();
+    const r = await running;
+    assert.equal(r.code, how === 'leave' ? 'not_shared' : 'paused', `${how}, ${tool}: ${r.text}`);
+    await (how === 'leave' ? share(tab) : setPaused(false));
+    await ok('find', { tab, selector: '#go' }, S(12));
+  };
+  for (const how of ['pause', 'leave', 'moment']) {
+    // The picture has been taken, and what was drawn there is noted.
+    await holdLib(tab, 'pictureTaken');
+    await stopped(how, 'screenshot', {});
+    // Everything is there, but for the tab's title.
+    for (const [tool, args] of [['read_page', { mode: 'html' }], ['evaluate', { expression: 'document.title' }], ['console_messages', { clear: true }]]) {
+      await sw.evaluate('self.trace.calls = [], 1');
+      await ok(tool, { tab, ...args }, S(12));
+      await hold('tabs.get', await sw.evaluate("self.trace.calls.filter((c) => c === 'tabs.get').length"));
+      await stopped(how, tool, args);
+    }
+  }
+});
+
+test('an address of the same page is gone to while a long picture is taken: the page is scrolled back all the same', async () => {
+  const tab = await newTab('/pane', { active: true });
+  await inPage(tab, 'pane.scrollTop = 333');
+  await ok('find', { tab, selector: '#pane' }, S(12));
+  await hold('debugger.sendCommand Page.captureScreenshot', 2);
+  const running = call('screenshot', { tab, selector: '#pane', full_page: true }, S(12));
+  await held();
+  assert.notEqual(await inPage(tab, 'pane.scrollTop'), 333);
+  await ok('navigate', { tab, url: `${base}/pane#there` }, S(13));
+  await letGo();
+  const r = await running;
+  assert.match(r.text, /stitched from \d+ captures/);
+  assert.doesNotMatch(r.text, /not captured/);
+  assert.equal(await inPage(tab, 'pane.scrollTop'), 333);
+});
+
 test('a list that was cut off says so, and is not given as if that were all', async () => {
   const tab = await newTab('/form?says', { active: true });
   await inPage(tab, 'console.log({ said: "this" }), 1'); // before cctether attaches: what is in it has to be asked for
@@ -1590,6 +1648,47 @@ test('a drag that the user stopped half way: from the first call afterwards on t
   }
 });
 
+test('a drag that is stopped right before the button is let go counts as stopped; one whose page has gone does not', async () => {
+  const tab = await newTab('/drag?release', { active: true });
+  const page = await pageOf(tab);
+  const events = () => page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"); // (on its way there)
+  await call('find', { tab, selector: '#card' });
+  // The release waits for a check of the tab's sharing, and the user pauses then.
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    const send = s.send;
+    s.send = function (m, p, o) {
+      if (m === 'Input.dispatchMouseEvent' && p.type === 'mouseReleased') { delete s.send; s.scopeCheck = new Promise((r) => { self.letGo = () => { s.scopeCheck = null; r(); }; }); self.atRelease = true; }
+      return send.call(this, m, p, o);
+    };
+  })()`);
+  const running = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' } });
+  await until(() => sw.evaluate('self.atRelease === true'), 'the release');
+  await setPaused(true);
+  await sw.evaluate('self.letGo(); delete self.atRelease; delete self.letGo;');
+  await running;
+  assert.deepEqual(await events(), ['mousedown card', 'dragstart card']);
+  await setPaused(false);
+  assert.equal((await call('click', { tab, selector: '#b' })).code, null);
+  assert.deepEqual(await events(), ['dragend card', 'mousedown b', 'mouseup b']);
+  // (Should the answer to the release be what the pause cut off, one cancel too many goes out: nothing comes of it.)
+  await sw.evaluate(`chrome.debugger.sendCommand({ tabId: ${tab} }, 'Input.dispatchDragEvent', { type: 'dragCancel', x: 60, y: 30, data: { items: [], dragOperationsMask: 1 } }).then(() => 1)`);
+  assert.deepEqual(await events(), []);
+
+  // The page goes away in the middle of the drag.
+  const second = call('drag', { tab, from: { selector: '#plain' }, to: { selector: '#there' }, steps: 100 });
+  await until(() => page.evaluate("log.includes('mousedown plain')"), 'the drag to begin');
+  await page.evaluate("location.href = '/drag?next'").catch(() => {});
+  await second;
+  await setPaused(true);
+  await setPaused(false);
+  await sw.evaluate('self.trace.calls = [], true');
+  assert.equal((await call('click', { tab, selector: '#b' })).code, null);
+  const sent = await sw.evaluate('self.trace.calls');
+  assert.ok(sent.includes('debugger.attach'), 'a new session');
+  assert.ok(!sent.some((c) => /dispatchDragEvent/.test(c)), sent.join(', '));
+});
+
 test('a page that has crashed: every call says so at once, and loading it again brings it back', async () => {
   const tab = await newTab('/form?crashes', { active: true });
   const crashed = `The page in tab ${tab} has crashed, so there is nothing to look at or act on. Load it again with navigate (action: "reload").`;
@@ -1621,6 +1720,61 @@ test('a page that has crashed: every call says so at once, and loading it again 
   assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
   assert.match(await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17)), /^Loaded .*\/form\?crashes/);
   await ok('find', { selector: '#go' }, S(17));
+  // The debugger that had been attached to the page without a process hears nothing of the next one: it is not kept.
+  const hears = async (word) => {
+    await ok('evaluate', { expression: `console.log(${js(word)})` }, S(17));
+    assert.match(await ok('console_messages', {}, S(17)), new RegExp(word));
+  };
+  await hears('loaded by cctether');
+  await setPaused(true);
+  await setPaused(false);
+  await kill();
+  await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
+  assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
+  await shorterWaits(null);
+  await ui.evaluate(`chrome.tabs.reload(${tab})`);
+  await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'complete')`), 'the user to have loaded it again');
+  await hears('loaded by the user');
+});
+
+test('a page that crashes while something is waited for: said at once', async () => {
+  const tab = await newTab('/form?waits', { active: true });
+  const running = call('wait_for', { tab, text: 'never there', timeout_ms: 20_000 }, S(17));
+  await until(() => sw.evaluate(`self.cctether.existingSession(${tab})?.busy > 0`), 'the call to run');
+  await sleep(300);
+  const from = Date.now();
+  (await pageOf(tab)).send('Page.crash').catch(() => {});
+  const r = await running;
+  assert.equal(r.code, 'no_tab', r.text);
+  assert.match(r.text, new RegExp(`^The page in tab ${tab} has crashed`));
+  assert.ok(Date.now() - from < 3000, `${Date.now() - from} ms`);
+});
+
+test('a page that crashes while it loads: said at once; and a slow address is not called a crash because of the page before', async () => {
+  const tab = await newTab('/plain?before', { active: true });
+  const crashed = new RegExp(`The page in tab ${tab} has crashed`);
+  const kill = async (path) => {
+    await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.url.endsWith(${js(path)}))`), 'the page to come');
+    (await pageOf(tab)).send('Page.crash').catch(() => {});
+  };
+  for (const args of [{}, { wait_for: { text: 'not there' } }]) {
+    const path = `/loading?${args.wait_for ? 'waits' : 'plain'}`;
+    const running = call('navigate', { tab, url: base + path, timeout_ms: 20_000, ...args }, S(18));
+    await kill(path);
+    const from = Date.now();
+    assert.match((await running).text, crashed);
+    assert.ok(Date.now() - from < 5000, `${Date.now() - from} ms`);
+    // The page that is there has crashed, the one that is asked for only takes long.
+    const slow = await ok('navigate', { url: `${base}/never`, timeout_ms: 1000 }, S(18));
+    assert.match(slow, /^Still loading after 1000 ms: there is no answer yet/);
+    await ok('navigate', { url: `${base}/plain?${path.slice(9)}` }, S(18));
+  }
+  const opening = call('open_tab', { url: `${base}/loading?opened`, active: true }, S(18));
+  let id;
+  await until(async () => { id = await ui.evaluate("chrome.tabs.query({}).then((all) => all.find((t) => t.url.endsWith('/loading?opened'))?.id)"); return id; }, 'the new tab');
+  (await pageOf(id)).send('Page.crash').catch(() => {});
+  assert.match((await opening).text, /But the page crashed while it was loading\. Load it again with navigate \(action: "reload"\)\./);
+  await ui.evaluate(`chrome.tabs.remove(${id}).then(() => 1)`);
 });
 
 /** The worker crashes; what the user clicks next is what starts the new one. (It has no TRACE.) */

@@ -1726,14 +1726,20 @@ export function cctetherPageLib() {
 
   /**
    * Does hit, which lies over the dropdown el, belong to it, like the value that Ant Design's shows? It is no
-   * control, and in a box with el that is hardly higher and has no other.
+   * control, nor anything else that can be clicked by itself, and in a box with el that is hardly higher than el
+   * and has no other. (Else it may be what covers a card.)
    */
   function isPartOf(el, hit) {
     if (controlAt(hit)) return false;
     let box = hit;
-    for (let i = 0; box && !composedContains(box, el); i++) box = i < 5 ? flatParent(box) : null;
+    let own = false; // is there something to click by itself on the way to the box?
+    for (let i = 0; box && !composedContains(box, el); i++) {
+      own ||= NO_CONTROL.has(kindOf(box));
+      box = i < 5 ? flatParent(box) : null;
+    }
+    if (own || !box || (getComputedStyle(hit).cursor === 'pointer' && ![box, el].some((x) => getComputedStyle(x).cursor === 'pointer'))) return false;
     const height = (x) => x.getBoundingClientRect().height;
-    return !!box && !isRootEl(box) && height(box) <= 2 * Math.max(height(el), height(hit), 20) && !hasOthers(box, el);
+    return !isRootEl(box) && height(box) <= 2 * Math.max(height(el), 20) && !hasOthers(box, el);
   }
 
   /** pointOf(), with what is on top there (hit) and the part of el that can be seen (box). */
@@ -2455,6 +2461,7 @@ export function cctetherPageLib() {
   let sizeKeptFor = 0;
   function keepSize(on) {
     clearTimeout(sizeKeptFor);
+    keepBars(on);
     const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
     if (on) {
       const se = document.scrollingElement || document.documentElement;
@@ -2467,6 +2474,50 @@ export function cctetherPageLib() {
       sizeKeptFor = setTimeout(keepSize, 30_000, false); // (longer than a picture may take: PICTURE_MS)
     }
     document.adoptedStyleSheets = others;
+  }
+
+  /**
+   * There are no scrollbars while Chrome takes such a picture, and those that take up room in a box
+   * don't come back by themselves if the box was laid out anew meanwhile (with keepSize every one
+   * with position: absolute or fixed is). So a box with one at its side keeps the room for it: then
+   * the picture shows what is in it as the page does, and the bar is there again once that ends. One
+   * with a bar below only is laid out once more afterwards, if that has gone.
+   */
+  let barsKept = []; // [element, animation or null]
+  function keepBars(on) {
+    const hold = (el, frame) => {
+      const a = el.animate(frame, 1e6);
+      a.pause();
+      return a;
+    };
+    const before = barsKept;
+    barsKept = [];
+    for (const [, a] of before) a?.cancel();
+    for (const [el, a] of before) {
+      if (a || !el.isConnected || barsOf(el)[1]) continue;
+      const again = hold(el, { paddingBottom: `${(parseFloat(getComputedStyle(el).paddingBottom) || 0) + 1}px` });
+      void el.offsetHeight;
+      again.cancel();
+    }
+    if (!on) return;
+    const end = performance.now() + 200;
+    const found = []; // (all of them first: holding one changes the styles)
+    for (const el of allInside(document)) {
+      const [side, below] = barsOf(el);
+      if (side || below) found.push([el, side && getComputedStyle(el).scrollbarGutter === 'auto']);
+      if (performance.now() > end) break;
+    }
+    barsKept = found.map(([el, side]) => [el, side ? hold(el, { scrollbarGutter: ['stable', 'stable'] }) : null]);
+  }
+
+  /** Has el a scrollbar that takes up room, [at its side, below]? (Not the page itself: roomBesideBars.) */
+  function barsOf(el) {
+    const [w, h] = [el.offsetWidth - el.clientWidth, el.offsetHeight - el.clientHeight];
+    if (!(w > 0 || h > 0) || el === document.scrollingElement || el === document.documentElement) return [false, false];
+    const cs = getComputedStyle(el);
+    if (!SCROLLS.test(cs.overflowY) && !SCROLLS.test(cs.overflowX)) return [false, false];
+    const px = (...sides) => sides.reduce((sum, side) => sum + parseFloat(cs[`border${side}Width`]), 0);
+    return [w - px('Left', 'Right') >= 1, h - px('Top', 'Bottom') >= 1];
   }
 
   function metrics(o) {
@@ -3868,10 +3919,12 @@ export function cctetherPageLib() {
   function scrollerStep(o) {
     const el = resolve({ ref: o.ref, doc: o.doc });
     if (el.__error) return el;
+    // (Without that, nothing would be put back afterwards.)
+    if (taking?.n !== o.n) return ERR('busy', 'Not done: something else began to work in this page while the picture was being taken, so it was put back as it was. Take the screenshot again.');
     if (o.top != null) {
       try { el.scrollTo({ top: o.top, behavior: 'instant' }); } catch { el.scrollTop = o.top; }
     }
-    if (taking) taking.now = el.scrollTop;
+    taking.now = el.scrollTop;
     const box = scrollBox(el);
     const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
     const { changed, foot } = putAside(el, box, { first: o.first, last: atEnd });

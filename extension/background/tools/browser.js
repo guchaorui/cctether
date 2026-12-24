@@ -102,6 +102,12 @@ export async function browserVersion() {
   }
 }
 
+/** The number of the Chromium that this browser is made of, or NaN. */
+export function chromiumMajor() {
+  const brand = navigator.userAgentData?.brands?.find((b) => b.brand === 'Chromium');
+  return Number(brand?.version ?? /Chrome\/(\d+)/.exec(navigator.userAgent)?.[1]);
+}
+
 export function isMac() {
   return navigator.userAgentData?.platform === 'macOS' || /Mac/.test(navigator.platform ?? '');
 }
@@ -236,7 +242,7 @@ export async function openTab(args, ctx) {
       ({ t, st, to } = await arrivedSummary(s, w, id));
       if (!st.committed) t.url = to; // rather than the blank page's
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
-      if (!loaded || s.closed || s.dialog || arrived(st)) break;
+      if (!loaded || s.closed || s.dialog || st.crashed || arrived(st)) break;
       if (hops === 5) { loaded = false; break; }
     }
   } finally {
@@ -270,6 +276,7 @@ export async function openTab(args, ctx) {
 function loadNote(st, loaded, waited, url, dialog) {
   if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
   if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
+  if (st?.crashed) return 'But the page crashed while it was loading. Load it again with navigate (action: "reload"). ';
   if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
   if (loaded && st && !st.committed && url === 'about:blank') return `But no page came: ${OTHER_PROGRAM} `;
   const notes = [];
