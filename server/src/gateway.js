@@ -137,6 +137,8 @@ export class Gateway extends EventEmitter {
   setKey(key) {
     if (Buffer.compare(key, this.#key) === 0) return;
     this.#key = key;
+    // With a new key no browser comes back before the user has pasted the new code.
+    this.#missingSince = -Infinity;
     if (this.#browser) {
       this.#log('key changed: disconnecting the browser');
       this.#browser.close(CLOSE.keyChanged, 'key_changed');
@@ -326,8 +328,7 @@ export class Gateway extends EventEmitter {
     conn.once('closed', (why) => {
       if (this.#browser === conn) {
         this.#browser = null;
-        // With a new key it can't come back before the user has pasted the new code.
-        this.#missingSince = why === 'key_changed' ? -Infinity : performance.now();
+        this.#missingSince = why === 'key_changed' ? -Infinity : performance.now(); // see setKey
         this.#log(`browser disconnected (${why})`);
         this.emit('browser', this.status());
       }
@@ -399,7 +400,7 @@ export class BrowserConnection extends EventEmitter {
   call(tool, args, timeoutMs, { session, fragments = false, signal } = {}) {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      if (this.#closed) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
+      if (this.#closed || this.#leaving) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
       if (signal?.aborted) return reject(cancelledError());
       const text = JSON.stringify({ t: 'call', id, tool, args, session });
       let plain = null;
@@ -457,6 +458,14 @@ export class BrowserConnection extends EventEmitter {
     });
   }
 
+  /**
+   * The browser has said goodbye (its close frame is here), but the end of the connection takes a
+   * moment more. What is sent now is thrown away by ws without a word.
+   */
+  get #leaving() {
+    return this.#ws.readyState > 1;
+  }
+
   /** Close, telling the extension why first. */
   close(code, reason) {
     if (this.#closed) return;
@@ -505,8 +514,9 @@ export class BrowserConnection extends EventEmitter {
     const n = slices.length;
     try {
       for (let i = 0; i < n; i++) {
-        while (!this.#closed && this.#ws.bufferedAmount > FRAG_HIGH_WATER) await sleep(FRAG_POLL_MS);
+        while (!this.#closed && !this.#leaving && this.#ws.bufferedAmount > FRAG_HIGH_WATER) await sleep(FRAG_POLL_MS);
         if (this.#closed) return;
+        if (this.#leaving) return this.#abort('it left while a large message was being sent');
         const plain = Buffer.from(JSON.stringify({ t: 'frag', i, n, s: slices[i] }), 'utf8');
         slices[i] = null;
         this.#sealAndSend(plain);

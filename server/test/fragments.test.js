@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, connect } from 'node:net';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
-import { startGateway, makeExtension, sleep } from './helpers.js';
+import { startGateway, makeExtension, rawBrowser, wsFrame, sleep } from './helpers.js';
 import { fragmentSlices, MAX_FRAME } from '../src/gateway.js';
 import { FRAGMENT_LIMITS } from '../../extension/background/connection.js';
 import {
@@ -222,6 +222,38 @@ async function until(fn, ms = 10000) {
     await sleep(20);
   }
 }
+
+test('the browser says goodbye: what is not sent yet was surely not run, and the caller hears so at once', async (t) => {
+  const g = await startGateway();
+  t.after(() => { g.gw.close(); });
+  const goodbye = (b) => b.socket.write(wsFrame(Buffer.from([0x03, 0xe8]), { opcode: 8 })); // its end of the connection stays open
+  const notRun = (e) => e.code === 'disconnected' && /Nothing was run/.test(e.message);
+
+  // In the middle of an upload, with a click waiting behind it. The browser reads nothing for now.
+  const a = await rawBrowser(g.port, g.key);
+  t.after(() => a.socket.destroy());
+  a.socket.pause();
+  const big = g.gw.call('upload_file', { data: 'A'.repeat(20 * MiB) }, 30_000, { fragments: true });
+  const behind = g.gw.call('click', { x: 1, y: 1 }, 30_000);
+  const both = Promise.all([assert.rejects(big, notRun), assert.rejects(behind, notRun)]);
+  await sleep(100);
+  goodbye(a);
+  const t0 = Date.now();
+  await both;
+  assert.ok(Date.now() - t0 < 2000, `after ${Date.now() - t0} ms`);
+
+  // Between its goodbye and the end of the connection.
+  const b = await rawBrowser(g.port, g.key, { onCall: () => null }); // answers nothing
+  t.after(() => b.socket.destroy());
+  const running = assert.rejects(g.gw.call('click', { x: 2, y: 2 }, 30_000), (e) => e.code === 'disconnected' && !/Nothing was run/.test(e.message));
+  await until(() => b.calls.length === 1);
+  goodbye(b);
+  await until(() => b.frames.some((f) => f.opcode === 8));
+  await assert.rejects(g.gw.call('click', { x: 3, y: 3 }, 30_000), notRun);
+  assert.equal(b.calls.length, 1);
+  b.socket.destroy();
+  await running; // this one may have run
+});
 
 test('the server gives up on a transfer that takes too long, and disconnects', async (t) => {
   const g = await startGateway();

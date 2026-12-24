@@ -366,12 +366,21 @@ test('the service expects the browser back for a while after its own start and a
   (await connected(g.key)).stop();
   await gone();
   assert.equal(g.gw.awaitingBrowser, true, 'the connection dropped');
+  g.gw.setKey(g.key);
+  assert.equal(g.gw.awaitingBrowser, true, 'the same key: nothing changed');
   await sleep(1050);
   assert.equal(g.gw.awaitingBrowser, false);
   // After `cctether rotate` it can't come back by itself: the user has to paste the new code.
   await connected(g.key);
-  g.gw.setKey(randomBytes(32));
+  const key = randomBytes(32);
+  g.gw.setKey(key);
   await gone();
+  assert.equal(g.gw.awaitingBrowser, false);
+  // Neither if it had only just gone.
+  (await connected(key)).stop();
+  await gone();
+  assert.equal(g.gw.awaitingBrowser, true);
+  g.gw.setKey(randomBytes(32));
   assert.equal(g.gw.awaitingBrowser, false);
 });
 

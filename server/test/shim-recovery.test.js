@@ -36,7 +36,7 @@ function tempDir() {
 
 /** About a tenth of the real times. */
 const FAST = {
-  pollMs: 10, startMs: 600, quietMs: 120, spreadMs: 50, systemdMs: 600, reconnectMs: 1200,
+  pollMs: 10, startMs: 600, systemdStartMs: 300, quietMs: 120, spreadMs: 50, systemdMs: 600, reconnectMs: 1200,
   downLookMs: 200, downStartsMs: [500, 500, 1000, 2000, 6000], exitMs: 30,
 };
 
@@ -395,6 +395,35 @@ test('systemd is bringing the service back: it gets more time before one is star
   await until(() => e.c.starts.length === 1);
 });
 
+test('a session that starts while systemd is bringing the service back: none is started beside it', async (t) => {
+  const dir = tempDir();
+  const c = shim(t, dir, { systemd: async () => true });
+  const init = c.initialize();
+  await sleep(150);
+  const svc = await service(t, dir);
+  assert.equal((await init).result.serverInfo.version, '9.9.9');
+  await sleep(FAST.systemdStartMs);
+  assert.deepEqual([c.starts.length, svc.connections], [0, 1]);
+
+  // It doesn't come after all: one is started here, and the client doesn't wait for long.
+  const t0 = performance.now();
+  const b = shim(t, tempDir(), { systemd: async () => true });
+  const r = await b.initialize();
+  const took = b.starts[0] - t0;
+  assert.ok(took >= FAST.systemdStartMs - 15 && took < FAST.systemdStartMs + 400, `started one after ${took} ms`);
+  assert.ok(r.at - t0 < FAST.systemdStartMs + FAST.startMs + 400, `answered after ${r.at - t0} ms`);
+
+  // The client leaves while systemd is asked: nothing is started any more.
+  let answer;
+  const e = shim(t, tempDir(), { systemd: () => new Promise((done) => { answer = done; }) });
+  await until(() => answer);
+  e.end();
+  await until(() => e.exits.length);
+  answer(false);
+  await sleep(50);
+  assert.equal(e.starts.length, 0);
+});
+
 test('down: it starts a service now and then, further and further apart, and looks more often than that', async (t) => {
   const dir = tempDir();
   const looks = [];
@@ -560,7 +589,7 @@ test('whatever happens in whatever order: one answer for each request, and none 
     const sockets = [];
     let up = true;
     const c = shim(t, tempDir(), {
-      times: { pollMs: 2, startMs: 25, quietMs: 10, spreadMs: 10, systemdMs: 20, reconnectMs: 50, downLookMs: 10, downStartsMs: [15, 30] },
+      times: { pollMs: 2, startMs: 25, systemdStartMs: 15, quietMs: 10, spreadMs: 10, systemdMs: 20, reconnectMs: 50, downLookMs: 10, downStartsMs: [15, 30] },
       random: rnd,
       systemd: async () => { await sleep(rnd() * 5); return rnd() < 0.5; },
       async connect() {

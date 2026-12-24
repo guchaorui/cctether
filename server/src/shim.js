@@ -44,6 +44,7 @@ const TIMES = {
   connectMs: 1000, // one attempt to connect
   pollMs: 100, // between two looks while a service is expected
   startMs: 6000, // how long a service started here may take
+  systemdStartMs: 3000, // at the start: how long to wait first for one that systemd is bringing back (it does after 2 s)
   // After a lost connection the service is usually being restarted. Only look for this long, plus a
   // random part of spreadMs, so that several sessions don't all start one of their own.
   quietMs: 1000,
@@ -276,6 +277,9 @@ export function runShim({
 
   async function start() {
     if (await look() || closing) return;
+    // Just updated, or crashed: no second service beside the one that systemd is starting again.
+    const coming = await systemd(dir).catch(() => false);
+    if (closing || (coming && await lookFor(T.systemdStartMs))) return;
     tryStart();
     if (!await lookFor(T.startMs)) stayDown();
   }

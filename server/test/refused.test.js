@@ -155,10 +155,11 @@ test('a frame that breaks the rules harms nobody, whenever it comes', async (t) 
   }
   // From a client that is let in so far: its handshake has failed, at once, and that counts.
   const failures = () => g.logs.filter((l) => /handshake failed .*bad frame/.test(l)).length;
-  for (const bad of [broken, huge, broken, huge, broken]) {
+  for (const [i, bad] of [broken, huge, broken, huge, broken].entries()) {
     const n = failures();
-    const c = tcpClient(g.port);
-    c.socket.write(bad);
+    // Also in one piece with its request.
+    const c = tcpClient(g.port, i < 2 ? { head: bad } : {});
+    if (i >= 2) c.socket.write(bad);
     await until(() => failures() === n + 1, 8000, 'the handshake went on');
     keepTalking(c);
     await until(() => c.closedAt, 8000, 'still connected');
