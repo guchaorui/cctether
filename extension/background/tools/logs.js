@@ -167,7 +167,7 @@ function noResponseBody(e) {
   if (!e.finished) return 'Response body: the request is still in progress.';
   if (e.failed) return 'Response body: none (the request failed).';
   if (e.redirectedTo) return `Response body: none (redirect to ${clip(e.redirectedTo, 300)}).`;
-  if (e.method === 'HEAD' || e.status === 204 || e.status === 304) return 'Response body: none.';
+  if (e.bodiless) return 'Response body: none.';
   return null;
 }
 

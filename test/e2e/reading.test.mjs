@@ -478,6 +478,32 @@ test('network: data: addresses are kept short, with their length; a failed reque
   await close(tab);
 });
 
+test('network: an answer without a body has not failed when the page did not ask for one', async () => {
+  const empty = (status) => (req, res) => { res.statusCode = status; res.end(); };
+  for (const status of [200, 204, 205]) routes.set(`/empty${status}`, empty(status));
+  routes.set('/endless', (req, res) => { res.write('part'); });
+  const tab = await open(page(''));
+  await inPage(tab, `(async () => {
+    await fetch('/empty204?delete', { method: 'DELETE' }); await fetch('/empty205'); await fetch('/empty200'); await fetch('/', { method: 'HEAD' });
+    const left = new AbortController(); await fetch('/endless', { signal: left.signal }); left.abort();
+    return 1;
+  })()`);
+  const list = await until('network_requests', { tab, type: 'fetch' }, (t) => /endless[^\n]* ms\)/.test(t));
+  assert.match(list, /DELETE 204 fetch [^\n]*\/empty204\?delete \(/);
+  assert.match(list, /GET 205 fetch [^\n]*\/empty205 \(/);
+  assert.match(list, /GET 200 fetch [^\n]*\/empty200 \(/);
+  assert.match(list, /HEAD 404 fetch /);
+  assert.match(list, /GET FAILED net::ERR_ABORTED \(canceled\) fetch [^\n]*\/endless/, 'given up while the answer was coming');
+  const failed = await ok('network_requests', { tab, type: 'fetch', failed: true });
+  assert.deepEqual(failed.match(/^#\d+ \S+ \S+/gm).map((l) => l.replace(/^#\d+ /, '')), ['HEAD 404', 'GET FAILED']);
+  for (const [re, status] of [[/empty204/, 'Status: 204 No Content · '], [/empty200/, 'Status: 200 OK · ']]) {
+    const detail = await ok('network_requests', { tab, id: idOf(list, re) });
+    assert.ok(detail.includes(status), detail);
+    assert.match(detail, /\nResponse body: none\.\n/);
+  }
+  await close(tab);
+});
+
 test('what is cut from long messages, addresses and bodies does not stay in memory', async () => {
   const used = async () => {
     await sw.send('HeapProfiler.enable');

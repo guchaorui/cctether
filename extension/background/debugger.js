@@ -1099,10 +1099,14 @@ class TabSession {
     const e = this.byRequestId.get(p.requestId);
     if (!e) return;
     e.finished = true;
-    e.failed = true;
     e.endTs = p.timestamp;
-    e.errorText = p.blockedReason ? `${p.errorText} (blocked: ${p.blockedReason})` : (p.canceled ? `${p.errorText} (canceled)` : p.errorText);
     if (p.type) e.type = netType(p.type);
+    // An answer without a body has come in full with its headers. That Chrome then gives up on the
+    // rest, unless the page reads the nothing that comes, is no failure: most pages send a DELETE
+    // and look at its status only.
+    if (p.canceled && e.bodiless) return;
+    e.failed = true;
+    e.errorText = p.blockedReason ? `${p.errorText} (blocked: ${p.blockedReason})` : (p.canceled ? `${p.errorText} (canceled)` : p.errorText);
   }
 
   dispose(reason) {
@@ -1117,8 +1121,13 @@ class TabSession {
   }
 }
 
+/** Statuses that never come with a body. */
+const NO_BODY = new Set([204, 205, 304]);
+
 function applyResponse(e, r) {
   e.status = r.status;
+  e.bodiless = e.method === 'HEAD' || NO_BODY.has(r.status)
+    || Object.entries(r.headers ?? {}).some(([k, v]) => k.toLowerCase() === 'content-length' && String(v).trim() === '0');
   e.statusText = r.statusText ?? '';
   e.mimeType = r.mimeType ?? '';
   // The headers actually received (applyResponseInfo) are better; keep them if they came first.
