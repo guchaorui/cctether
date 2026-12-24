@@ -313,7 +313,7 @@ export function onSharedTabsChanged(cb) {
 
 // Counts events that can change which tabs are shared (not debounced). A check that reads a tab
 // and its group in several calls compares it before and after, and starts again if it moved: a
-// rename or a move during the reads can't be seen in the reads themselves (browser.js freshShared).
+// rename or a move during the reads can't be seen in the reads themselves (browser.js stillAllowed).
 let scopeEvents = 0;
 export const scopeEventCount = () => scopeEvents;
 const scopeChanged = () => { scopeEvents++; changed(); };

@@ -863,6 +863,11 @@ test('a page that makes Chrome let go of the tab (a PDF): the tab itself still t
   assert.match(await ok('click', { tab, selector: '#go' }, S(12)), /^Clicked button "Go" .* The page navigated to http:\S+\/doc\.pdf\?2 \(HTTP 200\)/);
   assert.ok(Date.now() - t0 < 8000, `not after its time limit: ${Date.now() - t0} ms`);
 
+  // It did load, also when there is something to wait for: cctether attaches again to look for that.
+  await ok('navigate', { tab, url: `${base}/form` }, S(12));
+  assert.match(await ok('navigate', { tab, url: `${base}/doc.pdf?1`, wait_for: { selector: 'body' } }, S(12)),
+    /^Loaded http:\S+\/doc\.pdf\?1 \(HTTP 200\): .* An element matching "body" was already there when the wait started/);
+
   // A pause ends that wait too, though the session was over before it. Where the tab is from then
   // on is not said: the user may be going somewhere private in it.
   await ok('navigate', { tab, url: `${base}/form` }, S(12));

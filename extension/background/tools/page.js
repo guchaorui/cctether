@@ -57,7 +57,8 @@ async function navigateWithoutDebugger(ctx, args, timeoutMs) {
   }
 }
 
-async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading) {
+/** After a load that ended without the debugger. st: what the debugger had seen of it before it was gone. */
+async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading, st = null) {
   const { tab } = ctx;
   const t = await tabSummary(tab.id);
   if (!t.shared) {
@@ -65,7 +66,7 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
     // for Claude to see, and cctether doesn't attach.
     return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
   }
-  let msg = loadedText(t, null, ok, timeoutMs);
+  let msg = loadedText(t, st, ok, timeoutMs);
   if (args.wait_for) {
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
@@ -131,10 +132,11 @@ export async function navigate(ctx, args) {
     let ok = await w.until((st) => st.loaded || st.sameDoc || st.stopped, left());
     if (s.closed) {
       if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
-      // Chrome let go of the tab: it went to a page extensions can't control. The tab still tells
-      // when it has loaded.
+      // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
+      // tab still tells when it has loaded.
       ok = await waitTabComplete(tab.id, left(), paused);
       if (paused()) throw detachedError(tab.id, 'paused');
+      return await afterRestrictedLoad(ctx, args, timeoutMs, started, ok, Date.now(), () => false, w.st);
     }
     // Taken right away. A navigation that finished (or stayed in the document) commits no more;
     // one still loading after the timeout commits once more. Any other commit is another page.
