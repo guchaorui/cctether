@@ -39,6 +39,9 @@ const PAGES = {
   '/hop': '<!doctype html><title>Hop</title><script>location.replace("/plain?private")</script>',
   '/typing': `<!doctype html><title>Typing</title><input id="a" value="old"> <input id="day" type="date" value="2026-01-01">
     <div id="rich" contenteditable>old text</div>`,
+  '/mouse': `<!doctype html><title>Mouse</title><body style="margin:20px"><div style="position:relative;width:200px;height:40px"><p id="under" style="margin:0">Text</p><button id="over" style="position:absolute;inset:0">Undo</button></div>
+    <div id="box" role="combobox" tabindex="0" aria-haspopup="listbox" aria-controls="list" aria-expanded="false" style="width:200px">Basic</div><div id="list" role="listbox" hidden><div role="option">Basic</div><div role="option">Pro</div></div>
+    <div style="height:3000px"></div><button id="end">End</button><script>box.onclick = () => { list.hidden = false; box.ariaExpanded = 'true'; }; list.onclick = (e) => { box.textContent = e.target.textContent; list.hidden = true; box.ariaExpanded = 'false'; };</script>`,
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
   '/doc.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
     + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF',
@@ -479,6 +482,26 @@ test('a click stopped at any moment: nothing more reaches the page, also when th
   await stopEverywhere('click', 'leave', { ...opts, skip: /\.enable|getFrameTree|Emulation/, allowed: /^debugger\.attach$/ });
   await newTab(); // keeps the group
   await stopEverywhere('click', 'back', { ...opts, skip: /^(?!debugger.*(callFunctionOn|Input))/ });
+});
+
+test('the other tools for the mouse stopped at any moment, and a click with the mouse on another control already', async () => {
+  const tab = await newTab('/mouse'); // in the background: with a screencast
+  await newTab(); // keeps the group
+  // (Attaching: tried with the click above. Stopping the screencast: the call has ended by then.)
+  const skip = /^(?!debugger.*(callFunctionOn|Input|startScreencast))/;
+  const acts = /Input\.dispatchMouseEvent mouse(Pressed|Released|Wheel)/;
+  const reset = (a) => async () => { await inPage(tab, "scrollTo(0, 0); list.hidden = true; box.textContent = 'Basic'; box.ariaExpanded = 'false'; 1"); return { tab, ...a }; };
+  for (const how of ['pause', 'back']) {
+    // The mouse leaves first, to see whether that control is still there then.
+    const click = await stopEverywhere('click', how, { skip, acts, args: reset({ selector: '#under' }) });
+    assert.ok(click.filter((m) => /mouseMoved/.test(m)).length >= 2, click.join(', '));
+    for (const m of [/startScreencast/, /mousePressed/, /mouseReleased/]) assert.ok(click.some((x) => m.test(x)), `${m} in ${click.join(', ')}`);
+    assert.ok((await stopEverywhere('scroll', how, { skip, acts, args: reset({ amount: 300 }) })).some((m) => /mouseWheel/.test(m)));
+    await stopEverywhere('scroll', how, { skip, acts: /callFunctionOn/, looks: true, args: reset({ selector: '#end' }) });
+    await stopEverywhere('hover', how, { skip, acts: /mouseMoved/, looks: true, args: reset({ selector: '#box' }) });
+    const select = await stopEverywhere('select_option', how, { skip, acts, args: reset({ selector: '#box', value: 'Pro' }) });
+    assert.equal(select.filter((m) => /mousePressed/.test(m)).length, 2, select.join(', '));
+  }
 });
 
 test('taking a tab out of the group stops what runs on it, also if it is back at once; moving the group does not', async () => {
