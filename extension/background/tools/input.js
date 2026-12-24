@@ -82,6 +82,9 @@ async function moveAndRecheck({ s, deadline }, p, what, modifiers = 0, verb = 'c
 
 /** Refuse to press when something else is on top of the element at its point. */
 function refuseCovered(p) {
+  if (p.covered && p.off) {
+    throw new ToolError('no_element', `Did not click: ${p.desc} is disabled and lets clicks through, so ${p.covered} behind it would get the click. The page has to enable it first.`);
+  }
   if (p.covered) {
     throw new ToolError('no_element', `Did not click: ${p.covered} is on top of ${p.desc} at that point, so it would get the click. `
       + 'Close or move what covers it first, or pass the ref if you do mean to click there.');
@@ -238,7 +241,7 @@ async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
     if (!c.moved) return { ...p, covered: c.covered, off: c.off };
     if (follow === FOLLOW_MAX) throw over('it moved away each time');
     p = clickable(await bringIn(s, tab.id, 'clickPoint', { ref: p.ref, doc: p.doc }), strict);
-    if (p.rival && p.ctl !== ctl) throw over(`${p.rival} came on top of it`, 'If you mean that one, click it by its ref.');
+    if (p.rival && p.ctl !== ctl) throw over(`${p.rival} got in the way`, 'If you mean that one, click it by its ref.');
   }
 }
 
@@ -285,7 +288,8 @@ async function clickNow(ctx, args) {
     const lines = [p.point
       ? `${how.join(' ')} at (${r0(p.x)}, ${r0(p.y)})${p.from}${mods}, on ${p.desc}.`
       : `${how.join(' ')} ${p.desc} at (${r0(p.x)}, ${r0(p.y)})${mods}.`];
-    if (p.covered) lines.push(`Note: ${p.covered} was on top of it at that point, so that element got the click.`);
+    if (p.covered && p.off) lines.push(`Note: it is disabled and lets clicks through, so ${p.covered} behind it got the click.`);
+    else if (p.covered) lines.push(`Note: ${p.covered} was on top of it at that point, so that element got the click.`);
     else if (p.note) lines.push(`Note: ${p.note}`);
     if (r.dialog) {
       newTabs.stop();
@@ -293,7 +297,7 @@ async function clickNow(ctx, args) {
     } else {
       const note = await settle(s, w, tab.id, before.url, { newTabs, ...settleFrom(before, deadline) });
       if (note) lines.push(note);
-      else if (p.off) lines.push('It is disabled, so the page probably ignored the click.');
+      else if (p.off && !p.covered) lines.push('It is disabled, so the page probably ignored the click.');
     }
     return { content: [text(lines.join(' '))] };
   } finally {

@@ -1850,7 +1850,9 @@ export function cctetherPageLib() {
       if (onTop || isDialog(n) || /fixed|sticky/.test(getComputedStyle(n).position)) bar = n;
     }
     if (!bar) return null;
-    for (let p = el; p && mayClear; p = parentX(p)) if (getComputedStyle(p).position === 'fixed') mayClear = false;
+    // In something fixed only what scrolls in there can move el (the body of a dialog, under its own buttons).
+    const boxed = scrollers(el).length > 0;
+    for (let p = el; p && mayClear; p = parentX(p)) if (getComputedStyle(p).position === 'fixed' && (p === el || !boxed)) mayClear = false;
     if (mayClear) { // Is it also where el would come to?
       const c = meet(viewport(), shift(clipBy(scrollers(el), INF), docOffset(el.ownerDocument)));
       const there = deepElementFromPoint(x, (c.top + c.bottom) / 2);
@@ -1940,17 +1942,23 @@ export function cctetherPageLib() {
   const named = (c) => `${labelIn(c)} (ref ${ref(c)})`;
   const IF_MEANT = 'If you mean that one, click it by its ref.';
 
+  const isOff = (el) => disabled(el) || el.getAttribute('aria-disabled') === 'true';
+  /** Is el disabled, and what is around it gets the clicks (pointer-events: none, as many sites do for that)? */
+  const letsThrough = (el, hit) => isOff(el) && !!hit && composedContains(hit, el);
+
   /**
    * Where to click el: like point(), and so that el itself gets the click. A bar that lies over it
    * is avoided by scrolling once more; if another control has its middle, another spot of it is
    * taken. Further fields of the answer:
    * - refuse: why there is no such place (then nothing may be pressed);
-   * - ctl: the control a press there goes to (its number), and rival: its name if it lies over el;
-   * - other: that is another one than el, and what is known of it: { seen, near, back }: whether it
+   * - ctl: the control a press there goes to (its number), and rival: its name if that is another
+   *   one than el (it lies over el, or is the one in a container);
+   * - other: what is known of that other one: { seen, near, back }: whether it
    *   can be seen, whether the mouse is there already (so it may be there only because of that), and
    *   where to put the mouse to have things as they are now;
    * - cx, cy: el's middle, to tell whether it has moved;
-   * - note: what the result has to add.
+   * - note: what the result has to add;
+   * - off: covered only names what is around it, as it is disabled and lets clicks through.
    */
   function clickPoint(o) {
     const el = resolve(o);
@@ -1970,9 +1978,10 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '' };
+    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '', off: false };
     const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
+      out.off = letsThrough(el, hit);
       if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
         const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
         out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it and does not scroll with the page${scrolled ? ' (scrolling did not bring it out)' : ''}, ${what}. `
@@ -2002,11 +2011,24 @@ export function cctetherPageLib() {
       return out;
     }
     out.note = `${labelIn(taken)} in it got the click.`;
+    out.rival = named(taken);
     out.other = other();
     return out;
   }
 
-  const isOff = (el) => disabled(el) || el.getAttribute('aria-disabled') === 'true';
+  /**
+   * The element at hit that el, which has gone, was made anew as: at the same place, and described
+   * the same (o.cx, o.cy, o.desc). Some pages make a button or a list anew when the mouse arrives.
+   */
+  function madeAnew(o, hit) {
+    for (let n = hit, i = 0; n && i < 50 && !isRootEl(n); n = parentX(n), i++) {
+      const r = topRect(n);
+      if (Math.abs((r.left + r.right) / 2 - o.cx) > 2 && Math.abs((r.top + r.bottom) / 2 - o.cy) > 2) continue; // (a quick look first)
+      const now = labelIn(n) === o.desc ? measure(n) : null;
+      if (now && !now.__error && Math.abs(now.x - o.cx) <= 2 && Math.abs(now.y - o.cy) <= 2) return n;
+    }
+    return null;
+  }
 
   /**
    * After the mouse went to o.x, o.y and right before the press, with no scrolling: does the click
@@ -2016,6 +2038,15 @@ export function cctetherPageLib() {
    */
   async function clickCheck(o) {
     await nextFrame();
+    // Something on its way (a menu that slides in) would be elsewhere by the time of the press: let it arrive.
+    for (let was = o.cx != null && [o.cx, o.cy], until = performance.now() + 500; was && performance.now() < until;) {
+      const el = o.doc === docToken ? refEl(o.ref) : null;
+      const m = el && rendered(el) ? measure(el) : null;
+      if (!m || m.__error || (Math.abs(m.x - was[0]) <= 2 && Math.abs(m.y - was[1]) <= 2)) break;
+      was = [m.x, m.y];
+      await nextFrame();
+      cache = {};
+    }
     const el = resolve({ ref: o.ref, doc: o.doc });
     if (el.__error && o.doc !== docToken) return el;
     const hit = deepElementFromPoint(o.x, o.y);
@@ -2023,11 +2054,13 @@ export function cctetherPageLib() {
     const same = !!ctl && ref(ctl) === o.ctl;
     const what = hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see';
     if (el.__error || !rendered(el)) {
-      // Some pages make their buttons anew when the mouse arrives: the same one, at the same place.
-      const now = ctl && !same && labelIn(ctl) === o.desc ? measure(ctl) : null;
-      const anew = !!now && !now.__error && Math.abs(now.x - o.cx) <= 2 && Math.abs(now.y - o.cy) <= 2;
-      // (Still the same control: e.g. one text of a button takes the place of another.)
-      return (same || anew) && !o.strict ? { covered: anew ? null : what, off: isOff(ctl) } : { why: `it went away (${what} is there now)` };
+      if (!o.strict) {
+        const now = madeAnew(o, hit);
+        if (now && !takenBy(now, wayTo(now, hit, o.x, o.y) ?? [])) return { covered: null, off: isOff(now) };
+        // (Still the same control: e.g. one text of a button takes the place of another.)
+        if (same) return { covered: what, off: isOff(ctl) };
+      }
+      return { why: `it went away (${what} is there now)` };
     }
     const m = measure(el);
     const way = wayTo(el, hit, o.x, o.y);
@@ -2044,7 +2077,7 @@ export function cctetherPageLib() {
     if (m.__error || Math.abs(m.x - o.cx) > 2 || Math.abs(m.y - o.cy) > 2) return { moved: true };
     if (o.strict) return { why: `${what} came on top of it` };
     if (ctl && !composedContains(ctl, el) && newOne(ctl)) return would(ctl, 'came on top of it');
-    return { covered: what, off: false };
+    return { covered: what, off: letsThrough(el, hit) };
   }
 
   // ---- drag ------------------------------------------------------------------------------------

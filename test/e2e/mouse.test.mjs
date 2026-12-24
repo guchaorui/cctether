@@ -46,9 +46,22 @@ const PAGES = {
     draw(0); box.addEventListener('mouseenter', () => draw(1)); box.addEventListener('mouseleave', () => draw(2));</script>
     <button id="btn"><span id="plain">Following</span><span id="over">Unfollow</span></button>`,
   '#box { width: 100px } #over, #btn:hover #plain { display: none } #btn:hover #over { display: inline }'),
+  // A list whose entries are made anew when the mouse comes; in the second one with a button over the entry.
+  '/list': page('Towns', `<ul id="towns"></ul><ul id="files"></ul><script>for (const [ul, more] of [[towns, ''], [files, '<button id="remove">Remove</button>']]) {
+      let at = -1; const draw = () => { ul.innerHTML = ['Paris', 'Parma', 'Palermo'].map((t, i) => '<li id="' + ul.id + i + '">' + t + (i === at ? more : '') + '</li>').join(''); };
+      draw(); ul.addEventListener('mouseover', (e) => { const i = [...ul.children].indexOf(e.target.closest('li')); if (i >= 0 && i !== at) { at = i; draw(); } }); }</script>`,
+  'ul { width: 300px; padding: 0; list-style: none } li { position: relative; padding: 10px } #remove { position: absolute; inset: 0; width: 100% }'),
+  '/slide': page('Menu', `<div id="menu">${Array.from({ length: 10 }, (_, i) => `<div><a id="m${i}" href="#m${i}">Entry ${i}</a></div>`).join('')}</div>
+    <script>window.go = () => { menu.animate([{ transform: 'none' }, { transform: 'translateX(700px)' }], { duration: 700, fill: 'forwards' }); return 1; }</script>`,
+  '#menu { width: 60px } #menu a { display: block; padding: 6px 0 }'),
+  // It makes room for a button of its own as the mouse comes.
+  '/room': page('Room', `<div id="entry">Entry <i>one</i></div><script>entry.addEventListener('mouseenter', () => { entry.style.marginTop = '80px';
+      entry.insertAdjacentHTML('beforeend', '<button id="del" style="position:absolute;inset:0;width:100%">Delete</button>'); }, { once: true });</script>`, '#entry { position: relative; width: 400px; height: 40px }'),
   '/bar': page('Form', `<header><a id="home" href="/home">Home</a></header><textarea>half-written text</textarea><div style="height:240px"></div><button id="save">Save draft</button><div style="height:3000px"></div>
     <footer><button id="accept">Accept all</button> <span id="hint">We use cookies</span></footer><button id="last">Send</button> <p id="under">Small print</p>`,
   'body { margin: 0 } header { position: sticky; top: 0; height: 80px } #home { display: block; height: 80px; background: #eee } #save { display: block; margin: auto } footer { position: fixed; bottom: 0; left: 0; right: 0; height: 60px; background: #ddf } #accept { width: 200px; height: 60px } #last { width: 180px }  p { margin: 8px 0 8px 220px }'),
+  '/panel': page('Panel', `<div style="height:3000px"></div><div id="panel" role="dialog"><div id="top"><button id="close">Close</button></div>${Array.from({ length: 30 }, (_, i) => `<p><button id="i${i}">Item ${i}</button></p>`).join('')}</div>`,
+  '#panel { position: fixed; left: 0; top: 0; width: 400px; height: 400px; overflow: auto } #top { position: sticky; top: 0 } #top button { width: 100%; height: 60px } p { height: 40px; margin: 0 }'),
   '/modal': page('Modal', `<button id="b1" style="margin-top:60px">Behind</button> <button id="b2" style="position:absolute;left:330px;top:210px">Also behind</button><div style="height:3000px"></div>
     <div id="backdrop"><div id="box" role="dialog" aria-modal="true" aria-label="Sure?"><button id="yes">Yes, delete</button></div></div>`,
   '#backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.3) } #box { position: absolute; left: 300px; top: 150px; width: 300px; height: 150px; background: #fff } #yes { width: 100%; height: 100% }'),
@@ -86,6 +99,7 @@ const PAGES = {
       addEventListener('click', (e) => e.preventDefault());</script>`,
   '.v { position: relative; width: 200px; height: 110px; margin: 20px } .t { display: block } .over { position: absolute; inset: 0 }'),
   '/covered': page('Covered', `<div class="p"><p id="a">Text</p><button id="ab">Undo</button></div><div class="p"><p id="b">Other text</p><div id="layer"></div></div>
+    <div id="box"><button id="through" disabled style="pointer-events:none">Order</button></div>
     <button id="off" disabled>Pay now</button> <fieldset disabled><button id="off2">Send</button></fieldset> <div id="aria" role="button" aria-disabled="true">Archive</div>
     <button id="gone" onclick="this.disabled = true; location.hash = 'done'">Once</button>`,
   '.p { position: relative; width: 200px; height: 40px } .p :nth-child(2) { position: absolute; inset: 0; width: 200px }'),
@@ -228,6 +242,27 @@ test('an element that is made anew as the mouse arrives, or gives its place to a
   for (let i = 0; i < 2; i++) assert.match(await ok('click', { selector: '#go' }), /^Clicked button "Follow" at \(\d+, \d+\)\.$/);
   assert.match(await ok('click', { selector: '#plain' }), /^Clicked span "Following" at .* Note: span#over "Unfollow" was on top of it at that point, so that element got the click\.$/);
   assert.deepEqual(await got(), ['go', 'go', 'over']);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  await open('/list');
+  assert.match(await ok('click', { selector: '#towns1' }), /^Clicked li "Parma" at \(\d+, \d+\)\.$/);
+  assert.deepEqual(await got(), ['towns1']);
+  assert.match(await fails('click', { selector: '#files1' }, 'no_element'), /^Did not click li "Parma": it went away \(button#remove "Remove" is there now\) when the mouse went over it\./);
+  assert.deepEqual(await got(), []);
+});
+
+test('an entry of something that is sliding in is pressed once it has arrived', async () => {
+  await open('/slide');
+  for (const wait of [0, 40, 80, 120]) {
+    await inPage(`setTimeout(go, ${wait}), 1`);
+    assert.match(await ok('click', { selector: '#m5' }), /^Clicked link "Entry 5" at \(\d+, \d+\)\./);
+    assert.deepEqual(await got(), ['m5']);
+  }
+});
+
+test('an element that gives way to a control that shows up with the mouse', async () => {
+  await open('/room');
+  assert.match(await fails('click', { selector: '#entry' }, 'no_element'), /^Did not click div "Entry one Delete": button "Delete" \(ref \d+\) got in the way when the mouse went over it, so that would get the click\. If you mean that one/);
+  assert.deepEqual(await got(), []);
 });
 
 // ---- bars and dialogs ---------------------------------------------------------------------------------
@@ -247,6 +282,14 @@ test('what lies under a bar that stays in place is scrolled clear; if that is no
   // Where the bar has no control, as before: the click goes ahead and the result says where.
   assert.match(await ok('click', { selector: '#under' }), /Note: (span#hint|footer) .* was on top of it at that point, so that element got the click\./);
   assert.equal(await inPage('location.pathname'), '/bar');
+});
+
+test('in something fixed that scrolls, what lies under its own bar is scrolled clear, too', async () => {
+  await open('/panel');
+  await inPage('panel.scrollTo(0, 300), 1');
+  assert.match(await ok('click', { selector: '#i7' }), /^Clicked button "Item 7" at \(\d+, \d+\)\.$/);
+  assert.deepEqual(await got(), ['i7']);
+  assert.equal(await inPage('scrollY'), 0);
 });
 
 test('behind an open dialog nothing is scrolled, and no button of the dialog is pressed', async () => {
@@ -328,6 +371,9 @@ test('a click on something disabled is sent, and the result says that it probabl
   for (const selector of ['#off', '#off2', '#aria']) {
     assert.match(await ok('click', { selector }), /^Clicked button "\w+( now)?" at \(\d+, \d+\)\. It is disabled, so the page probably ignored the click\.$/, selector);
   }
+  // Many sites also let clicks go through such a button.
+  assert.match(await ok('click', { selector: '#through' }), /^Clicked button "Order" at \(\d+, \d+\)\. Note: it is disabled and lets clicks through, so div#box "Order" behind it got the click\.$/);
+  assert.match(await fails('click', { text: 'Order' }, 'no_element'), /^Did not click: button "Order" is disabled and lets clicks through, so div#box "Order" behind it would get the click\./);
   const [x, y] = await inPage('(() => { const r = off.getBoundingClientRect(); return [r.left + 5, r.top + 5]; })()');
   assert.match(await ok('click', { x, y }), /, on button "Pay now"\. It is disabled, so the page probably ignored the click\.$/);
   assert.doesNotMatch(await ok('click', { selector: '#gone' }), /disabled/, 'it was not when it got the click');
