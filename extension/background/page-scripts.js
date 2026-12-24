@@ -2146,10 +2146,12 @@ export function cctetherPageLib() {
     let right;
     let bottom;
     for (let n = el; n; n = parentX(n)) {
-      if (getComputedStyle(n).opacity === '0') return true;
+      const { opacity, display } = getComputedStyle(n);
+      if (opacity === '0') return true;
       if (n === el || isFrameEl(n)) {
         const r = n.getBoundingClientRect();
-        if (n === el ? r.width <= 2 && r.height <= 2 : r.width <= 2 || r.height <= 2) return true;
+        // (An empty inline element has no box, and gets one with its first character.)
+        if (n === el ? display !== 'inline' && r.width <= 2 && r.height <= 2 : r.width <= 2 || r.height <= 2) return true;
         ({ right, bottom } = r);
         continue;
       }

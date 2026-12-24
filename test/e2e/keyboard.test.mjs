@@ -334,6 +334,11 @@ test('clear when the text is selected already, and what a field shows but does n
     await inPage(`plain.textContent = 'old', plain.focus(), ${away}, 1`);
     assert.match(await ok('type', { text: 'x', clear: true }), /^Typed 1 character into textbox "(Plain|Framed)".* \(after clearing it\)\. Its value is now "x"\./, away);
   }
+  // Empty ones that have hardly a box of their own until there is text in them.
+  for (const style of ['', 'display:inline-block', 'display:flex;width:0']) {
+    await inPage(`document.querySelector('h1')?.remove(), plain.insertAdjacentHTML('beforebegin', '<h1><span id=title contenteditable aria-label=Title style="${style}"></span></h1>'), 1`);
+    assert.equal(await ok('type', { selector: '#title', text: 'Mine', clear: true }), 'Typed 4 characters into textbox "Title" (it was empty already). Its value is now "Mine".', style);
+  }
   // A number field with half a number in it says that it is empty.
   await open('/numbers');
   await ok('type', { selector: '#n', text: '12e' });
