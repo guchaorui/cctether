@@ -98,7 +98,7 @@ const TOOLS = {
     run: find,
   },
   screenshot: {
-    kind: 'page', looks: true, waitMs: (a) => (a.full_page && (a.ref != null || a.selector != null) ? 90000 : DEFAULT_WAIT_MS),
+    kind: 'page', lane: 'shot', looks: true, waitMs: (a) => (a.full_page && (a.ref != null || a.selector != null) ? 90000 : DEFAULT_WAIT_MS),
     args: {
       full_page: bool(), ref: A.ref, selector: A.selector, format: oneOf('jpeg', 'png'),
       quality: int(1, 100), tab: A.tab,
@@ -106,7 +106,7 @@ const TOOLS = {
     run: screenshot,
   },
   resize_viewport: {
-    kind: 'page', ownsEmulation: true,
+    kind: 'page', lane: 'shot', ownsEmulation: true,
     args: { width: int(200, 3840), height: int(200, 3840), reset: bool(), tab: A.tab },
     run: resizeViewport,
   },
