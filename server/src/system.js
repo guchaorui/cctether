@@ -121,9 +121,10 @@ function usableNode(node, nodePath, runFn) {
 }
 
 /**
- * The `node` and the `cctether` of one folder, both with their full path, for Claude Code to start
- * (SPEC §8.1 step 5). `cctether` alone begins with `#!/usr/bin/env node`, and a Claude Code started
- * from a desktop icon or by a system service doesn't have the PATH of a shell with nvm or fnm.
+ * The `node` and the `cctether` of one folder, both with their full path, for Claude Code and the
+ * service unit to start (SPEC §8.1 steps 5 and 4). `cctether` alone begins with `#!/usr/bin/env node`,
+ * and a Claude Code started from a desktop icon or by a system service doesn't have the PATH of a
+ * shell with nvm or fnm.
  * Which folder, the first that has both, with a cctether that is this copy:
  *   1. the one of the `cctether` on PATH, if its node is the one that runs now. Links there are made
  *      to last (~/.local/bin, Homebrew), and the folder they lead to may go with the next Node.
@@ -182,6 +183,18 @@ const isNpxCopy = (path) => path.split(sep).includes('_npx');
 export function mcpCommand(self, nodePath = process.execPath) {
   if (self.pair) return [self.pair.node, self.pair.cctether, 'mcp'];
   return self.kind === 'installed' ? [self.binPath, 'mcp'] : [nodePath, self.cliPath, 'mcp'];
+}
+
+/**
+ * The [node, cctether] for the service unit: the same, or without a pair the ones that run now.
+ * process.execPath has no links left in it, so it can name a folder that goes with the next Node
+ * (Homebrew's Cellar, a tarball, Nix): a link to that node on PATH is better, if it is one to stay.
+ */
+export function serviceCommand(self, { env = process.env, nodePath = process.execPath } = {}) {
+  if (self.pair) return [self.pair.node, self.pair.cctether];
+  const node = findOnPath('node', env, { skipNpx: true });
+  const lasts = node && isAbsolute(node) && !isPerShell(dirname(node)) && sameFile(node, nodePath);
+  return [lasts ? node : nodePath, self.cliPath];
 }
 
 /**

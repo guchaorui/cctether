@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { until } from './helpers.js';
 import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
-import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, setupCommand, setupsOwn, unitCommand, UNIT_HEADER } from '../src/system.js';
+import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, serviceCommand, setupCommand, setupsOwn, unitCommand, UNIT_HEADER } from '../src/system.js';
 import { adminRequest } from '../src/control.js';
 import { paths } from '../src/config.js';
 
@@ -37,7 +37,7 @@ function layout(t) {
       link(`${prefix}/lib/node_modules/cctether`, PACKAGE);
       link(`${prefix}/bin/cctether`, '../lib/node_modules/cctether/bin/cctether.js');
     },
-    /** What setup would register, when that `node` runs it with that PATH and that npm prefix. */
+    /** What setup would register, and what its service unit would start, when that `node` runs it with that PATH and that npm prefix. */
     registers({ node, path = [], prefix = null, cliPath = CLI }) {
       const asked = [];
       const runFn = (cmd, args) => {
@@ -45,8 +45,9 @@ function layout(t) {
         if (cmd === 'npm') return prefix ? { status: 0, stdout: `${at(prefix)}\n`, stderr: '' } : { status: 1, stdout: '', stderr: '' };
         return spawnSync(cmd, args, { encoding: 'utf8' });
       };
-      const self = locateSelf({ cliPath, nodePath: node, env: { PATH: path.map(at).join(':') }, runFn });
-      return { self, asked, cmd: mcpCommand(self, node) };
+      const env = { PATH: path.map(at).join(':') };
+      const self = locateSelf({ cliPath, nodePath: node, env, runFn });
+      return { self, asked, cmd: mcpCommand(self, node), unit: serviceCommand(self, { env, nodePath: node }) };
     },
   };
 }
@@ -119,8 +120,9 @@ test('the node and the cctether of one folder: nvm, fnm, Volta, a tarball, /usr/
   for (const [name, make] of Object.entries(cases)) {
     const l = layout(t);
     const { on, dir, runs = true } = make(l);
-    const { self, cmd, asked } = l.registers(on);
+    const { self, cmd, asked, unit } = l.registers(on);
     assert.deepEqual(cmd, [l.at(`${dir}/node`), l.at(`${dir}/cctether`), 'mcp'], name);
+    assert.deepEqual(unit, cmd.slice(0, -1), `${name}: the service starts the same`);
     assert.equal(self.kind, 'installed', name);
     assert.equal(self.binPath, l.at(`${dir}/cctether`), name);
     if (dirname(on.node) === l.at(dir) || dir === '.local/bin') assert.deepEqual(asked, [], `${name}: npm isn’t asked for nothing`);
@@ -176,12 +178,30 @@ test('no folder has both: registered as before, by a path that lasts', (t) => {
     const r = l.registers(on);
     assert.deepEqual(r.cmd, cmd, name);
     assert.equal(r.self.pair ?? null, null, name);
+    assert.deepEqual(r.unit, [on.node, CLI], name);
   }
   // Another copy next to the node is not this one.
   const l = layout(t);
   const node = l.node('n/bin/node');
   l.script('n/bin/cctether', '#!/bin/sh\n');
   assert.equal(findPair({ cliPath: CLI, nodePath: node, env: { PATH: '' }, prefix: () => null }), null);
+});
+
+test('the service unit without such a folder: by a link to the running node on the PATH, if there is one that lasts', (t) => {
+  const l = layout(t);
+  const node = l.node('share/node-v24.1.0/bin/node');
+  l.npmInstall('.npm-global');
+  l.link('.local/bin/node', l.at('share/node-v24.1.0/bin/node'));
+  const on = { node, prefix: '.npm-global' };
+  const starts = (path) => l.registers({ ...on, path: [...path, '.npm-global/bin'] }).unit;
+  assert.deepEqual(starts(['.local/bin']), [l.at('.local/bin/node'), CLI]);
+  // Not by one that goes with a shell or a project, nor by another node.
+  l.link('run/fnm_multishells/12_34', l.at('share/node-v24.1.0'));
+  l.link('project/node_modules/.bin/node', node);
+  l.node('old/bin/node', 'v20.11.0');
+  for (const path of ['run/fnm_multishells/12_34/bin', 'project/node_modules/.bin', 'old/bin']) assert.deepEqual(starts([path]), [node, CLI], path);
+  const relativePath = { PATH: relative(process.cwd(), l.at('.local/bin')) };
+  assert.deepEqual(serviceCommand({ kind: 'checkout', cliPath: CLI }, { env: relativePath, nodePath: node }), [node, CLI]);
 });
 
 test('a relative folder on the PATH: Claude Code starts in another one, so only full paths are registered', (t) => {
@@ -251,6 +271,31 @@ test('setup registers node and cctether, and brings an entry of its own up to th
     assert.ok(w.sb.readClaude().mcpServers.other, 'other servers stay');
   }
   assert.match((await w.run({ yes: true })).out, /Already added to Claude Code/);
+});
+
+test('the service starts the same node and cctether as Claude Code, by the paths that last', async (t) => {
+  const w = await withPair(t, { systemd: true, linger: true });
+  const unit = (nodePath, cliPath) => renderUnit({ nodePath, cliPath, configDir: w.sb.dir, socketPath: w.sb.P.socket });
+  const now = unit(w.pair.node, w.pair.cctether);
+  const first = await w.run({ yes: true, mode: 'ssh' });
+  assert.equal(first.code, 0, first.out);
+  assert.equal(readFileSync(w.sb.unitPath, 'utf8'), now);
+  const checked = await w.sb.check();
+  assert.deepEqual([checked.code, /[!✗]/.test(checked.out)], [0, false], `the links count as this copy\n${checked.out}`);
+
+  // Again: nothing to do. (No answers are given: a question would fail the test.)
+  w.sb.calls.length = 0;
+  assert.equal((await w.run({ yes: true })).code, 0);
+  assert.equal(readFileSync(w.sb.unitPath, 'utf8'), now);
+  assert.ok(!w.sb.calls.some((c) => / (start|restart) cctether$/.test(c)), w.sb.calls.join('\n'));
+
+  // What 0.10.2 wrote names the folders behind the links. The only question is whether to have a service.
+  writeFileSync(w.sb.unitPath, unit(process.execPath, CLI));
+  const again = await w.run({ mode: 'ssh' }, ['']);
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.prompts[0], /Install a background service/);
+  assert.equal(readFileSync(w.sb.unitPath, 'utf8'), now);
+  assert.ok(w.sb.calls.includes('systemctl --user restart cctether'));
 });
 
 test('setup leaves every other entry alone with --yes, and asks without', async (t) => {

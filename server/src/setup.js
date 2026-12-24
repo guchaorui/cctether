@@ -420,7 +420,8 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
  * this cctether; ok is false when something failed (a kept unit isn't a failure).
  */
 async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cfg, setupHow }) {
-  const unitArgs = { nodePath: process.execPath, cliPath: self.cliPath, configDir: c.dir, socketPath: P.socket };
+  const [nodePath, cliPath] = sys.serviceCommand(self, { env });
+  const unitArgs = { nodePath, cliPath, configDir: c.dir, socketPath: P.socket };
   let content;
   try {
     content = sys.renderUnit(unitArgs);
