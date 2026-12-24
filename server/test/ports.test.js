@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { sandbox, freePort } from './sandbox.js';
 import { sleep, EXT_ID } from './helpers.js';
@@ -90,20 +90,20 @@ test('an address with a port of its own: the SSH line has it, and check says whe
   assert.match(ssh.out, new RegExp(`LocalForward 28999 127\\.0\\.0\\.1:${sb.port}\\n[^\\n]*ssh -L 28999:127\\.0\\.0\\.1:${sb.port} `));
   const c = await sb.check();
   assert.equal(c.code, 0);
-  assert.ok(c.out.includes(`! The connection code has the address ${url}, but the service uses port ${sb.port}.`), c.out);
+  assert.ok(c.out.includes(`· The connection code has the address ${url}, but the service uses port ${sb.port}.`), c.out);
   const cmd = `cctether setup --mode local --url ws://127.0.0.1:${sb.port}/cctether`;
   assert.ok(c.out.includes(cmd), c.out);
 
   // Chrome on this computer, with that address still saved: setup says so, too.
   const local = await sb.setup({ yes: true, mode: 'local' });
+  assert.match(local.out, /! But the service uses port \d+, so Chrome on this computer can’t connect there/);
   assert.ok(local.out.includes(cmd), local.out);
   await sb.setup({ yes: true, mode: 'local', url: `ws://127.0.0.1:${sb.port}/cctether` });
-  assert.equal(loadConfig(sb.dir).publicUrl, `ws://127.0.0.1:${sb.port}/cctether`);
+  assert.equal(loadConfig(sb.dir).publicUrl, null, 'the usual address isn’t saved');
   assert.doesNotMatch((await sb.check()).out, /The connection code has/);
-  // Without a saved address the two are the same port.
-  writeFileSync(sb.P.config, readFileSync(sb.P.config, 'utf8').replace(/"publicUrl": "[^"]*"/, '"publicUrl": null'));
-  const plain = await sb.setup({ yes: true, mode: 'ssh' });
-  assert.match(plain.out, new RegExp(`LocalForward ${sb.port} 127\\.0\\.0\\.1:${sb.port}`));
+  const port = await freePort();
+  const moved = await sb.setup({ yes: true, mode: 'ssh', port });
+  assert.match(moved.out, new RegExp(`LocalForward ${port} 127\\.0\\.0\\.1:${port}`), 'so it follows a new port');
 });
 
 test('the service leaves nothing behind at each try for a taken port', async (t) => {

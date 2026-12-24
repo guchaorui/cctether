@@ -208,6 +208,7 @@ export async function runSetup(c) {
     } else {
       // Same computer or SSH tunnel: the local address, or a local one given by hand (another port).
       publicUrl = flagUrl?.url ?? (cfg.publicUrl && isLocalUrl(cfg.publicUrl) ? cfg.publicUrl : null);
+      if (publicUrl === localUrl(cfg)) publicUrl = null; // the usual one: not saved, so it follows a new --port
     }
 
     if (cfg.publicUrl !== publicUrl) {
@@ -217,7 +218,7 @@ export async function runSetup(c) {
     await adminRequest(P.socket, { cmd: 'reload' }); // a running service picks up the address
     const url = serverUrl(cfg);
     if (mode === 'local') out.line(t('mode.local.note', { url }));
-    if (mode === 'local' && localPort(cfg) !== cfg.port) out.line(localPortText(t, cfg, setupHow));
+    if (mode === 'local' && localPort(cfg) !== cfg.port) out.line(t('mode.local.otherPort', { port: cfg.port, cmd: localCommand(cfg, setupHow) }));
     if (mode === 'ssh') out.line(t('mode.ssh.note', { url, local: localPort(cfg), port: cfg.port }));
     if (mode === 'https') {
       const u = new URL(publicUrl);
@@ -680,9 +681,7 @@ function localPort(cfg) {
   return cfg.publicUrl?.startsWith('ws:') ? Number(new URL(cfg.publicUrl).port || 80) : cfg.port; // only a local one is ws:
 }
 
-const localPortText = (t, cfg, how) => t('check.localPort', {
-  url: cfg.publicUrl, local: localPort(cfg), port: cfg.port, cmd: `${how} --mode local --url ${localUrl(cfg)}`,
-});
+const localCommand = (cfg, how) => `${how} --mode local --url ${localUrl(cfg)}`;
 
 /**
  * Does the service unit start this copy of cctether? If not, a restart changes nothing.
@@ -773,7 +772,9 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   const publicUrl = cfg.publicUrl && !isLocalUrl(cfg.publicUrl) ? cfg.publicUrl : null;
   const r = await checkUrls({ t, out, cfg, publicUrl });
   if (publicUrl && !r.publicOk && r.localOk && HAIRPIN_REASONS.has(r.publicReason)) out.line(style.dim(t('check.hairpin')));
-  if (localPort(cfg) !== cfg.port) out.line(localPortText(t, cfg, how));
+  if (localPort(cfg) !== cfg.port) {
+    out.line(t('check.localPort', { url: cfg.publicUrl, local: localPort(cfg), port: cfg.port, cmd: localCommand(cfg, how) }));
+  }
   await uploadsReport({ t, out, style, P, dir, ask: null });
   const b = st.browser;
   if (b?.connected) out.line(t('check.browser.connected', { browser: b.info?.browser ?? '?', extension: b.info?.extension ?? '?' }));
