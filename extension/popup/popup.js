@@ -1,7 +1,7 @@
 // Toolbar popup: connection state, the current tab, pause, recent activity.
 
 import {
-  h, rich, icon, setChildren, applyStatic, statusView, retryText, stateBadge,
+  h, rich, icon, setChildren, afterPress, applyStatic, statusView, retryText, stateBadge,
   loadState, onStateChange, send, languageFor, setDocumentLanguage, MSG, REPO_URL,
 } from '../shared/ui.js';
 import { formatClock } from '../shared/i18n.js';
@@ -16,7 +16,6 @@ let tabInfo = null;    // { shared, restricted } from the service worker
 let tabBusy = false;
 let tabFailed = false;
 let busyAction = null;
-let retryEl = null;
 
 // The popup normally acts on the active tab. `?tabId=` lets tests render it for a specific tab.
 const forcedTabId = Number(new URLSearchParams(location.search).get('tabId')) || null;
@@ -49,14 +48,15 @@ async function refreshTab() {
 }
 
 function tick() {
-  if (!retryEl || !state) return;
-  const { t } = languageFor(state.settings);
-  retryEl.textContent = retryText(Number(retryEl.dataset.at), t);
+  const retry = app.querySelector('.retry');
+  if (retry) setChildren(retry, retryText(Number(retry.dataset.at), languageFor(state.settings).t));
 }
 
 // ---------------------------------------------------------------------------------------------
 
-function render() {
+const render = afterPress(draw);
+
+function draw() {
   const { lang, t } = languageFor(state.settings);
   setDocumentLanguage(lang, t);
   applyStatic(document, t);
@@ -65,7 +65,6 @@ function render() {
   const paired = view.kind !== 'unpaired';
   const showDebugNote = view.kind === 'connected' && state.status.attachedTabs > 0;
 
-  retryEl = null;
   setChildren(app,
     renderStatus(view, t, showDebugNote),
     paired && renderTab(t),
@@ -95,11 +94,8 @@ function renderStatus(view, t, debugNote = false) {
   );
 
   const footActions = view.actions.filter((a) => a.kind !== 'ghost');
-  let retry = null;
-  if (view.retryAt) {
-    retry = h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
-    retryEl = retry;
-  }
+  const retry = view.retryAt
+    && h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
 
   return h('section', { class: `status tone-${view.tone}`, 'data-kind': view.kind },
     head,

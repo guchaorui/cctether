@@ -1,7 +1,7 @@
 // Settings page: pairing, connection status, language, how it works, help, about.
 
 import {
-  h, rich, icon, applyStatic, statusView, retryText, stateBadge,
+  h, rich, icon, setChildren, afterPress, applyStatic, statusView, retryText, stateBadge,
   loadState, onStateChange, send, languageFor, setDocumentLanguage, MSG, REPO_URL,
 } from '../shared/ui.js';
 import { parsePairingCode, displayServer } from '../shared/pairing.js';
@@ -29,7 +29,6 @@ let check = null;         // result of parsePairingCode for the current input, o
 let flash = null;         // { text } shown once after pairing succeeds
 let copied = false;
 let busyAction = null;
-let retryEl = null;
 
 async function main() {
   $('secret-icon').append(icon('lock', { size: 14 }));
@@ -59,23 +58,27 @@ async function main() {
     }
   });
 
+  // Listening before the first read: a change in between would never be shown.
+  onStateChange(async () => { state = await loadState(); render(); });
   state = await loadState();
   if (location.hash === '#pair' && state.pairing) changing = true;
   render();
   if (location.hash === '#pair' || !state.pairing) els.code.focus();
-  onStateChange(async () => { state = await loadState(); render(); });
   setInterval(() => {
-    if (retryEl) retryEl.textContent = retryText(Number(retryEl.dataset.at), languageFor(state.settings).t);
+    const retry = els.status.querySelector('.retry');
+    if (retry) setChildren(retry, retryText(Number(retry.dataset.at), languageFor(state.settings).t));
   }, 500);
 }
 
 // ---------------------------------------------------------------------------------------------
 
-function render() {
+const render = afterPress(draw);
+
+function draw() {
   const { lang, t } = languageFor(state.settings);
   setDocumentLanguage(lang, t, 'opt.title');
   applyStatic(document, t);
-  $('version').textContent = t('opt.about.version', { version: chrome.runtime.getManifest().version });
+  setChildren($('version'), t('opt.about.version', { version: chrome.runtime.getManifest().version }));
 
   for (const b of els.lang.querySelectorAll('[data-lang]')) {
     const on = b.dataset.lang === state.settings.lang;
@@ -86,25 +89,21 @@ function render() {
   const paired = !!state.pairing;
   const showForm = !paired || changing;
   els.form.hidden = !showForm;
-  els.formTitle.textContent = t(paired ? 'opt.pair.changeHeading' : 'opt.pair.heading');
+  setChildren(els.formTitle, t(paired ? 'opt.pair.changeHeading' : 'opt.pair.heading'));
   els.cancel.hidden = !paired;
-  els.copy.replaceChildren(icon(copied ? 'check' : 'copy', { size: 14 }), t(copied ? 'opt.pair.copied' : 'opt.pair.copy'));
+  setChildren(els.copy, icon(copied ? 'check' : 'copy', { size: 14 }), t(copied ? 'opt.pair.copied' : 'opt.pair.copy'));
   renderValidation(t);
 
-  retryEl = null;
-  els.status.replaceChildren(paired ? renderStatus(t) : '');
+  setChildren(els.status, paired && renderStatus(t));
   els.status.hidden = !paired;
-  els.details.replaceChildren(paired && !changing ? renderDetails(t, lang) : '');
+  setChildren(els.details, paired && !changing && renderDetails(t, lang));
   els.details.hidden = !paired || changing;
 }
 
 function renderStatus(t) {
   const view = statusView(state.status, state.settings, state.pairing, t, chrome.runtime.id);
-  let retry = null;
-  if (view.retryAt) {
-    retry = h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
-    retryEl = retry;
-  }
+  const retry = view.retryAt
+    && h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
   const button = (a) => h('button', {
     type: 'button',
     class: `btn ${a.kind === 'ghost' ? 'btn-secondary btn-sm' : `btn-${a.kind}`}`,
@@ -154,14 +153,14 @@ function renderDetails(t, lang) {
 
 function renderValidation(t) {
   const v = els.validation;
-  if (!check) { v.hidden = true; v.replaceChildren(); els.submit.disabled = true; return; }
+  if (!check) { v.hidden = true; setChildren(v); els.submit.disabled = true; return; }
   v.hidden = false;
   let tone, ico, text;
   if (check.ok) { tone = 'ok'; ico = 'check'; text = t('opt.pair.valid', { server: displayServer(check.url) }); }
   else if (check.error === 'invalid_code' || check.error === 'insecure_url') { tone = 'danger'; ico = 'alert'; text = t(`opt.pair.${check.error}`); }
   else { tone = 'danger'; ico = 'alert'; text = t('opt.pair.failed'); }
   v.className = `validation msg tone-${tone}`;
-  v.replaceChildren(icon(ico, { size: 15 }), h('span', {}, rich(text)));
+  setChildren(v, icon(ico, { size: 15 }), h('span', {}, rich(text)));
   els.submit.disabled = !check.ok || pairing;
   els.code.setAttribute('aria-invalid', String(!check.ok));
 }
