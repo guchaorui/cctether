@@ -326,7 +326,7 @@ test('console: messages pushed out by newer ones are counted, also when nothing 
   await ok('console_messages', { tab, clear: true });
   await inPage(tab, "console.log('fresh'); 1");
   assert.doesNotMatch(await until('console_messages', { tab }, (t) => t.includes('fresh')), /are gone/);
-  assert.match(await ok('console_messages', { tab, pattern: 'nothing like it' }), /To capture everything from the start, reload the page/);
+  assert.match(await ok('console_messages', { tab, pattern: 'nothing like it', clear: true }), /To capture everything from the start, reload the page.*\. The buffer was cleared, also of the one message not shown here\.$/);
   await close(tab);
 });
 

@@ -35,7 +35,7 @@ const gone = (n, what, max) => ` The ${what} keeps the newest ${max}: ${olderOne
 /** The same when nothing matched. A reload, the usual advice, would only push it out again. */
 const maybeGone = (n, what, max, items) => `${gone(n, what, max)}, and what you are looking for may have been among them. To catch it, clear the ${what} (clear: true), repeat the step, and look again before ${max} more ${items} come in.`;
 /** The sentence after a clear; n: how many went that are not in this answer. */
-const cleared = (n, what, items) => `The ${what} was cleared${n > 0 ? `, also of the ${n} ${items} not shown here` : ''}.`;
+const cleared = (n, what, items) => `The ${what} was cleared${n > 0 ? `, also of the ${n === 1 ? `one ${items.slice(0, -1)}` : `${n} ${items}`} not shown here` : ''}.`;
 
 /** An address (maybe with ":line") as shown: a long one is cut, the line number stays. */
 function shownWhere(where) {
