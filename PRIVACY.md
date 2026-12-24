@@ -39,7 +39,7 @@ Results go only to the server address you entered when you paired the extension,
 By the extension, in your browser:
 
 - In `chrome.storage.local`: the connection code (server address and key), the key's short fingerprint, and your settings (language, paused or not).
-- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab each Claude Code session is working in, which tabs have a viewport size or color scheme set by a tool, and a short list of recent actions (tool name, tab title and site, success or failure) that the popup shows.
+- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab each Claude Code session is working in, which tabs have a viewport size or color scheme set by a tool, which tabs a tool has asked Chrome to close and that are still open, and a short list of recent actions (tool name, tab title and site, success or failure) that the popup shows.
 - In memory only: the recent console messages and network requests of a shared tab, so that your agent can ask what happened on the page before it looked. Recording starts when your agent first uses the tab and goes on between its calls, until 5 minutes after the last one; longer only while a dialog on the page (such as "Leave site?") waits for an answer. It ends at once, and what was recorded is dropped, when you pause, close the tab or take it out of the group.
 
 Nothing is synced to your Google account. Removing the extension removes all of it.

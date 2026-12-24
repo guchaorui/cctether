@@ -190,7 +190,7 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
   }
   const shared = await sharedTabs();
   if (!shared.length) {
-    throw new ToolError('no_tab', `No tab is shared with cctether yet. Open a page with open_tab, or ${SHARE_HINT.replace('share it', 'share a tab')}.`);
+    throw new ToolError('no_tab', `No tab is shared with cctether yet. To use one, ${SHARE_HINT.replace('share it', 'share a tab')}.`);
   }
   if (sessionId != null && !looks) {
     throw new ToolError('no_tab', "Not done: cctether doesn't know which tab you mean. Call list_tabs, then pass `tab`.");

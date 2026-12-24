@@ -158,7 +158,7 @@ async function aboveHome(real, view, homeDir) {
 
 // Messages name "the uploads directory" (its path is in the tool's description), not the path.
 const MISSING = 'The uploads directory does not exist (cctether makes it when it starts, mode 700). Create it, copy the files into it, then try again.';
-const NOT_PRIVATE = 'The uploads directory is not a private directory of this user (it is a link, or others can use it), so upload_file is off. Make it a plain directory with mode 700.';
+const NOT_PRIVATE = 'The uploads directory is not a private directory of this user (it is a link, or others can use it), so upload_file is off. Others may have put files there: look at what is in it, move it away, and make a plain directory with mode 700 in its place.';
 
 /**
  * lstat of a directory of this user that nobody else can use (not a link); fails otherwise.

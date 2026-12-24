@@ -27,13 +27,13 @@ extension                                   service (127.0.0.1:27182, path /ccte
 
 ### Origin check
 
-The upgrade request must carry `Origin: chrome-extension://<id>` where `<id>` is in the service's allow list (`extensionIds` in `config.json`; by default the ID fixed by the `key` in `extension/manifest.json`). This keeps web pages, which can also open WebSockets to `127.0.0.1`, out. It doesn't stop non-browser programs, which can send any Origin; the key is the real barrier.
+The upgrade request must carry `Origin: chrome-extension://<id>` where `<id>` is in the service's allow list (the two IDs of cctether's own extension, loaded from a folder or from the Chrome Web Store, are always in it; `extensionIds` in `config.json` adds others). This keeps web pages, which can also open WebSockets to `127.0.0.1`, out. It doesn't stop non-browser programs, which can send any Origin; the key is the real barrier.
 
 A rejected Origin still gets the WebSocket upgrade, followed by `{"t":"error","code":"origin_rejected"}` and close code 4403, because a browser can't read the HTTP status of a failed WebSocket and the extension wants to tell the user what's wrong.
 
 ## Encoding
 
-- Handshake messages are JSON objects in WebSocket **text** frames, at most 2048 bytes each.
+- Handshake messages are JSON objects in WebSocket **text** frames, at most 2048 bytes each. A client that sends more than 8 KiB in all before it is authenticated has failed the handshake.
 - Binary values are base64url without padding (RFC 4648 §5). The service rejects non-canonical encodings and wrong lengths.
 - `|` below means byte concatenation. Labels are ASCII.
 

@@ -171,6 +171,17 @@ PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="
 PAGES['/go'] = page('Go', `<div id="where" role="combobox" tabindex="0" aria-haspopup="listbox" aria-expanded="true" aria-controls="places" aria-label="Go to">Here</div>
   <div id="places" role="listbox"><div role="option">Here</div><div role="option" onclick="location.href = '/never'">There</div></div>`);
 
+// Fields with small buttons of their own, and a dropdown that shows its value over the field, as Ant Design's does.
+PAGES['/fields'] = page('Fields', `<div id="search" class="box"><input id="movie" aria-label="Movie"><button aria-label="Clear">x</button><button aria-label="Open">v</button></div>
+  <div id="count" class="box"><input id="n" type="number" aria-label="Count"><span role="button" aria-label="Up">+</span><span role="button" aria-label="Down">-</span></div>
+  <div id="range" class="box"><input aria-label="From" style="width:60px"><input aria-label="To" style="width:160px"><button>Clear</button></div>
+  <div id="select" class="box" style="position:relative"><input id="who" role="combobox" aria-label="Who" aria-controls="people" aria-expanded="false" readonly style="position:absolute;inset:0;opacity:0"><span id="shown" style="position:absolute;inset:0">Lucy</span></div>
+  <div id="people" role="listbox" hidden><div role="option">Lucy</div><div role="option">Tom</div></div>
+  <div id="cover" hidden style="position:absolute;inset:0;background:#0003"></div>
+  <script>const pressed = []; for (const b of document.querySelectorAll('button, [role=button]')) b.addEventListener('mousedown', () => pressed.push(b.getAttribute('aria-label') || b.textContent));
+    const open = (yes) => { people.hidden = !yes; who.setAttribute('aria-expanded', yes); };
+    select.addEventListener('mousedown', () => open(people.hidden)); people.addEventListener('click', (e) => { shown.textContent = e.target.textContent; open(false); });</script>`,
+'.box { width: 300px; height: 40px; margin: 20px; display: flex; border: 1px solid } .box input { flex: 1 }');
 // A link, and what lies at the same place in the page that it goes to.
 PAGES['/twice'] = page('Twice', '<a id="next" href="/there">Next page</a><p style="position:absolute;top:300px"><a id="nothing" href="/nothing">Nothing</a></p>', 'body { margin: 0 } #next { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
 PAGES['/there'] = page('There', '<button id="del">Delete</button><a id="here" href="#del">Here</a><script>window.pressed = 0; addEventListener("mousedown", () => pressed++);</script>', 'body { margin: 0 } button { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
@@ -472,6 +483,21 @@ test('the control that a click at a point was refused for, and a screenshot has 
   assert.deepEqual(await got(), ['always']);
 });
 
+test('a control that another session has seen on a screenshot has not been shown to this one', async () => {
+  const as = (session, tool, args) => sw.evaluate(`self.cctether.runTool(${JSON.stringify(tool)}, ${JSON.stringify({ tab, ...args })}, { sessionId: ${JSON.stringify(session)} }).then((r) => r.content.at(-1).text, (e) => e.message)`);
+  await open('/slowly');
+  const at = await middle('#del');
+  const refused = /button "Delete" \(ref \d+\) came up there with the mouse/;
+  assert.match(await as('one', 'click', at), refused);
+  while (await inPage('getComputedStyle(del.parentNode).opacity') !== '1') await sleep(100);
+  assert.match(await as('two', 'screenshot', {}), /screenshot \d+/);
+  assert.match(await as('one', 'click', at), refused);
+  assert.deepEqual(await got(), []);
+  assert.match(await as('one', 'screenshot', {}), /screenshot \d+/);
+  assert.match(await as('one', 'click', at), /, on button "Delete"\.$/);
+  assert.deepEqual(await got(), ['del']);
+});
+
 test('a screenshot taken while a control is only just being faded in has not shown it', async () => {
   await open('/slowly');
   const at = await middle('#del');
@@ -743,6 +769,31 @@ test('a double or triple click on a link does not go on in the page that the lin
   await open('/twice');
   assert.match(await ok('click', { selector: '#nothing', click_count: 2 }), /^Began to double-click link "Nothing" at .*\. The page was on its way to another address before all 2 clicks were made, and the rest was not sent\.(?!.*navigated to)/);
   assert.equal(await inPage('document.title'), 'Twice');
+});
+
+test('a box around one text field with small buttons of its own: a click on it puts the cursor in the field', async () => {
+  await open('/fields');
+  assert.match(await ok('click', { selector: '#search' }), /^Clicked .* textbox "Movie" in it got the click\./);
+  assert.equal(await inPage('document.activeElement.id'), 'movie');
+  assert.match(await ok('click', { selector: '#count' }), /^Clicked .* spinbutton "Count" in it got the click\./);
+  assert.equal(await inPage('document.activeElement.id'), 'n');
+  // With a second field in it, it isn't told which is meant.
+  assert.match(await fails('click', { selector: '#range' }, 'no_element'), /^Did not click .*: it holds several controls, and textbox "To" \(ref \d+\) in its middle would get the click\. .* \(read_page with mode "interactive" lists them\)\.$/);
+  assert.deepEqual(await inPage('pressed'), []);
+});
+
+test('a dropdown that shows its value over the field: select_option opens it all the same', async () => {
+  await open('/fields');
+  assert.match(await ok('select_option', { selector: '#who', value: 'Tom' }), /Tom/);
+  assert.equal(await inPage('shown.textContent'), 'Tom');
+  // The list that it names can be one for screen readers only. Then it is left open, with the way to go on.
+  await inPage("people.style.cssText = 'width:0;height:0;overflow:hidden', 1");
+  assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'not_found'), /^Opened combobox "Who", but the list it names .* has no visible options .* It is left open\. No option-like elements are visible on the page: take a screenshot, then click the option with click and text\.$/);
+  await inPage("people.style.cssText = '', open(false), 1");
+  // Something else that lies over it is not a part of it.
+  await inPage("cover.hidden = false");
+  assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Who": div#cover .*is on top of it\. Close what covers it first\.$/);
+  assert.equal(await inPage('shown.textContent'), 'Tom');
 });
 
 test('something else on top still gets the click, and the result says so', async () => {

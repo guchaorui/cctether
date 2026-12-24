@@ -2,7 +2,7 @@
 // arguments (extension/background/tools/). Keep names short and descriptions tight: every MCP
 // session pays for these tokens.
 
-const tab = { type: 'integer', description: 'Tab id from list_tabs. Default: the current tab.' };
+const tab = { type: 'integer', description: 'Tab id from list_tabs. Default: the one this session used last.' };
 const ref = { type: 'integer', minimum: 1, description: 'Element number from read_page (interactive mode) or find. Invalid after navigation.' };
 const selector = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first visible match, else the first match; in same-origin iframes if the page itself has no match).' };
 const selectorFirst = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first match, visible or not).' };
@@ -88,7 +88,7 @@ export const TOOLS = [
   {
     name: 'navigate',
     title: 'Navigate',
-    description: 'Load a URL in a tab, or go back / forward / reload. Waits for the page to load, then for wait_for if given.',
+    description: 'Load a URL in a tab, or go back / forward / reload. Waits for the page to load or, with wait_for, only until that is there.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -100,7 +100,7 @@ export const TOOLS = [
           type: 'object',
           properties: { text: { type: 'string', minLength: 1, maxLength: 1000 }, selector },
           additionalProperties: false,
-          description: 'Then wait (within timeout_ms) for this, as wait_for does, e.g. for content an app renders after loading.',
+          description: 'Wait (within timeout_ms) for this instead, as wait_for does: also while the page still loads, or for content an app renders after loading.',
         },
       },
       additionalProperties: false,
@@ -242,7 +242,7 @@ export const TOOLS = [
   {
     name: 'scroll',
     title: 'Scroll',
-    description: 'Scroll an element into view (ref, selector and/or text), or scroll the page — or the scrollable element under (x, y) — in a direction.',
+    description: 'Scroll an element into view (ref, selector and/or text), or scroll the page — or the scrollable element under (x, y) — in a direction (default down).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -403,7 +403,7 @@ export const TOOLS = [
   {
     name: 'handle_dialog',
     title: 'Handle dialog',
-    description: 'Accept or dismiss the alert / confirm / prompt open in a tab. While one is open, the page is frozen and other tools on it fail.',
+    description: 'Accept or dismiss the dialog open in a tab (alert, confirm, prompt, "Leave site?"). While one is open, the page is frozen and other tools on it fail.',
     inputSchema: {
       type: 'object',
       properties: {

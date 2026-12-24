@@ -132,7 +132,7 @@ Run `cctether help` for the full text.
 | `cctether status [--json]` | Is the service running? Is a browser connected? |
 | `cctether rotate` | Makes a new key. The old connection code stops working at once. |
 | `cctether daemon [--takeover]` | Runs the service in the foreground. The systemd service runs it with `--takeover`, so it replaces a copy that Claude Code started. |
-| `cctether stop` | Stops the running service. If you installed the background service, systemd starts it again: to keep it off, use `systemctl --user stop cctether`. |
+| `cctether stop` | Stops the running service. An open Claude Code session starts it again, and so does systemd if you installed the background service: to keep it off, close the sessions and use `systemctl --user stop cctether`. |
 | `cctether mcp` | MCP server on stdin/stdout. Claude Code runs this. |
 | `cctether version` | Prints the version. |
 
@@ -150,7 +150,7 @@ Claude gets these 25 tools:
 | `open_tab` | Opens a new tab in the group and makes it the current tab, muted if Claude asks. |
 | `close_tab` | Closes a tab in the group. |
 | `mute_tab` | Mutes a tab in the group, so a page that plays sound doesn't disturb you (Chrome's own tab mute). |
-| `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load, and optionally for some text or element to appear. |
+| `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load or, if Claude asks, only until some text or element is there. |
 | `read_page` | Reads the page, including same-origin iframes: visible text, a numbered list of interactive elements, or the HTML of a selector. Long output is split. |
 | `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. |
 | `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Elements come out at up to 2×, so small text and icons are sharp. Each screenshot has a number, so points on it can be clicked directly. |
@@ -168,7 +168,7 @@ Claude gets these 25 tools:
 | `upload_file` | Gives files to a file input on the page, or drops them on a drop zone. The files come from cctether's uploads folder on the computer that runs Claude Code (`~/.config/cctether/uploads`): Claude copies a file there first. Up to 20 MiB at a time. |
 | `console_messages` | Reads console messages and uncaught errors. |
 | `network_requests` | Lists network requests, or shows one in detail: the headers actually sent and received, the cookies sent (names, expiry, flags; never values) and the body. |
-| `handle_dialog` | Accepts or dismisses an alert, confirm or prompt. |
+| `handle_dialog` | Accepts or dismisses an alert, confirm, prompt or "Leave site?" dialog. |
 | `list_extensions` | Lists installed browser extensions. |
 | `reload_extension` | Reloads an extension (useful when developing one). |
 
@@ -236,7 +236,7 @@ Your pairing is kept either way.
 
 ## Does it cost much?
 
-- **Claude's context:** the 25 tool descriptions take about 6,100 tokens, under 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 120 tokens) sit in the context.
+- **Claude's context:** the 25 tool descriptions take about 6,100 tokens, under 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 150 tokens) sit in the context.
 - **Memory on the Claude Code computer:** the service uses about 75 MB, and each open Claude Code window adds a small relay process of about 55 MB.
 - **The browser:** the extension does nothing while Claude isn't using it, apart from a tiny heartbeat every 10 seconds.
 

@@ -219,7 +219,7 @@ export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
 
 /** Only what is known here. Whether trying again is safe depends on the tool: tools/index.js. */
 function noAnswerError(ms, what) {
-  const e = new ToolError('timeout', `The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
+  const e = new ToolError('timeout', ms < 1000 ? `The time for this call ran out before the page answered (${what}).` : `The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
   e.noAnswer = true;
   return e;
 }
@@ -309,7 +309,8 @@ class TabSession {
     this.shots = new Map();
     /**
      * The control that a click at a point was refused for last, as it only came up with the mouse: { ref, doc,
-     * desc, x, y (that point) } (tools/input.js). shown: the number of the first screenshot that shows it since.
+     * desc, x, y (that point), session (of that click) } (tools/input.js). shown: the number of the first screenshot
+     * of that session that shows it since.
      */
     this.cameUp = null;
     this.newDialogSignal();

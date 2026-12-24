@@ -132,7 +132,7 @@ cctether 这些情况都能用，因为浏览器连的是你自己跑的服务�
 | `cctether status [--json]` | 服务在运行吗？有浏览器连着吗？ |
 | `cctether rotate` | 换一把新密钥，旧的连接码立刻失效。 |
 | `cctether daemon [--takeover]` | 在前台运行服务。systemd 后台服务用的是 `--takeover`：Claude Code 已经拉起过一个的话，由它接手。 |
-| `cctether stop` | 停掉正在运行的服务。装了后台服务的话，systemd 会把它再启动起来；想让它一直停着，用 `systemctl --user stop cctether`。 |
+| `cctether stop` | 停掉正在运行的服务。开着的 Claude Code 会话会把它再启动起来，装了后台服务的话 systemd 也会；想让它一直停着，先关掉这些会话，再用 `systemctl --user stop cctether`。 |
 | `cctether mcp` | 在 stdin/stdout 上提供 MCP（Claude Code 会运行它）。 |
 | `cctether version` | 显示版本号。 |
 
@@ -150,7 +150,7 @@ Claude 能用这 25 个工具：
 | `open_tab` | 在组里新开一个标签页，并设为当前页；Claude 要的话先静音。 |
 | `close_tab` | 关掉组里的一个标签页。 |
 | `mute_tab` | 给组里的标签页静音，免得网页出声吵到你（用的是 Chrome 自己的标签页静音）。 |
-| `navigate` | 打开网址，或者后退、前进、刷新，等页面加载完再返回；还可以接着等某段文字或某个元素出现。 |
+| `navigate` | 打开网址，或者后退、前进、刷新，等页面加载完再返回；也可以只等到某段文字或某个元素出现。 |
 | `read_page` | 读页面（包括同源 iframe）：可见文字、带编号的可交互元素清单，或某个选择器的 HTML。内容长时会分段。 |
 | `find` | 用 CSS 选择器和/或看得见的文字找元素，同源 iframe 里的也找。 |
 | `screenshot` | 截可见区域、整页、某个元素，或者某个滚动区域的全部内容。截元素时最多按 2 倍出图，小字和图标也清楚。每张截图有编号，图上的点可以直接拿去点。 |
@@ -168,7 +168,7 @@ Claude 能用这 25 个工具：
 | `upload_file` | 把文件交给页面上的上传框，或者拖进一个放置区。文件来自运行 Claude Code 那台电脑上 cctether 的上传文件夹（`~/.config/cctether/uploads`）：Claude 先把文件复制进去。一次最多 20 MiB。 |
 | `console_messages` | 读控制台消息和没被捕获的错误。 |
 | `network_requests` | 列出网络请求，或查看某一条的详情：真正收发的请求头和响应头、带上了哪些 cookie（名字、过期时间、属性，不给值）、正文。 |
-| `handle_dialog` | 接受或关闭 alert、confirm、prompt 弹框。 |
+| `handle_dialog` | 接受或关闭 alert、confirm、prompt 和「离开网站？」弹框。 |
 | `list_extensions` | 列出浏览器里装的插件。 |
 | `reload_extension` | 重载某个插件（开发插件时有用）。 |
 
@@ -236,7 +236,7 @@ Claude 能用这 25 个工具：
 
 ## 占用大吗？
 
-- **Claude 的上下文：** 25 个工具的说明一共约 6100 个 token，不到 20 万上下文的 3%。新版 Claude Code 在 MCP 工具多的时候会按需加载：Claude 真正用到浏览器之前，上下文里只有工具名（约 150 个 token）和一小段说明（约 120 个 token）。
+- **Claude 的上下文：** 25 个工具的说明一共约 6100 个 token，不到 20 万上下文的 3%。新版 Claude Code 在 MCP 工具多的时候会按需加载：Claude 真正用到浏览器之前，上下文里只有工具名（约 150 个 token）和一小段说明（约 150 个 token）。
 - **跑 Claude Code 那台电脑的内存：** 服务本身约 75 MB；每开一个 Claude Code 窗口，多一个约 55 MB 的转接小进程。
 - **浏览器：** Claude 不用的时候插件什么也不做，只有每 10 秒一次很小的心跳。
 

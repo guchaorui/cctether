@@ -24,8 +24,8 @@ Commands:
   rotate                        Make a new key; the old connection code stops working at once
   daemon [--takeover]           Run the service in the foreground. With --takeover (the systemd service
                                 uses it), replace a copy that Claude Code started instead of exiting
-  stop                          Stop the running service (systemd starts the background service again;
-                                to keep that one off: systemctl --user stop cctether)
+  stop                          Stop the running service (an open Claude Code session starts it again, and so
+                                does systemd; to keep that one off: systemctl --user stop cctether)
   mcp                           MCP server on stdin/stdout (Claude Code runs this)
   version                       Print the version
 

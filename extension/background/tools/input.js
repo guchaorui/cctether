@@ -281,7 +281,7 @@ async function moveToPoint(ctx, p, { modifiers, shot }) {
     meant: last && shown && shot == null ? last : null, // (of a point on a picture that one says it: shot)
   });
   if (c.why) {
-    s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y };
+    s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y, session: ctx.sessionId };
     const on = p.was.seen === false ? '' : `, on ${p.desc}`; // (that is what lies there transparent, not what can be seen)
     throw new ToolError('no_element', `Did not click at (${r0(p.x)}, ${r0(p.y)})${p.from}${on}: ${c.why}, so that would get the click. ${c.meant} Else take a screenshot and check before trying again.`);
   }
@@ -1323,7 +1323,7 @@ async function pickCustom(ctx, t, value) {
   let opened = false;
   if (!t.list && !t.expanded) {
     const p = await bringIn(s, tab.id, 'point', { ref: t.ref, doc: t.doc });
-    if (p.covered) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
+    if (p.covered && !p.own) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
     const m = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
     if (m.dialog) return { content: [text(`Moved the mouse onto ${t.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     const r = await s.input(deadline, clickEvents(p.x, p.y));

@@ -1721,7 +1721,19 @@ export function cctetherPageLib() {
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
     const { hit, box, ...p } = measure(el);
-    return { ...p, foreign: foreignFrame(hit) };
+    return { ...p, own: !!p.covered && !!hit && isPartOf(el, hit), foreign: foreignFrame(hit) };
+  }
+
+  /**
+   * Does hit, which lies over the dropdown el, belong to it, like the value that Ant Design's shows? It is no
+   * control, and in a box with el that is hardly higher and has no other.
+   */
+  function isPartOf(el, hit) {
+    if (controlAt(hit)) return false;
+    let box = hit;
+    for (let i = 0; box && !composedContains(box, el); i++) box = i < 5 ? flatParent(box) : null;
+    const height = (x) => x.getBoundingClientRect().height;
+    return !!box && !isRootEl(box) && height(box) <= 2 * Math.max(height(el), height(hit), 20) && !hasOthers(box, el);
   }
 
   /** pointOf(), with what is on top there (hit) and the part of el that can be seen (box). */
@@ -1872,6 +1884,20 @@ export function cctetherPageLib() {
       }
     }
     return false;
+  }
+
+  /**
+   * Is c the only thing in el that text goes into? A click there only puts the cursor in it, whatever small buttons
+   * are next to it (to clear a search box, to count a number up).
+   */
+  function onlyField(el, c) {
+    const takes = (x) => ['field', 'date', 'rich'].includes(typingKind(x).kind);
+    if (!takes(c) || c.ownerDocument !== el.ownerDocument) return false;
+    let n = 0;
+    for (const d of allInside(el)) {
+      if (++n > 5000 || (isControl(d) && !composedContains(c, d) && takes(d) && rendered(d))) return false;
+    }
+    return true;
   }
 
   /**
@@ -2129,8 +2155,8 @@ export function cctetherPageLib() {
         out.refuse = `Did not click ${p.desc}: ${named(taken)} in it would get the click, and there is no free spot next to that. ${IF_MEANT}`;
         return out;
       }
-    } else if (kindOf(taken) !== 'link' && hasOthers(el, taken)) {
-      out.refuse = `Did not click ${p.desc}: it holds several controls, and ${named(taken)} in its middle would get the click. ${IF_MEANT} Else pass the ref of the right one (read_page with mode "interactive" and this selector lists them).`;
+    } else if (kindOf(taken) !== 'link' && hasOthers(el, taken) && !onlyField(el, taken)) {
+      out.refuse = `Did not click ${p.desc}: it holds several controls, and ${named(taken)} in its middle would get the click. ${IF_MEANT} Else pass the ref of the right one (read_page with mode "interactive" lists them).`;
       return out;
     }
     out.note = `${labelIn(taken)} in it got the click.`;
@@ -3278,6 +3304,12 @@ export function cctetherPageLib() {
     return out;
   }
 
+  /**
+   * Those that take up room. (Ant Design names a list of no size, for screen readers, with a few of the options;
+   * the ones to be seen are elsewhere, and don't say what they are.)
+   */
+  const toBeSeen = (opts) => opts.filter((x) => [...x.getClientRects()].some((r) => r.width > 0 && r.height > 0));
+
   const optionLabel = (el) => norm(textOf(el)) || norm(el.getAttribute('aria-label') || '');
   const isOn = (el) => el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true';
 
@@ -3356,7 +3388,7 @@ export function cctetherPageLib() {
     const opts = [];
     for (const l of lists) optionsIn(l, opts);
     const multi = lists.some((l) => l.getAttribute('aria-multiselectable') === 'true');
-    return { named: lists[0] !== d, expanded: d.getAttribute('aria-expanded') === 'true', multi, opts };
+    return { named: lists[0] !== d, expanded: d.getAttribute('aria-expanded') === 'true', multi, opts: toBeSeen(opts) };
   }
 
   const optionInfo = (x) => ({
@@ -3435,7 +3467,8 @@ export function cctetherPageLib() {
   function visibleOptions(o) {
     const opts = [];
     for (const d of allDocs()) optionsIn(d.body || d.documentElement, opts);
-    return { total: opts.length, lines: opts.slice(0, o.limit || 30).map((x) => candidate(x, 0)) };
+    const seen = toBeSeen(opts);
+    return { total: seen.length, lines: seen.slice(0, o.limit || 30).map((x) => candidate(x, 0)) };
   }
 
   // ---- full capture of a scrolling element ------------------------------------------------------
@@ -3799,6 +3832,9 @@ export function cctetherPageLib() {
       return ERR('bad_args', `${label(el)} does not scroll vertically (its content fits). Screenshot it without full_page, or pass the element that scrolls.`);
     }
     if (!(el.clientWidth > 0 && el.clientHeight > 0)) return ERR('no_element', `${label(el)} has no visible area.`);
+    if (transformed(el)) {
+      return ERR('bad_args', `${label(el)} is shown scaled, zoomed or rotated (CSS): capturing all of what scrolls in it in one image isn't supported then. Scroll it with scroll (direction "down") and take more screenshots.`);
+    }
     // Its top edge must be on screen: rows above the viewport could never be captured. And enough of
     // it: with a few rows at the window's edge it would take a capture for each of those few. In the
     // middle, if it fits, where a bar that stays at the top of the page doesn't hide its first rows.

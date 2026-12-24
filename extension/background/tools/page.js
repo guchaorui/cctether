@@ -856,7 +856,8 @@ async function pageShot(ctx, args) {
     x0: clip.x, y0: clip.y, rx: clip.width / size.width, ry: clip.height / size.height, w: size.width, h: size.height,
   });
   // Is the control in it that a click at a point was refused for? From now on it may be meant.
-  const asked = s.cameUp?.shown ? null : s.cameUp;
+  // (By this session: what another one sees, this one doesn't know.)
+  const asked = s.cameUp && !s.cameUp.shown && s.cameUp.session === ctx.sessionId ? s.cameUp : null;
   const at = await s.lib('pictureTaken', [{ key: m.key, clip, asked }]).catch(() => null);
   if (at) Object.assign(asked, { shown: id, at });
   let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;

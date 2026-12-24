@@ -1357,5 +1357,13 @@ test('an element in a box that is shown bigger or smaller than it is laid out: t
     assert.ok(px.every((p) => like(p, [255, 0, 0])), `${selector}: ${js(px)}`);
     assert.doesNotMatch(text, /Not all of it/, selector);
   }
+  // Putting together what scrolls in one isn't supported.
+  const page = await pageOf(tab);
+  await page.evaluate("for (const id of ['big', 'zoomed']) { document.getElementById(id).style.height = '300px'; document.getElementById(id).parentNode.style.overflow = 'auto'; }");
+  for (const id of ['big', 'zoomed']) {
+    await page.evaluate(`document.getElementById('${id}').parentNode.id = 'box'`);
+    assert.match(await fails('screenshot', { tab, selector: '#box', full_page: true }, 'bad_args'), /^div#box is shown scaled, zoomed or rotated \(CSS\): .* Scroll it with scroll \(direction "down"\) and take more screenshots\.$/);
+    await page.evaluate("document.getElementById('box').id = ''");
+  }
   await closeTabs(tab);
 });

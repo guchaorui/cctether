@@ -626,6 +626,7 @@ test('what a field held is gone if clearing worked and typing did not: the answe
   assert.match(await fails('type', { selector: '#one', text: 'new', clear: true }, 'no_element'),
     /^Stopped before typing: the focus moved from textbox "One" to textbox "Two"\. .* What textbox "One" held before is gone: it had been cleared by then\.$/);
   assert.deepEqual(await inPage('[one.value, two.value]'), ['', '']);
+  await beforeReady('');
   assert.doesNotMatch(await fails('type', { selector: '#none', text: 'new', clear: true }, 'no_element'), /is gone|cleared by then/);
   // Taken away from cctether right then.
   await inPage("one.value = 'precious', wait = 9999");
