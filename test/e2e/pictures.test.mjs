@@ -842,20 +842,23 @@ test('a long picture leaves out only what floats over the content, and says so o
   await add('#root', `<div style="position: relative; height: 0; overflow: hidden"><div id="folded" style="position: absolute; top: 0; width: 100px; height: 100px; background: #123456">folded</div></div>
     <div id="corners" style="position: fixed; inset: 0; z-index: 8; pointer-events: none"><b id="left" style="position: absolute; left: 260px; top: 60px; width: 20px; height: 20px; background: #aa5500"></b><b id="right" style="position: absolute; right: 80px; bottom: 10px; width: 20px; height: 20px; background: #aa5500"></b></div>
     <div id="stubborn" style="position: fixed; left: 720px; bottom: 60px; opacity: 1 !important; z-index: 8"><i style="visibility: visible; display: block; width: 30px; height: 30px; background: #7700ff"></i></div>`);
+  // Something comes up in that box only while the content is scrolled.
+  await page.evaluate("root.addEventListener('scroll', () => { if (!corners.querySelector('p')) corners.insertAdjacentHTML('beforeend', '<p id=\"toast\" style=\"margin: 600px 0 0 860px; width: 20px; height: 20px; background: #00aaaa\"></p>'); }), 1");
   let r = await whole();
-  assert.match(r.text, /\nOnce: (?=.*b#left)(?=.*b#right)(?=.*div#stubborn).*\nLeft out: div#ribbon\n/);
+  assert.equal((await blocksOf(r.image.data, 0.87, [0, 170, 170])).length, 1, 'the toast');
+  assert.match(r.text, /\nOnce: (?=.*p#toast)(?=.*b#left)(?=.*b#right)(?=.*div#stubborn).*\nLeft out: div#ribbon\n/);
   assert.doesNotMatch(r.text, /folded|corners/);
   assert.equal((await blocksOf(r.image.data, 0.27, [170, 85, 0])).length, 1);
   assert.equal((await blocksOf(r.image.data, 0.91, [170, 85, 0])).length, 1);
   assert.equal((await blocksOf(r.image.data, 0.735, [119, 0, 255])).length, 1);
   // Hardly more than the window: what is only at the end doesn't wipe out the lower part of a side bar that is at the start.
-  await page.evaluate(`{ [...document.querySelectorAll('section')].slice(2).forEach((x) => x.remove()); document.querySelector('section').style.height = '300px'; nav.style.cssText = 'right: auto; width: 100px; height: auto; bottom: 0'; 1 }`);
+  await page.evaluate(`{ [...document.querySelectorAll('section')].slice(2).forEach((x) => x.remove()); document.querySelector('section').style.height = '300px'; nav.style.cssText = 'left: 650px; right: auto; width: 100px; height: auto; bottom: 0'; 1 }`);
   r = await whole();
-  const bar = await blocksOf(r.image.data, 0.02, [0, 0, 255]);
+  const bar = await blocksOf(r.image.data, 0.66, [0, 0, 255]);
   assert.equal(bar.length, 1);
   assert.equal((await blocksOf(r.image.data, 0.59, [255, 0, 0])).length, 1);
   const shown = await ui.evaluate(`(async () => { const im = await createImageBitmap(await (await fetch('data:image/png;base64,${r.image.data}')).blob()); const c = new OffscreenCanvas(im.width, im.height); const g = c.getContext('2d'); g.drawImage(im, 0, 0);
-    const d = g.getImageData(Math.round(0.02 * im.width), 0, 1, im.height).data; let n = 0; for (let y = 0; y < im.height; y++) if (d[y * 4] < 40 && d[y * 4 + 2] > 215) n++; return n / im.width * 1000; })()`);
+    const d = g.getImageData(Math.round(0.66 * im.width), 0, 1, im.height).data; let n = 0; for (let y = 0; y < im.height; y++) if (d[y * 4] < 40 && d[y * 4 + 2] > 215) n++; return n / im.width * 1000; })()`);
   assert.ok(Math.abs(shown - 700) < 8, `the side bar: ${shown} of 700 px`);
   // A component that shows the page's own content in a slot: that content is what scrolls.
   await page.evaluate(`{ document.body.innerHTML = '<style>x-box p { height: 300px; margin: 0; position: relative; background: #ddffdd } x-box h3 { position: sticky; top: 10px; height: 30px; margin: 0; background: #00aa00 } x-box p b { position: absolute; left: 500px; top: 100px; width: 60px; height: 60px; background: #ff0000 }</style><x-box>' + '<h3></h3><p><b></b></p>'.repeat(5) + '</x-box><div id="chat2" style="position: fixed; right: 10px; bottom: 10px; width: 40px; height: 40px; background: #ff00ff"></div>';
@@ -894,13 +897,22 @@ test('what was put aside for a long picture comes back, whatever becomes of the 
   // The next call, of a new session of the debugger, puts it back.
   assert.match((await ok('find', { tab, selector: '#cookie' })).text, /div#cookie/);
   assert.deepEqual([await gone(), await page.evaluate('root.scrollTop')], [0, 0]);
-  // The page opens a dialog when it is scrolled: everything is back as soon as that is closed.
-  await page.evaluate("root.scrollTop = 0, root.addEventListener('scroll', () => { if (root.scrollTop > 900 && !window.asked) { window.asked = true; alert('Sure?'); alert('Really?'); } }), 1");
-  assert.equal((await call('screenshot', { tab, selector: '#root', full_page: true })).code, 'dialog_open');
-  await ok('handle_dialog', { tab, accept: true });
-  await until(async () => /Really/.test((await call('find', { tab, selector: '#cookie' })).text), 'the second dialog');
-  await ok('handle_dialog', { tab, accept: true });
-  await until(async () => await gone() === 0 && await page.evaluate('root.scrollTop') === 0, 'everything to be back', 3000);
+  // The page opens a dialog when it is scrolled, or two: everything is back as soon as they are closed, before the
+  // next call looks at the page.
+  await page.evaluate("ask = 0, root.addEventListener('scroll', () => { while (root.scrollTop > 900 && ask-- > 0) alert('Sure?'); }), 1");
+  for (const dialogs of [1, 2]) {
+    await page.evaluate(`ask = ${dialogs}`);
+    assert.equal((await call('screenshot', { tab, selector: '#root', full_page: true })).code, 'dialog_open');
+    await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const lib = Object.getPrototypeOf(s).lib;
+      s.lib = async function (name, ...a) { if (name === 'scrollerRestore') await new Promise((r) => setTimeout(r, 500)); return lib.call(s, name, ...a); }; return true; })()`);
+    for (let i = 1; i <= dialogs; i++) {
+      if (i > 1) await until(async () => (await call('find', { tab, selector: '#cookie' })).code === 'dialog_open', 'the second dialog');
+      await ok('handle_dialog', { tab, accept: true });
+    }
+    await ok('find', { tab, selector: '#cookie' });
+    assert.deepEqual([await gone(), await page.evaluate('root.scrollTop')], [0, 0], `${dialogs}`);
+    await sw.evaluate(`delete self.cctether.existingSession(${tab}).lib`);
+  }
   await closeTabs(tab);
 });
 

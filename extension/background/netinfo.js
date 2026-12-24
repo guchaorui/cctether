@@ -21,7 +21,7 @@ const REDACTED = Symbol('redacted');
 
 const lowerAscii = (s) => String(s).replace(/[A-Z]/g, (c) => c.toLowerCase());
 const CONTROL = /[\u0000-\u001f\u007f]/g;
-const clipTo = (s, max) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+const clipTo = (s, max) => (s.length > max ? ownCopy(`${s.slice(0, max - 1)}…`) : s);
 /** Text safe to show on one line. */
 const tidy = (s, max) => clipTo(String(s ?? '').replace(CONTROL, '?'), max);
 const chars = (n) => `${n} character${n === 1 ? '' : 's'}`;
@@ -190,7 +190,7 @@ export function redactSetCookieLine(line) {
     else other++;
   }
   if (other) out.push(`+${other} other attribute${other === 1 ? '' : 's'}`);
-  return out.join('; ');
+  return ownCopy(out.join('; '));
 }
 
 /**
@@ -253,8 +253,13 @@ export const safeHeaders = (h) => (h?.[REDACTED] ? h : redactHeaders(h));
 /** The same text as a string of its own: a piece cut from a long string keeps all of that in memory. */
 export const ownCopy = (t) => JSON.parse(JSON.stringify(t));
 
-/** An address as kept: a long data: one, which is its whole content, as its start and its length. */
-export const shortUrl = (url) => (/^data:/i.test(url) && url.length > 300 ? ownCopy(`${url.slice(0, 200)}… (${url.length} characters)`) : url);
+const URL_MAX = 8000; // Chrome allows 2 MB, and 500 requests are kept
+
+/** An address as kept: a very long one, and a data: one, which is its whole content, as its start and its length. */
+export function shortUrl(url) {
+  const [max, start] = /^data:/i.test(url) ? [300, 200] : [URL_MAX + 100, URL_MAX];
+  return url.length > max ? ownCopy(`${url.slice(0, start)}… (${url.length} characters)`) : url;
+}
 
 /** A NUL, or many control characters: not text. (Some text has a few: SignalR ends its messages with one.) */
 const looksBinary = (t) => t.includes('\0') || (t.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0) > 1 + t.length / 10;

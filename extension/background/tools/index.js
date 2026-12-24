@@ -318,7 +318,9 @@ async function runPageTool(def, args, ctx) {
       if (def.gesture) s.gesture = true;
     }
     try {
-      const run = () => {
+      const run = async () => {
+        // A long picture that a dialog had cut short puts the page back as it was first (page.js).
+        if (s?.restoring && !s.dialog) await s.raceDialog(s.restoring);
         if (paused()) throw pausedError();
         // (A session begun after that knows nothing of it.)
         if (cameBackSince(tab.id, since)) throw detachedError(tab.id, 'left_group');

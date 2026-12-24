@@ -1067,6 +1067,7 @@ export function cctetherPageLib() {
    * or name matches. SVG: the texts drawn in it.
    */
   function textMatches(text, selector, docs = null) {
+    const LOOKED_AT = 5000; // elements that a selector finds, at most
     const needle = norm(text);
     if (!needle) return ERR('bad_args', '`text` is empty.');
     const low = needle.toLowerCase();
@@ -1077,13 +1078,13 @@ export function cctetherPageLib() {
       const had = found.get(el);
       if (had === undefined || tier < had) found.set(el, tier);
     };
+    let n = 0;
     if (selector != null) {
-      let n = 0;
       for (const d of docs || allDocs()) {
         const list = queryAll(d, selector);
         if (list.__error) return list;
         for (const el of list) {
-          if (++n > 5000) break;
+          if (++n > LOOKED_AT) break;
           if (!rendered(el)) continue;
           add(el, tierOf(norm(el.innerText || ''), needle, low));
           add(el, tierOf(norm(textOf(el)), needle, low));
@@ -1161,7 +1162,9 @@ export function cctetherPageLib() {
     const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
     const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
     if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;
-    return out.sort((a, b) => a.tier - b.tier || a.weak - b.weak);
+    out.sort((a, b) => a.tier - b.tier || a.weak - b.weak);
+    if (n > LOOKED_AT) out.cut = LOOKED_AT;
+    return out;
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
@@ -1264,9 +1267,22 @@ export function cctetherPageLib() {
     return ERR('no_element', `No visible element${scope} has the text ${want}. Check the page with read_page or screenshot, or use wait_for if it appears later.${blindNote()}`);
   }
 
+  const isField = (el) => el.localName === 'input' || el.localName === 'textarea';
+
+  /**
+   * Is it for a password: by its type, by what the browser is to fill in, or by being drawn as dots? Or was it so
+   * when cctether looked at it before? (A "show password" button makes an ordinary field of it.)
+   */
+  const secrets = new WeakSet();
+  function holdsPassword(el) {
+    if (/^password$/i.test(el.getAttribute('type') ?? '') || /\b(current|new)-password\b/i.test(el.getAttribute('autocomplete') ?? '')
+      || (isField(el) && !['', 'none'].includes(getComputedStyle(el).webkitTextSecurity ?? ''))) secrets.add(el);
+    return secrets.has(el);
+  }
+
   function valueText(el) {
-    if (el.localName === 'input' && el.type === 'password') return el.value ? `(${el.value.length} characters, hidden)` : '';
-    if ('value' in el && (el.localName === 'input' || el.localName === 'textarea')) return el.value;
+    if (isField(el) && holdsPassword(el)) return el.value ? `(${el.value.length} characters, hidden)` : '';
+    if (isField(el)) return el.value;
     const host = editingHost(el);
     if (host) return host.innerText;
     return null;
@@ -1299,7 +1315,7 @@ export function cctetherPageLib() {
       if (el.indeterminate) parts.push('mixed');
       else if (el.checked) parts.push('checked');
     } else if (tag === 'input' || tag === 'textarea') {
-      if (el.type === 'password') {
+      if (holdsPassword(el)) {
         if (el.value) parts.push(`value=(${el.value.length} characters, hidden)`);
       } else if (el.type !== 'button' && el.type !== 'submit' && el.type !== 'reset' && el.type !== 'image' && el.value) {
         parts.push(`value=${JSON.stringify(clip(el.value, 80))}`);
@@ -1322,7 +1338,7 @@ export function cctetherPageLib() {
     if (ex === 'true') parts.push('expanded');
     else if (ex === 'false') parts.push('collapsed');
     if (tag === 'details' || (tag === 'summary' && el.parentElement?.localName === 'details')) {
-      parts.push(el.parentElement?.open ? 'expanded' : 'collapsed');
+      parts.push((tag === 'details' ? el : el.parentElement).open ? 'expanded' : 'collapsed');
     }
     if (disabled(el) || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
     if (el.readOnly) parts.push('readonly');
@@ -1547,7 +1563,8 @@ export function cctetherPageLib() {
     let attrs = 0;
     // What a <template> holds stands beside the document, but is in its HTML.
     const everything = (from) => [...from].flatMap((e) => (e.localName === 'template' && e.content ? [e, ...everything(e.content.querySelectorAll('*'))] : [e]));
-    for (const e of everything([clone, ...clone.querySelectorAll('*')])) {
+    const real = everything([root, ...root.querySelectorAll('*')]); // the same ones in the page
+    for (const [i, e] of everything([clone, ...clone.querySelectorAll('*')]).entries()) {
       if ((e.localName === 'script' || e.localName === 'style') && e.textContent.length) {
         const n = e.textContent.length;
         e.textContent = `/* ${n} chars removed */`;
@@ -1555,10 +1572,11 @@ export function cctetherPageLib() {
       }
       // React and others copy what is typed into the value attribute, passwords too (also of a
       // component: <md-outlined-text-field type="password">).
-      if (/^password$/i.test(e.getAttribute('type') || '') && e.getAttribute('value')) {
+      if (e.getAttribute('value') && holdsPassword(real[i])) {
         const n = e.getAttribute('value').length;
         e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
       }
+      if (e.localName === 'textarea' && e.textContent && holdsPassword(real[i])) e.textContent = '[hidden by cctether]';
       for (const a of [...(e.attributes || [])]) {
         if (a.value.length > 300) {
           e.setAttribute(a.name, `${a.value.slice(0, 200)}…(${a.value.length} chars)`);
@@ -1583,6 +1601,7 @@ export function cctetherPageLib() {
       const ms = textMatches(o.text, o.selector);
       if (ms.__error) return ms;
       list = ms.map((m) => m.el);
+      list.cut = ms.cut;
       tiers = ms.map((m) => m.tier);
     } else {
       // The page first, then the frames cctether can reach.
@@ -1625,7 +1644,7 @@ export function cctetherPageLib() {
         contains: tiers ? tiers[i] === 2 : false,
       });
     }
-    return { count: list.length, exact: tiers ? tiers.filter((t) => t < 2).length : null, items, blind: blindNote() };
+    return { count: list.length, cut: list.cut ?? 0, exact: tiers ? tiers.filter((t) => t < 2).length : null, items, blind: blindNote() };
   }
 
   // ---- pointer targets -------------------------------------------------------------------------
@@ -2848,6 +2867,7 @@ export function cctetherPageLib() {
   function typingKind(a) {
     if (blindFocus(a)) return { kind: 'blind' };
     const code = codeEditor(a);
+    if (code && (a.readOnly || disabled(a))) return { kind: 'locked', why: 'belongs to a code editor that is read-only now' };
     if (code) return { kind: 'code', code };
     const type = a.localName === 'input' ? a.type : a.localName;
     if (Object.hasOwn(NO_TEXT, type) && 'value' in a) return { kind: 'locked', always: true, why: `takes no text: ${NO_TEXT[type]}` };
@@ -2878,13 +2898,6 @@ export function cctetherPageLib() {
   /** Nothing has the focus. (The body can be what is edited: many editors are such a page in a frame.) */
   const nowhere = (a) => !a || (isRootEl(a) && !a.isContentEditable);
 
-  /** Fields that hold a password: a page can show it by making the field a plain one, also while typing. */
-  const secrets = new WeakSet();
-  function holdsPassword(el) {
-    if (el.type === 'password' || /\b(current|new)-password\b/.test(el.getAttribute('autocomplete') ?? '')) secrets.add(el);
-    return secrets.has(el);
-  }
-
   /** Focus an element for typing. o.write: something is to be cleared or typed. */
   function focus(o) {
     const el = resolve(o);
@@ -2893,6 +2906,10 @@ export function cctetherPageLib() {
     // some pages keep a field read-only until then, against the browser's autofill.)
     const no = typingKind(el);
     if (o.write && no.always) return lockedError(el, no.why);
+    // Clicking a label, or something in it, is a click on its checkbox or button.
+    const its = no.kind === 'other' ? el.closest('label')?.control : null;
+    const itsNo = its && typingKind(its);
+    if (o.write && itsNo?.always) return lockedError(its, itsNo.why);
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
     if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
@@ -2978,7 +2995,7 @@ export function cctetherPageLib() {
     const nodes = [];
     const w = host.ownerDocument.createTreeWalker(host, 4 /* NodeFilter.SHOW_TEXT */);
     for (let n = w.nextNode(); n; n = w.nextNode()) if (SEEN_RE.test(n.data)) nodes.push(n);
-    const counts = (n) => n.parentElement.isContentEditable && n.parentElement.checkVisibility({ visibilityProperty: true });
+    const counts = ({ parentElement: p }) => p.isContentEditable && inRendering(p) && getComputedStyle(p).visibility === 'visible';
     const first = nodes.find(counts);
     if (!first) return null;
     const last = nodes.findLast(counts);
@@ -3056,6 +3073,9 @@ export function cctetherPageLib() {
     return { selected, len: /[^\n\u200b-\u200d\u2060\ufeff]/.test(shown) || /\n./s.test(shown) || t.host.querySelector(SOMETHING) ? 1 : 0 };
   }
 
+  /** What an editable area without any text held when all of it was selected. */
+  let drawings = [];
+
   /** How much a field holds. Half a number or date in it counts, too: its value is empty then, but it shows that. */
   const fieldLeft = (el) => el.value.length || (el.validity.badInput ? 1 : 0);
 
@@ -3080,6 +3100,8 @@ export function cctetherPageLib() {
     const sel = selectionAt(host);
     const ends = textEnds(host);
     if (!ends && (!sel?.rangeCount || sel.isCollapsed)) return { nothing: true };
+    // (Only pictures and the like. Editors have some of their own that can't be seen or edited.)
+    drawings = ends ? [] : [...host.querySelectorAll(SOMETHING)].filter((e) => e.parentElement.isContentEditable && !e.matches('[contenteditable=false]') && e.getBoundingClientRect().width > 2);
     const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
     const all = range && !range.collapsed && host.contains(range.startContainer) && host.contains(range.endContainer)
       && (!ends || (range.comparePoint(...ends.first) === 0 && range.comparePoint(...ends.last) === 0));
@@ -3091,7 +3113,7 @@ export function cctetherPageLib() {
     const t = ready(o);
     if (t.__error) return t;
     if (t.kind === 'field') return { left: fieldLeft(t.el) };
-    if (t.kind === 'rich') return { left: textEnds(t.host) ? 1 : 0 };
+    if (t.kind === 'rich') return { left: textEnds(t.host) || drawings.some((e) => t.host.contains(e)) ? 1 : 0 };
     // (One without lines was read before, from its EditContext or what it shows: nothing there now is an answer, too.)
     const lines = shownLines(t.code) ?? (t.code.line ? null : ['']);
     return { left: lines && lines.length === 1 && !SEEN_RE.test(lines[0].replace(/[¶¤·]/g, '')) ? 0 : 1 };
@@ -3265,7 +3287,7 @@ export function cctetherPageLib() {
     // Zero-width characters (MUI's placeholder for "nothing chosen") count as nothing here.
     const norm = (t) => String(t ?? '').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim();
     if (roleOf(el) === 'listbox') return optionsIn(el, []).filter(isOn).map(optionLabel).join(', ');
-    if (el.localName === 'input' || el.localName === 'textarea') return norm(el.value);
+    if (isField(el)) return norm(valueText(el));
     const isList = (n) => n.nodeType === 1 && (OPTION_ROLES.has(roleOf(n)) || ['listbox', 'menu', 'tree', 'dialog'].includes(roleOf(n)));
     if (!el.querySelector('[role]') || ![...el.querySelectorAll('[role]')].some(isList)) return norm(textOf(el));
     const text = (n) => {
@@ -3449,6 +3471,7 @@ export function cctetherPageLib() {
   // (a header that is an ordinary one until then, or a bar that comes up); fails: can't be put aside }
   const aside = new Map();
   let notAside = new WeakSet(); // stays in place too, but behind the content, or as no more than a pattern over it
+  const frameworks = new Map(); // those of them that draw nothing themselves -> own (liesOver): small things in them may lie over the content
   let asideFor = 0;
   const ASIDE = 'cctether: put aside for a picture'; // the id of these animations
 
@@ -3488,6 +3511,7 @@ export function cctetherPageLib() {
     for (const a of document.getAnimations()) if (a.id === ASIDE) a.cancel();
     aside.clear();
     notAside = new WeakSet();
+    frameworks.clear();
   }
 
   /** Is h put aside now, or in something that is? */
@@ -3509,8 +3533,12 @@ export function cctetherPageLib() {
       });
   }
   /** What draws something in el, the outermost of each. */
-  function* drawers(el) {
-    for (const k of flatKids(el)) if (k.nodeType === 1) { if (draws(k)) yield k; else yield* drawers(k); }
+  function* drawers(el, end) {
+    for (const k of flatKids(el)) {
+      if (performance.now() > end) return;
+      if (k.nodeType !== 1 || !inRendering(k)) continue;
+      if (draws(k)) yield k; else yield* drawers(k, end);
+    }
   }
 
   /** The part of `box` in which something of el or in it can be seen, or null. (Many a box of the size of the window has only a button in a corner.) */
@@ -3591,7 +3619,7 @@ export function cctetherPageLib() {
       if (!/sticky|fixed|absolute/.test(position)) continue;
       const known = aside.get(e);
       if (known || notAside.has(e)) {
-        if (known?.where !== 'flow') within = e;
+        if (known ? known.where !== 'flow' : !frameworks.has(e)) within = e;
         continue;
       }
       const own = e !== el && showsIn(el, e);
@@ -3623,16 +3651,20 @@ export function cctetherPageLib() {
       if (performance.now() > last) break;
       if (liesOver(f.e, el, f, floats, reached)) { add(f); continue; }
       notAside.add(f.e);
-      // A box over all of it that draws nothing itself: often it holds several small things.
-      if (draws(f.e)) continue;
+      if (!draws(f.e)) frameworks.set(f.e, f.own);
+    }
+    // A box over all of it that draws nothing itself: often it holds several small things, and new ones come up in it.
+    for (const [box, own] of frameworks) {
       let left = 30;
-      for (const e of drawers(f.e)) {
+      for (const e of drawers(box, last)) {
+        if (notAside.has(e) || [...aside.keys()].some((k) => showsIn(k, e))) continue;
         if (--left < 0 || performance.now() > last) break;
         const part = drawnPart(e, area, last);
-        if (part && liesOver(e, el, { own: f.own, part }, floats, reached)) add({ e, own: f.own, part });
+        if (!part) continue;
+        if (liesOver(e, el, { own, part }, floats, reached)) add({ e, own, part }); else notAside.add(e);
       }
     }
-    let foot = null;
+    const foot = [];
     const away = [];
     for (const [e, v] of aside) {
       v.showing = false;
@@ -3643,7 +3675,7 @@ export function cctetherPageLib() {
         v.anims = null;
         const part = drawnPart(e, area, performance.now() + 100);
         v.showing = !!part;
-        if (part && v.where === 'last') foot = around(foot, part);
+        if (part && v.where === 'last') foot.push(part);
       } else if (!v.anims) {
         away.push(e);
       }
@@ -3655,11 +3687,14 @@ export function cctetherPageLib() {
       v.fails = !v.anims;
       changed ||= !v.fails;
     }
-    if (foot) { // relative to the box, and with room for shadows
-      const c = meet({ left: foot.left - 24, top: foot.top - 24, right: foot.right + 24, bottom: foot.bottom + 24 }, area);
-      foot = { left: c.left - area.left, top: c.top - area.top, right: c.right - area.left, bottom: c.bottom - area.top };
-    }
-    return { changed, foot };
+    if (foot.length > 6) foot.splice(0, Infinity, foot.reduce(around)); // (each is a capture)
+    return {
+      changed,
+      foot: foot.map((f) => { // relative to the box, and with room for shadows
+        const c = meet({ left: f.left - 24, top: f.top - 24, right: f.right + 24, bottom: f.bottom + 24 }, area);
+        return { left: c.left - area.left, top: c.top - area.top, right: c.right - area.left, bottom: c.bottom - area.top };
+      }),
+    };
   }
 
   /**
@@ -3770,7 +3805,7 @@ export function cctetherPageLib() {
     const little = r.bottom > vh() + 1 && (fits || vh() - r.top < vh() / 2);
     let around = [];
     if (r.top < 0 || r.top >= vh() || r.left < 0 || r.left >= vw() || little) {
-      for (let p = parentOf(el); p; p = parentOf(p)) around.push({ el: p, was: [p.scrollLeft, p.scrollTop] });
+      for (let p = flatParent(el); p; p = flatParent(p)) around.push({ el: p, was: [p.scrollLeft, p.scrollTop] });
       try { el.scrollIntoView({ block: fits ? 'center' : 'start', inline: 'start', behavior: 'instant' }); } catch { el.scrollIntoView(true); }
       around = around.map((p) => ({ ...p, now: [p.el.scrollLeft, p.el.scrollTop] })).filter(({ was, now }) => was.join() !== now.join());
     }
@@ -3811,7 +3846,8 @@ export function cctetherPageLib() {
       const r = e.getBoundingClientRect();
       const [above, below] = [r.top - box.top, box.top + box.height - r.bottom];
       const y = above + el.scrollTop;
-      const kept = v.where === 'out' ? above <= band || below <= band : (above <= 1 || below <= 1) && r.height <= band;
+      const under = box.cut ? Infinity : below; // (then its lower part is not looked at)
+      const kept = v.where === 'out' ? above <= band || under <= band : (above <= 1 || under <= 1) && r.height <= band;
       if (Math.abs(y - (v.y ?? y)) > 2 && !kept) v.again = true;
       v.y = y;
     }

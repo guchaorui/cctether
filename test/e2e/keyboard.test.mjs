@@ -32,6 +32,7 @@ const PAGES = {
     <label>Seen <input id="rod" type="date" readonly value="2026-12-24"></label>
     <label>Colour <input id="col" type="color" value="#336699"></label> <label>Volume <input id="vol" type="range" value="80"></label>
     <label>News <input id="cb" type="checkbox" value="yes"></label> <button id="btn" value="v1" onclick="log.push('pressed')">Go</button>
+    <label id="for">Letter <input id="cb2" type="checkbox" value="yes"></label> <label id="for2" for="btn"><span id="word">Go on</span></label>
     <label id="lab">Inner <input id="inner" readonly value="keep"></label> <input id="until" aria-label="Until" readonly onfocus="setTimeout(() => { this.readOnly = false; })">
     <input id="turns" aria-label="Turns" onfocus="setTimeout(() => { this.type = 'date'; })"> <div id="late" contenteditable aria-label="Late" onkeydown="if (event.key === 'a') this.contentEditable = false">old</div>
     <script>const log = []; for (const t of ['focusin', 'input', 'change', 'click']) addEventListener(t, (e) => log.push(t + ':' + e.target.id));
@@ -51,11 +52,14 @@ const PAGES = {
     <div id="takes" contenteditable aria-label="Takes">cell text</div>
     <div id="moves" contenteditable aria-label="Moves">first</div>
     <div id="box" style="height:100px;overflow:auto;position:relative"><div style="height:9000px;position:absolute;width:1px"></div><iframe id="frame" srcdoc="<div contenteditable aria-label=Framed>old</div>"></iframe></div>
+    <div id="nobox" contenteditable aria-label="No box"><span style="display:contents">stays too</span></div>
+    <div id="fixed" contenteditable aria-label="Fixed"><img alt="" width="20" height="20" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
     <div id="pic" contenteditable aria-label="Pic"><img alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
     <script>
       const node = hint.firstChild;
       const placeholder = Object.assign(document.createElement('span'), { contentEditable: 'false', textContent: 'Write a comment', style: 'position:absolute;opacity:.4' });
       hint.addEventListener('input', () => { if (hint.textContent.replace('Write a comment', '')) placeholder.remove(); else hint.prepend(placeholder); });
+      for (const el of [nobox, fixed]) el.addEventListener('beforeinput', (e) => { if (e.inputType.startsWith('delete')) e.preventDefault(); });
       stubborn.addEventListener('beforeinput', (e) => { if (e.inputType.startsWith('delete')) e.preventDefault(); });
       let cells = 9; // what the page behind "Takes" does with the keys
       takes.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') { e.preventDefault(); takes.dataset.all = 1; } if (e.key === 'Backspace') { e.preventDefault(); cells = takes.dataset.all ? 0 : cells - 1; } });
@@ -132,6 +136,12 @@ const PAGES = {
       note.addEventListener('input', () => alert('Got it'));
       code.addEventListener('keydown', (e) => { if (e.key === 'Backspace') e.preventDefault(); });
       code.addEventListener('change', () => alert('Changed'));</script>`),
+  // Clearing the field moves the focus on, or takes the field away.
+  '/moves-on': page('Moves on', `<input id="one" aria-label="One" value="precious"> <input id="none" aria-label="None"> <input id="two" aria-label="Two">
+    <script>one.addEventListener('input', () => { if (!one.value) setTimeout(() => two.focus(), wait); }); let wait = 0; none.addEventListener('focus', () => setTimeout(() => two.focus(), 30));</script>`),
+  // A key leads to another page, which counts what still comes.
+  '/leaves': page('Leaves', `<input id="a" aria-label="Go" onkeydown="location.href = '/arrives'; for (const end = performance.now() + 20; performance.now() < end;) { /* busy */ }">`),
+  '/arrives': page('Arrives', `<script>let got = 0; addEventListener('keydown', () => { got++; });</script>`),
   '/slow': page('Slow', `
     <input id="a" aria-label="Slow"> <textarea id="b" aria-label="Slower"></textarea>
     <script>let presses = 0; const wait = (ms) => { for (const end = performance.now() + ms; performance.now() < end;) { /* busy */ } };
@@ -222,6 +232,12 @@ test('what can\'t be written is refused before anything is touched, however it g
     for (const clear of [true, false]) assert.match(await fails('type', { text: '20', clear }, 'no_element'), hint);
   }
   assert.match(await fails('type', { selector: '#lab', text: 'x', clear: true }, 'no_element'), /^textbox "Inner" is read-only/);
+  // A label, or something in it, of what a click would switch or press.
+  for (const [sel, hint] of [['#for', /^checkbox "Letter" takes no text/], ['#for2', /^button "Go.*" takes no text/], ['#word', /^button "Go.*" takes no text/]]) {
+    await inPage('log.length = 0');
+    assert.match(await fails('type', { selector: sel, text: 'x' }, 'no_element'), hint);
+    assert.deepEqual(await inPage('[cb2.checked, ...log]'), [false], sel);
+  }
   assert.equal(await inPage('values()'), was);
   // It can't be written any more once select-all was pressed: found out before Backspace.
   assert.match(await fails('type', { selector: '#late', text: 'new', clear: true }, 'no_element'), /^Stopped before clearing: (the focus moved from .*Late.* to nothing|.*Late.* is something else now than when it got the focus)\./);
@@ -272,8 +288,13 @@ test('an editable area is cleared by keys only, and never said to be empty when 
   assert.equal(await inPage('pic.querySelectorAll("img").length'), 0, 'a picture is something to clear');
 
   // One that deletes nothing keeps its text, and nothing is typed behind it.
-  assert.match(await fails('type', { selector: '#stubborn', text: 'new', clear: true }, 'no_element'), /^Could not clear textbox "Stubborn": it still shows text after select-all and Backspace, .* Nothing was typed\./);
+  assert.match(await fails('type', { selector: '#stubborn', text: 'new', clear: true }, 'no_element'), /^Could not clear textbox "Stubborn": it still shows something after select-all and Backspace, .* Nothing was typed\./);
   assert.equal(await inPage('stubborn.textContent'), 'stays');
+  // The same where the text is in something without a box of its own, or there is only a picture.
+  for (const [id, name] of [['nobox', 'No box'], ['fixed', 'Fixed']]) {
+    assert.match(await fails('type', { selector: `#${id}`, text: 'new', clear: true }, 'no_element'), new RegExp(`^Could not clear textbox "${name}": it still shows something`));
+  }
+  assert.deepEqual(await inPage('[nobox.textContent, fixed.innerText.trim(), fixed.children.length]'), ['stays too', '', 1]);
   // One whose page takes select-all for something else: Backspace would delete all of that.
   for (const args of [{ selector: '#takes' }, {}]) {
     assert.match(await fails('type', { ...args, text: 'new', clear: true }, 'no_element'), /^Could not clear textbox "Takes": the select-all keys did not select its text .* Nothing was deleted or typed\./);
@@ -379,9 +400,15 @@ test('a code editor is really emptied, whichever hidden input it has and however
 
     // Read-only, which nothing on the element tells: neither cleared nor typed, and it says so.
     await open(`/code-editor.html?${kind}&ro`);
-    assert.match(await fails('type', { selector: '.inputarea, .native-edit-context', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Editor content" .*: it still shows text .* it may be read-only\. Nothing was typed\./);
+    assert.match(await fails('type', { selector: '.inputarea, .native-edit-context', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Editor content" .*: it still shows something .* it may be read-only\. Nothing was typed\./);
     assert.deepEqual(await inPage('log.filter((l) => /typed|paste/.test(l))'), []);
     assert.match(await ok('type', { text: 'x' }), /^Sent 1 character to textbox "Editor content" .*, but the lines it shows are the same as before, so it may be read-only .* Take a screenshot\.$/);
+    // Its hidden input does tell (Ace, CodeMirror 5): then no key is pressed at all.
+    if (kind === 'ta') {
+      await inPage("document.querySelector('.inputarea').readOnly = true, log.length = 0");
+      assert.match(await fails('type', { selector: '#ed', text: 'x', clear: true }, 'no_element'), /belongs to a code editor that is read-only now\. Nothing was cleared or typed\.$/);
+      assert.deepEqual(await inPage('log.filter((l) => /key|typed|paste/.test(l))'), []);
+    }
     await ok('close_tab', { tab });
   }
 });
@@ -505,6 +532,15 @@ test('typing into a terminal stops when the focus moves, the page changes, a dia
   await ok('handle_dialog', { accept: true });
   assert.equal(await inPage('got.length'), 151);
 
+  // Something comes up while cctether makes sure that the tab is still shared, right before the keys: none is sent.
+  await open('/terminal.html');
+  await ok('click', { selector: '#t' });
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const input = s.input;
+    s.input = function (...a) { s.input = input; s.scopeCheck = new Promise((r) => setTimeout(r, 300)).then(() => { s.scopeCheck = null; s.dialog = { type: 'alert', message: 'Hm' }; }); return input.apply(s, a); }; return true; })()`);
+  assert.match(await fails('type', { text }, 'dialog_open'), /^(?!.*(150|100) of 301)/);
+  await sw.evaluate(`self.cctether.existingSession(${tab}).dialog = null, true`);
+  assert.equal(await inPage('got.length'), 0);
+
   // 28 s after a call reached the extension nothing more is sent: here that is in three seconds, and
   // a key takes 10 ms. (Or, on a busy computer, a batch isn't answered in the time left.)
   await open('/terminal.html?slow=10');
@@ -538,9 +574,18 @@ test('no answer ever shows what a password field holds', async () => {
     }
   }
   said.push(await ok('press_key', { key: 'Tab' }));
-  assert.equal(said.length, 31);
+  // Also when the page shows it: a button made an ordinary field of it, or it never was another. Read in every way.
+  await open('/password');
+  await inPage(`document.body.insertAdjacentHTML('beforeend', '<input id="dots" style="-webkit-text-security: disc" value="hunter2-dots"><input id="big" autocomplete="Current-Password" value="hunter2-big"><textarea id="combo" role="combobox" autocomplete="new-password">hunter2-combo</textarea>'), 1`);
+  const looks = [['read_page', { mode: 'interactive' }], ['find', { selector: 'input, textarea' }], ['read_page', { mode: 'html', selector: 'input:not([type=password])' }], ['read_page', { mode: 'html' }]];
+  await ok('read_page', { mode: 'interactive' });
+  await inPage(`document.querySelectorAll('[type=password]').forEach((e) => { e.type = 'text'; e.setAttribute('value', e.value); }), 1`);
+  for (const [tool, args] of looks) said.push(await ok(tool, args));
+  assert.match(said.at(-3), /value="\(12 characters, hidden\)"/);
+  said.push((await call('select_option', { selector: '#combo', value: 'x' })).text);
+  assert.equal(said.length, 36);
   assert.match(said[0], /^Typed 1 character into textbox "Old"\.$/);
-  for (const t of said) assert.doesNotMatch(t, /hunter2/);
+  for (const t of said) assert.doesNotMatch(t, /hunter2(?!-again'")/); // (that is the page's own code)
 });
 
 // ---- time ---------------------------------------------------------------------------------------------------
@@ -556,6 +601,36 @@ test('press_key stops pressing in time, and says how often it pressed', async ()
   assert.equal(await inPage('presses'), n);
   assert.equal(await ok('press_key', { key: 'ArrowDown', repeat: 3 }), 'Pressed ArrowDown 3 times. Focus is on textbox "Slow".');
   assert.equal(await ok('press_key', { key: 'ArrowDown' }), 'Pressed ArrowDown. Focus is on textbox "Slow".');
+});
+
+test('press_key doesn’t go on in the page that a key has led to', async () => {
+  await open('/leaves');
+  await ok('click', { selector: '#a' });
+  const t = await ok('press_key', { key: 'ArrowDown', repeat: 50 });
+  const n = Number(t.match(/^Pressed ArrowDown (\d+) times?, not 50: then the page went to another one, which the rest was not meant for\. .*\/arrives/)?.[1]);
+  assert.ok(n < 50, t);
+  await sleep(300);
+  // (One can be on its way when the page changes.)
+  assert.ok(await inPage('got') <= 1, `${await inPage('got')} keys in the other page`);
+});
+
+test('what a field held is gone if clearing worked and typing did not: the answer says so, and only then', async () => {
+  await open('/moves-on');
+  assert.match(await fails('type', { selector: '#one', text: 'new', clear: true }, 'no_element'),
+    /^Stopped while clearing: the focus moved from textbox "One" to textbox "Two"\. .* Backspace had been pressed with everything in textbox "One" selected, so what it held is most likely gone\.$/);
+  // Right between the two: cctether has seen that it is empty.
+  const beforeReady = (code) => sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const lib = s.lib;
+    s.lib = async function (name, ...a) { if (name === 'checkReady') { s.lib = lib; ${code}; await new Promise((r) => setTimeout(r, 500)); } return lib.call(s, name, ...a); }; return true; })()`);
+  await inPage("one.value = 'precious', wait = 400");
+  await beforeReady('');
+  assert.match(await fails('type', { selector: '#one', text: 'new', clear: true }, 'no_element'),
+    /^Stopped before typing: the focus moved from textbox "One" to textbox "Two"\. .* What textbox "One" held before is gone: it had been cleared by then\.$/);
+  assert.deepEqual(await inPage('[one.value, two.value]'), ['', '']);
+  assert.doesNotMatch(await fails('type', { selector: '#none', text: 'new', clear: true }, 'no_element'), /is gone|cleared by then/);
+  // Taken away from cctether right then.
+  await inPage("one.value = 'precious', wait = 9999");
+  await beforeReady(`chrome.tabs.ungroup(${tab})`);
+  assert.match(await fails('type', { selector: '#one', text: 'new', clear: true }, 'not_shared'), /What textbox "One" held before is gone: it had been cleared by then\. The new text may have gone in, or some of it\./);
 });
 
 test('text that the page takes long to take in: it may still arrive, so read the field first', async () => {

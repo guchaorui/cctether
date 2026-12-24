@@ -775,7 +775,7 @@ async function pressKeys({ tab, s, deadline }, args) {
   let done = 0;
   try {
     while (done < repeat) {
-      if (done && Date.now() > deadline - KEYS_REST_MS) break;
+      if (done && (w.st.committed || Date.now() > deadline - KEYS_REST_MS)) break;
       const r = await s.input(deadline, comboEvents(combo));
       if (!r.cut) done++;
       if (r.dialog) {
@@ -784,8 +784,8 @@ async function pressKeys({ tab, s, deadline }, args) {
         return { content: [text([...lines, dialogNote(tab.id, r.dialog)].join(' '))] };
       }
     }
-    const lines = [done < repeat
-      ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: the page answers so slowly that the time for this call ran out. Look at the page before you press it again.`
+    const lines = [done < repeat && w.st.committed ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: then the page went to another one, which the rest was not meant for.`
+      : done < repeat ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: the page answers so slowly that the time for this call ran out. Look at the page before you press it again.`
       : `Pressed ${args.key}${repeat > 1 ? ` ${repeat} times` : ''}.`];
     const note = await settle(s, w, tab.id, before.url, { startMs: 250, ...settleFrom(before, deadline) });
     if (note) lines.push(note);
@@ -909,6 +909,7 @@ async function typeInto(t, args) {
     return { content: [text(lines.join(' '))] };
   };
   let cleared = ''; // what the result says about it
+  let emptied = false;
   if (args.clear && kind !== 'date') {
     const c = await clearFocused(t);
     if (c.dialog) {
@@ -916,8 +917,11 @@ async function typeInto(t, args) {
       return answer(c.dialog);
     }
     cleared = ` (${c.cleared})`;
+    emptied = c.emptied;
   }
-  const p = await putText({ ...t, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args, cleared);
+  const p = await putText({ ...t, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args).catch((e) => {
+    throw emptied ? withLoss(e, `What ${desc} held before is gone: it had been cleared by then.`, ' The new text may have gone in, or some of it.') : e;
+  });
   lines.push(...p.lines);
   if (p.dialog) {
     if (args.submit) lines.push('Enter was not pressed.');
@@ -949,9 +953,16 @@ async function typeInto(t, args) {
   }
 }
 
+/** An error that also tells what is gone. more: only if the call was cut short (tools/index.js words that anew, and keeps e.account). */
+function withLoss(e, gone, more = '') {
+  e.message += ` ${gone}`;
+  e.account = gone + more;
+  return e;
+}
+
 /**
- * Empty what has the focus. Returns { cleared } (what to say about it), or { dialog, did } if the
- * page opened a dialog meanwhile. Throws, with nothing typed, if text is left.
+ * Empty what has the focus. Returns { cleared, emptied } (what to say about it; whether it held anything), or
+ * { dialog, did } if the page opened a dialog meanwhile. Throws, with nothing typed, if text is left.
  */
 async function clearFocused(t) {
   const { s, deadline, desc, kind, pin } = t;
@@ -978,21 +989,25 @@ async function clearFocused(t) {
   if ((await lastLook(t, 'clearReady', o)).nothing) return empty;
   const r = await press(t, 'Backspace', nothing);
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
-  const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
+  const left = async () => {
+    try { return (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left; } catch (e) {
+      throw withLoss(e, `Backspace had been pressed with everything in ${desc} selected, so what it held is most likely gone.`);
+    }
+  };
   if (kind === 'field') {
-    if (!(await left())) return { cleared: `after clearing it${unseen}` };
+    if (!(await left())) return { cleared: `after clearing it${unseen}`, emptied: true };
     inTime(deadline, late(`Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.'));
     const f = await change(s, 'forceClear', { ...o, when: 'while clearing' });
     if (f.dialog) return { dialog: f.dialog, did: `Emptied ${desc}. Look at it once the dialog is closed: the page may have put something back.` };
-    return { cleared: `after clearing it${f.value.left ? ', but the page put something back' : ''}${unseen}` };
+    return { cleared: `after clearing it${f.value.left ? ', but the page put something back' : ''}${unseen}`, emptied: true };
   }
   for (const until = Date.now() + SHOWN_MS; ;) {
-    if (!(await left())) return { cleared: 'after clearing it' };
+    if (!(await left())) return { cleared: 'after clearing it', emptied: true };
     if (Date.now() > until) {
       if (kind === 'code' && !(await isDrawn(t))) {
         throw new ToolError('no_element', `Pressed the select-all keys and Backspace in ${desc}, but the page is not being drawn, so cctether can't see whether it is empty now. Nothing was typed. Take a screenshot.`);
       }
-      throw new ToolError('no_element', `Could not clear ${desc}: it still shows text after select-all and Backspace, so it may be read-only. Nothing was typed. Take a screenshot to see what it holds now.`);
+      throw new ToolError('no_element', `Could not clear ${desc}: it still shows something after select-all and Backspace, so it may be read-only. Nothing was typed. Take a screenshot to see what it holds now.`);
     }
     await s.sleep(50);
   }
@@ -1002,10 +1017,10 @@ async function clearFocused(t) {
  * Put the text in, in the way that is right for what has the focus. Returns { lines } (what to say
  * about it) and, if the page opened one meanwhile, { dialog }.
  */
-async function putText(t, args, cleared) {
+async function putText(t, args) {
   const { s, deadline, desc, kind, pin, size, to } = t;
-  const o = { pin, kind, when: cleared ? 'after clearing, before typing' : 'before typing' };
-  const nothing = late(`${cleared ? 'It was cleared, but n' : 'N'}othing was typed`);
+  const o = { pin, kind, when: 'before typing' };
+  const nothing = late('Nothing was typed');
   if (kind === 'terminal') return pressText(t);
   if (kind === 'date' && (args.text || args.clear)) {
     inTime(deadline, nothing);
@@ -1049,7 +1064,7 @@ async function insertText({ s, deadline, desc }, value, tooLate) {
  * a paste as it is.
  */
 async function putCode(t, value, o, tooLate, asPaste) {
-  const { s, deadline, pin, size, to } = t;
+  const { s, deadline, desc, pin, size, to } = t;
   await s.lib('drawn'); // so that what changes from here on is the text's doing
   inTime(deadline, tooLate);
   let pasted = false;
@@ -1079,7 +1094,7 @@ async function putCode(t, value, o, tooLate, asPaste) {
     return { lines: [pasted ? `Pasted ${size} (${plural(rows.length, 'line')}) into ${to} as one block${now.last ? '; it shows the last line' : ''}.` : `Typed ${size} into ${to}.${note}`] };
   }
   const same = 'but the lines it shows are the same as before, so it may be read-only';
-  if (pasted) throw new ToolError('no_element', `Handed ${size} to ${to} as one paste, ${same}. Take a screenshot before you try again.`);
+  if (pasted) throw new ToolError('no_element', `Handed ${size} to ${desc} as one paste, ${same}. Take a screenshot before you try again.`);
   return { lines: [`Sent ${size} to ${to}, ${same} (or the text only went over a bracket the editor had added). Take a screenshot.${note}`] };
 }
 
@@ -1120,10 +1135,8 @@ async function pressText(t) {
         const def = TERMINAL_KEYS[c] ?? { key: c, code: '', keyCode: 0, text: c };
         return [keyEvent(def.text ? 'keyDown' : 'rawKeyDown', def, 0, { txt: def.text }), keyEvent('keyUp', def, 0)];
       });
-      const before = sent;
-      if (!s.closed && !s.dialog) { batch = part.length; sent += batch; }
-      const tooLate = () => { sent = before; return late('Stopped typing', '')(); }; // (then nothing of this batch goes out)
-      const r = await s.input(deadline, events, { together: true, late: tooLate });
+      const begins = () => { batch = part.length; sent += batch; };
+      const r = await s.input(deadline, events, { together: true, late: late('Stopped typing', ''), begins });
       if (r.dialog) return { dialog: r.dialog, lines: [`Typing into ${desc} stopped: ${soFar()}. Look at the terminal before you send the rest.`] };
     }
     if (total) await check();
@@ -1278,6 +1291,8 @@ export async function selectOption(ctx, args) {
 const OPEN_WAIT_MS = 2000;
 const SETTLE_MAX_MS = 1000;
 const norm = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+/** What the page's shownValue() leaves out. */
+const ZERO_WIDTH = /[\u200b-\u200d\ufeff]/g;
 
 const optionLine = (o) => `[${o.ref}] option ${JSON.stringify(o.label)}${o.value != null && o.value !== o.label ? ` value=${JSON.stringify(o.value)}` : ''}${o.selected ? ' selected' : ''}${o.disabled ? ' disabled' : ''}`;
 
@@ -1378,7 +1393,7 @@ async function pickCustom(ctx, t, value) {
     const until = Date.now() + 1000;
     for (;;) {
       try { now = await s.lib('ddShown', [{ ref: t.ref, doc: t.doc }], { timeoutMs: 2000 }); } catch { now = null; }
-      const done = !now || now.gone || (norm(now.shown).toLowerCase().includes(o.label.toLowerCase()) && (m.multi || (!now.expanded && !now.covered)));
+      const done = !now || now.gone || (norm(now.shown).toLowerCase().includes(norm(o.label.replace(ZERO_WIDTH, '')).toLowerCase()) && (m.multi || (!now.expanded && !now.covered)));
       if (done || Date.now() >= until) break;
       await sleep(80);
     }

@@ -714,6 +714,17 @@ test('screenshot and scroll get the thing they were told in a part that is drawn
 
 // ---- finding by text ---------------------------------------------------------------------------
 
+test('find says when it has not looked at everything, and a <details> says whether it is open itself', async () => {
+  const tab = await open(page(`<details id="d" open tabindex="0"><summary>More</summary><p>inside</p></details><details id="e" tabindex="0"><summary>Less</summary></details>
+    <div id="many">${'<i>x</i>'.repeat(5001)}<i>needle</i></div>`));
+  assert.match(await ok('find', { tab, selector: 'i', text: 'needle' }), /^Among the first 5000 elements that the selector finds, none is visible and has .*needle.*\. There are more: use a narrower selector\.$/);
+  assert.match(await ok('find', { tab, selector: 'i', text: 'x' }), /^5000 elements match .* Only the first 5000 elements that the selector finds were looked at/);
+  assert.match(await ok('find', { tab, selector: '#many i:last-child', text: 'needle' }), /^1 element matches|^1 element match/);
+  const list = await ok('read_page', { tab, mode: 'interactive' });
+  assert.match(list, /focusable "More inside" expanded\n.*summary "More" expanded\n.*"Less" collapsed/);
+  await close(tab);
+});
+
 test('text in a long block is found; text spread over a long section still is not', async () => {
   const log = Array.from({ length: 80 }, (_, i) => `2026-12-23 10:00 INFO request ${i} handled in ${i * 3} ms`).join('\n');
   const rows = Array.from({ length: 200 }, (_, i) => `<p>Row number ${i} of the table</p>`).join('');

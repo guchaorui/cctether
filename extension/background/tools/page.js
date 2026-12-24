@@ -294,14 +294,17 @@ export async function find({ s }, args) {
     : q(args.selector, 200);
   if (!r.count) {
     if (await s.lib('isPdf')) return { content: [text(`Found nothing for ${what}. ${PDF_NOTE}`)] };
-    return { content: [text((args.text != null ? `No visible element has ${what}.` : `No elements match ${what}.`) + (r.blind || ''))] };
+    const none = r.cut ? `Among the first ${r.cut} elements that the selector finds, none is visible and has ${what}. There are more: use a narrower selector.`
+      : args.text != null ? `No visible element has ${what}.` : `No elements match ${what}.`;
+    return { content: [text(none + (r.blind || ''))] };
   }
   const lines = r.items.map((it) => {
     const [x, y, w, h] = it.rect;
     return `[${it.ref}] ${it.tag}${it.attrs.length ? ` ${it.attrs.join(' ')}` : ''}${it.text ? ` ${JSON.stringify(it.text)}` : ''} at (${x}, ${y}) ${w}×${h}, ${it.vis}${it.contains ? ' (contains it)' : ''}${it.frame}`;
   });
   const exact = r.exact != null ? `, ${r.exact} with exactly that text or name, listed first` : '';
-  const head = `${r.count} element${r.count === 1 ? '' : 's'} match ${what}${exact}${r.count > r.items.length ? ` (showing the first ${r.items.length})` : ''}.`;
+  const head = `${r.count} element${r.count === 1 ? '' : 's'} match ${what}${exact}${r.count > r.items.length ? ` (showing the first ${r.items.length})` : ''}.`
+    + (r.cut ? ` Only the first ${r.cut} elements that the selector finds were looked at: use a narrower one if it isn't here.` : '');
   return {
     content: [text(`${head}\n${untrusted(lines.join('\n'))}\nPositions are viewport CSS pixels (x, y, width×height), also for elements in frames. Pass a [number] as \`ref\` to other tools.`)],
   };
@@ -1021,7 +1024,10 @@ async function scrollerShot(ctx, args) {
       if (to > from) {
         await put(0, from, box.width, to);
         // What is only shown at the end may begin higher up, in rows that have been taken without it.
-        if (st.foot && t + st.foot.top < from) await put(st.foot.left, t + st.foot.top, st.foot.right, from);
+        for (const f of st.foot) {
+          const [top, bottom] = [Math.max(bandTop, t + f.top), Math.min(from, t + f.bottom)];
+          if (bottom - top >= 1 && f.right - f.left >= 1) await put(f.left, top, f.right, bottom);
+        }
         st.showing.forEach((d) => once.add(d));
         covered = to;
       }
@@ -1084,9 +1090,9 @@ async function scrollerShot(ctx, args) {
     const back = () => s.lib('scrollerRestore', [info.n], { retry: false }).catch(() => {});
     if (!s.dialog && !s.closed) await back();
     if (s.dialog) {
-      (async () => {
+      s.restoring = (async () => { // (the next call waits for it: tools/index.js)
         while (s.dialog && await s.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1)) await back();
-      })();
+      })().finally(() => { s.restoring = null; });
     }
   }
 }

@@ -256,6 +256,8 @@ class TabSession {
     this.passedOn = null;
     this.worldCtx = null;
     this.worldIsNew = false;
+    /** While a dialog is open or was just closed: what puts the page back as it was before a long picture (tools/page.js). */
+    this.restoring = null;
     this.worldPromise = null;
     this.listeners = new Set();
     this.pending = new Set();
@@ -392,11 +394,13 @@ class TabSession {
    * With a dialog the call hears of it at once: { dialog, cut }. What is down is let go of when that
    * is closed; until then it is no other call's turn (inTurn). cut: something was still to be pressed.
    * maxMs: how long the page may take for one event. together: send all without waiting for that.
+   * begins(): called right before the first is sent.
    */
-  async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false } = {}) {
+  async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false, begins } = {}) {
     while (this.scopeCheck) await this.scopeCheck; // send() would wait for it, after what is checked here
     if (this.dialog) throw dialogError(this.tabId, this.dialog);
     if (Date.now() > deadline) throw late();
+    if (!this.closed) begins?.();
     const how = { cut: false };
     const all = this.sendInput(deadline, events, maxMs, together, how);
     this.inputRest = all.catch(() => {});
