@@ -33,6 +33,9 @@ const PAGES = {
     <div style="height:3000px"></div>
     <script>let clicks = 0; const log = []; addEventListener('focusin', (e) => log.push(e.target.id));</script>`,
   // Asks before it is left once something was typed.
+  '/drag': `<!doctype html><title>Drag</title><body style="margin:20px"><script>
+      window.log = []; for (const t of ['mousedown', 'dragstart', 'dragleave', 'drop', 'dragend', 'mouseup']) addEventListener(t, (e) => log.push(t + ' ' + e.target.id));
+    </script><p id="card" draggable="true">Card</p><p id="plain" style="user-select:none">Plain</p><p id="there" style="margin-top:200px">There</p><button id="b">Button</button>`,
   '/unsaved': `<!doctype html><title>Unsaved</title><input id="a">
     <script>addEventListener('beforeunload', (e) => { if (document.getElementById('a').value) e.preventDefault(); });</script>`,
   '/plain': '<!doctype html><title>Plain</title><p>Nothing here</p>',
@@ -1560,6 +1563,31 @@ test('"Cancel" on Chrome\'s debugging bar pauses, which stops every call', async
   assert.match(await fails('find', { tab: a, selector: '#go' }, S(14), 'paused'), /^The user stopped cctether by clicking "Cancel"/);
   await setPaused(false);
   await ok('find', { tab: a, selector: '#go' }, S(14));
+});
+
+test('a drag that the user stopped half way: from the first call afterwards on the mouse works again in the page', async () => {
+  for (const how of ['pause', 'leave']) {
+    for (const what of ['card', 'plain']) {
+      const tab = await newTab(`/drag?${how}-${what}`, { active: true });
+      const page = await pageOf(tab);
+      const running = call('drag', { tab, from: { selector: `#${what}` }, to: { selector: '#there' }, steps: 100 });
+      const begun = what === 'card' ? 'dragstart card' : 'mousedown plain';
+      await until(() => page.evaluate(`log.includes('${begun}')`), 'the drag to begin');
+      await (how === 'pause' ? setPaused(true) : leaveGroup(tab));
+      assert.match((await running).text, /[Tt]he mouse button was not released \(no more input was sent to the page\)/);
+      await sleep(300);
+      // Nothing is sent while the tab is the user's.
+      assert.deepEqual(await page.evaluate('log.splice(0)'), what === 'card' ? ['mousedown card', 'dragstart card'] : ['mousedown plain']);
+      await (how === 'pause' ? setPaused(false) : share(tab));
+      const r = await call('read_page', { tab });
+      assert.equal(r.code, null, r.text);
+      assert.deepEqual(await page.evaluate('log.splice(0)'), what === 'card' ? ['dragend card'] : []);
+      const c = await call('click', { tab, selector: '#b' });
+      assert.equal(c.code, null, c.text);
+      assert.deepEqual(await page.evaluate('log.splice(0)'), ['mousedown b', 'mouseup b']);
+      await ui.evaluate(`chrome.tabs.remove(${tab}).then(() => 1)`);
+    }
+  }
 });
 
 test('a page that has crashed: every call says so at once, and loading it again brings it back', async () => {

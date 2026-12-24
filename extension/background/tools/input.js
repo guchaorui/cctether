@@ -361,7 +361,7 @@ async function clickNow(ctx, args) {
       if (r.cut) lines.push(`A dialog came before all ${clickCount} clicks were made, and the rest was not sent.`);
       lines.push(dialogNote(tab.id, r.dialog));
     } else {
-      if (r.cut) lines.push(`The page went to another one before all ${clickCount} clicks were made, and the rest was not sent.`);
+      if (r.cut) lines.push(`The page was on its way to another address before all ${clickCount} clicks were made, and the rest was not sent.`);
       const note = await settle(s, w, tab.id, before.url, { newTabs, ...settleFrom(before, deadline) });
       if (note) lines.push(note);
       else if (p.off && !p.covered) lines.push('It is disabled, so the page probably ignored the click.');
@@ -506,6 +506,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
         return { content: [text(lines.join(' '))] };
       }
       pressed = true;
+      s.dragAt = a;
       at = a;
       await input({ type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
       if (args.hold_ms) await pause(args.hold_ms);
@@ -521,6 +522,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
       stop ??= await halt();
       if (!stop) {
         released = 'sent';
+        s.dragAt = null;
         const r = await input({ type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
         if (r.dialog) stop = `${describeDialog(dialog)} opened as it was released`;
         else released = 'yes';
@@ -575,6 +577,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
       } else {
         const ok = await s.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, modifiers, button: 'left', buttons: 0, clickCount: 1 }, { timeoutMs: left() })
           .then(() => true, () => false);
+        if (ok) s.dragAt = null;
         note = ok ? `any HTML drag was cancelled and the mouse button released at (${r0(at.x)}, ${r0(at.y)})` : 'releasing the mouse button failed or was not answered: it may still be held';
       }
       e.account = `The drag stopped after ${done} of ${steps} steps; ${note}. Check the page.`; // kept if tools/index.js words the rest anew

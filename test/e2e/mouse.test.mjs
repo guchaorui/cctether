@@ -171,6 +171,10 @@ PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="
 PAGES['/go'] = page('Go', `<div id="where" role="combobox" tabindex="0" aria-haspopup="listbox" aria-expanded="true" aria-controls="places" aria-label="Go to">Here</div>
   <div id="places" role="listbox"><div role="option">Here</div><div role="option" onclick="location.href = '/never'">There</div></div>`);
 
+// A link, and what lies at the same place in the page that it goes to.
+PAGES['/twice'] = page('Twice', '<a id="next" href="/there">Next page</a>', 'body { margin: 0 } a { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
+PAGES['/there'] = page('There', '<button id="del">Delete</button><a id="here" href="#del">Here</a><script>window.pressed = 0; addEventListener("mousedown", () => pressed++);</script>', 'body { margin: 0 } button { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
+
 before(async () => {
   server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
@@ -405,13 +409,13 @@ test('the second click of a double click, or the key of a combination, does not 
   await open('/still');
   await never("p.type === 'mouseReleased'");
   const t = await ok('click', { x: 100, y: 100, click_count: 2 });
-  assert.match(t, /^Began to double-click at \(100, 100\), on .*\. The page went to another one before all 2 clicks were made, and the rest was not sent\. The page navigated to \S+\/buy \(HTTP 200\): "Shop"\.$/);
+  assert.match(t, /^Began to double-click at \(100, 100\), on .*\. The page was on its way to another address before all 2 clicks were made, and the rest was not sent\. The page navigated to \S+\/buy \(HTTP 200\): "Shop"\.$/);
   assert.deepEqual(await got(), []);
   await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
   await open('/still');
   await inPage('document.body.tabIndex = 0, document.body.focus(), 1');
   await never("p.type === 'rawKeyDown'");
-  assert.match(await fails('press_key', { key: 'Control+Enter' }, 'navigated'), /^The page went to another one before all of it was sent, and the rest was not sent\./);
+  assert.match(await fails('press_key', { key: 'Control+Enter' }, 'navigated'), /^The page was on its way to another one before all of it was sent, and the rest was not sent\./);
   assert.deepEqual(await got(), []);
 });
 
@@ -721,6 +725,18 @@ test('what gets out of the scrolling box that it is in by its position is clicke
       assert.deepEqual(await its(`[log.splice(0).join(), ${position}]`), [id, [40, 50, 0]], `${path} ${id}`);
     }
     await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
+test('a double or triple click on a link does not go on in the page that the link leads to', async () => {
+  for (const [n, name] of [[2, 'double'], [3, 'triple'], [3, 'triple'], [3, 'triple']]) {
+    await open('/twice');
+    const t = await ok('click', { selector: '#next', click_count: n });
+    assert.match(t, new RegExp(`^Began to ${name}-click link "Next page" at \\(200, 130\\)\\. The page was on its way to another address before all ${n} clicks were made, and the rest was not sent\\. The page navigated to \\S+/there `));
+    assert.deepEqual(await inPage('pressed'), 0);
+    // A link to a place in the same page is clicked as often as asked.
+    assert.match(await ok('click', { selector: '#here', click_count: n }), n === 2 ? /^Double-clicked link "Here"/ : /^Triple-clicked link "Here"/);
+    assert.equal(await inPage('pressed'), n);
   }
 });
 

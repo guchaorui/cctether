@@ -39,6 +39,13 @@ export const PICTURE_LOST_MS = 1000;
 /** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
 const POST_DATA_KEEP = 20000;
 
+/**
+ * Tabs taken away in the middle of a drag → where the mouse was. In a page that had made an HTML
+ * drag of it, Chrome gives the mouse to nobody any more, not to the user either, until that is
+ * ended (attach) or the page is loaded anew. Not at once: nothing is sent to a tab taken away.
+ * @type {Map<number, { x: number, y: number }>}
+ */
+const cutDrags = new Map();
 /** @type {Map<number, TabSession>} */
 const sessions = new Map();
 /** @type {Map<number, { p: Promise<TabSession>, epoch: number }>} */
@@ -292,6 +299,8 @@ class TabSession {
     this.unsettled = unsettled.delete(tabId);
     /** False until attach() has checked the tab is still shared and enabled the CDP domains. */
     this.ready = false;
+    /** Where the mouse went down for a drag that has not ended (tools/input.js). */
+    this.dragAt = null;
     /** Calls keeping this (background) tab painting with a screencast (tools/page.js whilePainting). */
     this.painting = 0;
     /** Whether cctether has a screencast running on this tab (tools/page.js). */
@@ -443,7 +452,7 @@ class TabSession {
     let past = this.dialogs; // how many the page has come out of
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
     const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
-    let left = false; // the page has gone: the rest was meant for that one
+    let left = false; // the page has gone, or is about to: the rest was meant for that one
     let pageGone; // what was on its way to it then often never gets an answer
     const gone = new Promise((resolve) => { pageGone = resolve; });
     const off = this.on((m, p) => {
@@ -451,6 +460,8 @@ class TabSession {
         left = true;
         setTimeout(pageGone, INPUT_LOST_MS);
       }
+      // Often Chrome tells of the new page only when the next press would be in it already.
+      if (m === 'Page.frameRequestedNavigation' && p.frameId === this.mainFrameId && p.disposition === 'currentTab') left = true;
       if (m !== 'Page.javascriptDialogOpening' || dialog) return;
       dialog = true;
       how.cut = !events.slice(next).every(letsGo);
@@ -485,7 +496,7 @@ class TabSession {
     }
     if (unanswered) throw unanswered;
     if (how.cut && left && !dialog) {
-      const e = new ToolError('navigated', 'The page went to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.');
+      const e = new ToolError('navigated', 'The page was on its way to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.');
       e.halfway = true;
       throw e;
     }
@@ -1276,6 +1287,11 @@ async function attach(tabId) {
     s.send('Network.enable', { maxTotalBufferSize: 20_000_000, maxResourceBufferSize: 5_000_000, maxPostDataSize: 65536 }, { timeoutMs: ENABLE_TIMEOUT_MS }),
     s.send('Emulation.setFocusEmulationEnabled', { enabled: true }, { timeoutMs: ENABLE_TIMEOUT_MS }),
   ];
+  const cut = cutDrags.get(tabId);
+  if (cut) {
+    cutDrags.delete(tabId);
+    steps.push(s.send('Input.dispatchDragEvent', { type: 'dragCancel', x: cut.x, y: cut.y, data: { items: [], dragOperationsMask: 1 } }, { timeoutMs: ENABLE_TIMEOUT_MS }));
+  }
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);
   if (s.closed) throw detachedError(tabId, s.endReason);
@@ -1323,6 +1339,7 @@ function dropSession(tabId, reason) {
   const s = sessions.get(tabId);
   if (!s) return false;
   sessions.delete(tabId);
+  if (s.dragAt) cutDrags.set(tabId, s.dragAt);
   if (s.picture || s.unsettled) unsettled.add(tabId);
   const parts = s.closed ? null : sessionEmulation(s);
   if (parts) {
@@ -1531,6 +1548,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   comings.delete(tabId);
   dropSession(tabId, 'tab_closed');
+  cutDrags.delete(tabId);
   unsettled.delete(tabId);
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
