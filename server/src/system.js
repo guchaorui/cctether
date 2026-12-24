@@ -164,7 +164,7 @@ export function locateSelf({ cliPath, env = process.env, runFn = run, nodePath =
   if (isNpxCopy(real)) return { kind: 'npx', cliPath: real };
   let asked;
   const prefix = () => (asked === undefined ? (asked = npmGlobalPrefix(runFn)) : asked);
-  const found = findOnPath('cctether', env);
+  const found = findOnPath('cctether', env, { skipNpx: true });
   const onPath = found !== null && realpath(found) === real;
   const pair = findPair({ cliPath: real, env, runFn, nodePath, prefix });
   if (pair) return { kind: 'installed', binPath: pair.cctether, pair, cliPath: real, onPath };

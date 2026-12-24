@@ -156,6 +156,12 @@ test('no folder has both: registered as before, by a path that lasts', (t) => {
       l.link('.volta/bin/cctether', 'volta-shim');
       return { on: { node, path: ['.volta/bin'], prefix: '.volta/tools/image/node/24.1.0' }, cmd: [node, CLI, 'mcp'] };
     },
+    'in the node_modules of a project, with what npx puts on the PATH'(l) {
+      const node = l.node('usr/bin/node');
+      l.link('project/node_modules/cctether', PACKAGE);
+      l.link('project/node_modules/.bin/cctether', '../cctether/bin/cctether.js');
+      return { on: { node, path: ['project/node_modules/.bin', 'usr/bin'], prefix: 'usr' }, cmd: [node, CLI, 'mcp'] };
+    },
     'only fnm’s folder of the shell has it'(l) {
       const node = l.node('other/bin/node');
       l.node('real/bin/node');
