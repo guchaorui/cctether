@@ -6,7 +6,7 @@ import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac } from './browser.js';
-import { bringIn, shotPoint, whilePainting } from './page.js';
+import { bringIn, pageZoom, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
 const bad = (m) => new ToolError('bad_args', m);
@@ -1203,13 +1203,15 @@ async function scrollNow(ctx, args) {
     }
     return s.lib('wheelWatch', [{ x, y }]);
   };
+  // Chrome takes the way the wheel turns in px at 100 % zoom (the point itself is in CSS px).
+  const zoom = await pageZoom(tab.id);
   const before = await lookDrawn(s, aim);
   const again = { chain: before.chain.map((c) => c.ref), doc: before.doc };
   const vertical = dir === 'up' || dir === 'down';
   const amount = args.amount ?? Math.max(1, Math.round((vertical ? before.page.vh : before.page.vw) * 0.8));
   const dx = vertical ? 0 : dir === 'left' ? -amount : amount;
   const dy = vertical ? (dir === 'up' ? -amount : amount) : 0;
-  const wheel = await s.input(deadline, [mouse('mouseWheel', x, y, { deltaX: dx, deltaY: dy })]);
+  const wheel = await s.input(deadline, [mouse('mouseWheel', x, y, { deltaX: dx * zoom, deltaY: dy * zoom })]);
   if (wheel.dialog) throw dialogError(tab.id, wheel.dialog);
   let after = await rest(ctx, 'wheelRest', { ...again, from: before.from });
   if (after.pdf) return { content: [text(`Turned the mouse wheel ${dir} by ${amount} px over the PDF. cctether can't see how far it has scrolled: take a screenshot.`)] };

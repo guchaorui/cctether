@@ -1089,7 +1089,7 @@ const VIEWPORT_MAX = 3840;
 const SET_SETTLE_MS = 1500;
 const RESET_SETTLE_MS = 1000;
 
-async function pageZoom(tabId) {
+export async function pageZoom(tabId) {
   try {
     const z = await chrome.tabs.getZoom(tabId);
     return z > 0 ? z : 1;

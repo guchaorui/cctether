@@ -806,6 +806,27 @@ test('scroll: page, element into view, inner scroller, at the edge', async () =>
   await ok('close_tab', { tab });
 });
 
+test('scroll under page zoom: as far as asked, and by default 80% of what is in view', async () => {
+  const tab = await openShared('/pages/long.html?zoomed');
+  try {
+    for (const z of [0.5, 1.25]) {
+      await swEval(`chrome.tabs.setZoom(${tab}, ${z})`);
+      await until(async () => (await pageEval(tab, 'devicePixelRatio')) === z, `zoom ${z}`);
+      await pageEval(tab, 'document.body.style.height = "9000px"; scrollTo(0, 0); 0');
+      const far = (t) => Number(t.match(/^Scrolled (?:down|up) (\d+) px\./)?.[1]);
+      const near = (a, b) => Math.abs(a - b) <= 2;
+      const asked = await ok('scroll', { direction: 'down', amount: 400 });
+      assert.ok(near(far(asked.text), 400), `at ${z}: ${asked.text}`);
+      const vh = await pageEval(tab, 'innerHeight');
+      const usual = await ok('scroll', { direction: 'down' });
+      assert.ok(near(far(usual.text), vh * 0.8), `at ${z}, ${vh} px in view: ${usual.text}`);
+    }
+  } finally {
+    await swEval(`chrome.tabs.setZoom(${tab}, 1)`).catch(() => {});
+    await ok('close_tab', { tab });
+  }
+});
+
 test('screenshot: viewport at CSS pixels, scaling, element, full page', async () => {
   const tab = await openShared('/pages/long.html?shot');
   const [vw, vh] = await pageEval(tab, '[innerWidth, innerHeight]');
