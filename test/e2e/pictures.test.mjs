@@ -549,7 +549,8 @@ test('a tab in the background: a very flat element too is drawn at once, without
   const r = await ok('screenshot', { tab, selector: '#b', format: 'png' });
   assert.match(r.text, / Chrome drew nothing for the tab in the background, so cctether brought it to the front\.$/);
   assert.equal(await isActive(tab), true);
-  assert.equal(await spy('pictures.length'), 1, 'asked for once');
+  // (One in front may have another size than in the background: that is put right with a picture too.)
+  assert.equal(await spy('pictures.filter((p) => p.clip?.height === 130).length'), 1, 'asked for once');
   await looksRight(tab, page, 'in front now');
   await closeTabs(tab, front);
 });

@@ -476,10 +476,10 @@ function takePicture({ s, tab, docGen, room }, params, timeoutMs) {
     };
     const gone = await Promise.race([answer.catch(() => {}).then(() => s.picture && Promise.race([s.picture, stuck()])), lost]);
     off();
-    if (s.closed || !size) return;
+    if (s.closed) return;
     if (gone) s.picture = null;
     const now = await tabSize(tabId);
-    if (gone || (now && (now.width !== size.width || now.height !== size.height))) await fitTab(s, tabId);
+    if (gone || (size && now && (now.width !== size.width || now.height !== size.height))) await fitTab(s, tabId);
     else if (hold && s.viewport) await sendViewport(s, s.viewport, await pageZoom(tabId));
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
   })().catch(() => {});

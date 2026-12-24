@@ -1077,8 +1077,8 @@ const LANES = { input: 'clicks, typing or scrolling', shot: 'screenshots or view
 /**
  * Take turns: calls of one lane on one tab run one after another, in the order they came ('input':
  * two callers can't move the focus or the mouse under each other's hands; 'shot': whatever makes
- * Chrome change the tab's size, see tools/page.js takePicture()). A call whose turn does not come before
- * `deadline` leaves the queue without having run.
+ * Chrome change the tab's size, see tools/page.js takePicture()). A call whose turn does not come
+ * before `deadline` leaves the queue without having run.
  */
 export async function inTurn(s, lane, deadline, fn) {
   const ahead = s.lanes.get(lane);
