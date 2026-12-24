@@ -253,7 +253,7 @@ function withNote(e, note) {
  * it, and whether to try again. What Chrome had been told already can't be taken back, so a call
  * that acts says that it may have worked, or exactly how far it got if it knows (error.account).
  */
-async function explained(e, { def, args, tab, s, paused, began }) {
+async function explained(e, { def, args, tab, s, paused, since, began }) {
   if (!e?.detached && !e?.noAnswer) return e;
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
@@ -266,7 +266,8 @@ async function explained(e, { def, args, tab, s, paused, began }) {
   const maybe = e.account ? ` ${e.account}` : began && !again ? ' What was running may already have taken effect.' : '';
   if (paused()) return pausedError(`The user paused cctether while this call was running, which stopped it.${maybe}`);
   const there = await chrome.tabs.get(tab.id).then(() => true, () => false); // onRemoved may still be on its way
-  switch (there ? e.detached.endReason ?? s?.endReason : 'tab_closed') { // (a wait may have gone on in a new session)
+  // (A wait may have gone on in a new session.)
+  switch (!there ? 'tab_closed' : cameBackSince(tab.id, since) ? 'left_group' : e.detached.endReason ?? s?.endReason) {
     case 'left_group': // by now it may be back
       return new ToolError('not_shared', `The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.shared ? 'It is shared again now.' : 'To use the tab again, ask the user to share it.'}`);
     case 'tab_closed':
@@ -340,7 +341,7 @@ async function runPageTool(def, args, ctx) {
     }
   } catch (err) {
     summary = await tabSummary(tab.id);
-    let e = await explained(err, { def, args, tab: summary, s, paused, began });
+    let e = await explained(err, { def, args, tab: summary, s, paused, since, began });
     if (lost) e = withNote(e, lostNote(lost));
     if (e && typeof e === 'object') e.tab ??= summary;
     throw e;

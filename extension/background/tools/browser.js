@@ -20,16 +20,29 @@ export async function tabSummary(tabId) {
   return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '', shared: false };
 }
 
+const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
+
 /**
- * tabSummary once w (navWatch) says that the tab has arrived somewhere. Chrome can know of a further
- * page that is on its way a moment before the debugger tells: then this waits for that news, so
- * that the caller sees that it goes on (arrived(w.st) is false).
+ * tabSummary once w (navWatch) says that the tab has arrived somewhere. Chrome can know a moment
+ * before the debugger tells that a further page is on its way, or even there: then this waits for
+ * that news. So the caller sees that it goes on (arrived(w.st) is false), or gets a summary that
+ * belongs to what w.st says, not the address of one page with the title or status of another.
  */
 export async function arrivedSummary(w, tabId) {
-  const t = await tabSummary(tabId);
-  const further = t.shared && arrived(w.st) && await chrome.tabs.get(tabId).then((x) => !!x.pendingUrl, () => false);
-  if (further) await w.until((st) => !arrived(st), 300);
-  return t;
+  let end = null;
+  for (;;) {
+    const { commits } = w.st;
+    const t = await tabSummary(tabId);
+    if (!t.shared || !arrived(w.st)) return t;
+    if (w.st.commits !== commits) continue; // another page has come meanwhile
+    const elsewhere = (st) => st.url !== null && !samePage(t.url, st.url);
+    const there = elsewhere(w.st);
+    const further = there || await chrome.tabs.get(tabId).then((x) => !!x.pendingUrl, () => false);
+    if (!further) return t;
+    end ??= Date.now() + 300;
+    const news = await w.until((st) => !arrived(st) || st.commits !== commits || (there && !elsewhere(st)), end - Date.now());
+    if (!news || !arrived(w.st)) return t;
+  }
 }
 
 export async function browserVersion() {
@@ -82,7 +95,7 @@ export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
  * group it knows a moment later.)
  */
 export function lostTab({ paused, since }, tabId) {
-  let seen = scopeEventCount();
+  let seen = -1; // looked at once in any case: it may have left the group just before
   let out = false;
   return () => {
     const n = scopeEventCount();
@@ -137,7 +150,7 @@ export async function listTabs(_args, { sessionId = null } = {}) {
 // ---- open_tab / close_tab ---------------------------------------------------------------------
 
 export async function openTab(args, ctx) {
-  const { paused, sessionId, deadline } = ctx;
+  const { paused, sessionId, deadline, since } = ctx;
   const url = normalizeUrl(args.url ?? 'about:blank');
   if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
   const active = args.active === true;
@@ -181,6 +194,7 @@ export async function openTab(args, ctx) {
   let end = null;
   if (paused()) end = ['paused', 'the user paused cctether'];
   else if (!t.shared) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
+  else if (cameBackSince(id, since)) end = ['not_shared', 'the user took it out of the cctether group. It is shared again now'];
   if (end) {
     const e = new ToolError(end[0], `Opened tab ${id}${blank ? '' : ` and began to load ${clip(url, 300)} in it`}, but then ${end[1]}.`);
     e.tab = t;
@@ -274,6 +288,7 @@ async function closeAsked(tab, ctx) {
   if (!tab.discarded && !(await isRestrictedUrl(tab.pendingUrl || tab.url))) {
     await withTimeout(session(id, ctx), 2000, null).catch(() => {});
   }
+  await stillAllowed(ctx, id); // or the session there now may be a newer call's
   const s = existingSession(id);
   if (s?.dialog) throw dialogError(id, s.dialog);
   if (closing.has(id) && !closing.get(id).running) {

@@ -107,6 +107,7 @@ export function detachedError(tabId, endReason = null) {
 /** Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab. */
 export function endedWhy(s) {
   if (s.released) return 'the user paused cctether';
+  if (s.takenBack) return 'the user took it out of the cctether group';
   return {
     left_group: 'it left the cctether group',
     tab_closed: 'it was closed',
@@ -185,8 +186,10 @@ const CALLED_OFF_MS = 500;
 export const arrived = (st) => !st.pending && (st.loaded || st.stopped || (st.sameDoc && (st.interactive || !st.committed)));
 
 class TabSession {
-  constructor(tabId) {
+  /** since: returnsSoFar() when cctether began to attach. */
+  constructor(tabId, since) {
     this.tabId = tabId;
+    this.since = since;
     this.target = { tabId };
     this.epoch = epoch;
     this.closed = false;
@@ -267,8 +270,7 @@ class TabSession {
     while (this.scopeCheck) await this.scopeCheck;
     if (this.closed) throw detachedError(this.tabId, this.endReason);
     const p = chrome.debugger.sendCommand(this.target, method, params).then((answer) => {
-      // The user has paused, or taken the tab away, since: what the page says is not for this call any more.
-      if (this.closed && this.endReason !== 'chrome') throw detachedError(this.tabId, this.endReason);
+      if (this.taken) throw detachedError(this.tabId, this.endReason);
       return answer;
     }, (e) => {
       const msg = chromeErrorText(e);
@@ -297,6 +299,17 @@ class TabSession {
   raceDialog(promise) {
     promise.catch(() => {});
     return Promise.race([promise.then((value) => ({ value })), this.dialogSignal.then((dialog) => ({ dialog }))]);
+  }
+
+  /**
+   * Wait until no dialog is open: while one is, Chrome drops all input, and answers that it was
+   * sent. A page can open the next one at once, so it must have answered after the last was closed.
+   */
+  async pastDialogs() {
+    while (this.dialog && !this.closed) {
+      await this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
+      if (!this.dialog) await this.raceDialog(this.send('Runtime.evaluate', { expression: '1' })).catch(() => {});
+    }
   }
 
   /**
@@ -335,8 +348,10 @@ class TabSession {
     });
     try {
       for (const event of events) {
-        next++;
         const [method, params] = event;
+        // send() would wait for that check too, but after what is looked at here.
+        while (!together && !this.closed && (this.scopeCheck || (this.dialog && letsGo(event)))) await (this.scopeCheck ?? this.pastDialogs());
+        next++;
         if (letsGo(event)) down.delete(params.button ?? (params.code || params.key));
         else if (!together && (dialog || unanswered || (next > 1 && Date.now() > deadline))) {
           how.cut = true;
@@ -345,7 +360,7 @@ class TabSession {
         else if (params.type === 'keyDown' || params.type === 'rawKeyDown') down.add(params.code || params.key);
         const answer = this.send(method, params, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
           if (!e.noAnswer) throw e;
-          if (this.dialog) return this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
+          if (this.dialog) return this.pastDialogs();
           unanswered ??= e;
         });
         answers.push(answer);
@@ -388,6 +403,20 @@ class TabSession {
     return this.epoch !== epoch;
   }
 
+  /** The same for the tab being taken out of the group and put back. */
+  get takenBack() {
+    return cameBackSince(this.tabId, this.since);
+  }
+
+  /**
+   * The user has paused cctether, taken the tab away or closed it: what the page says is not for
+   * this call any more. (If only Chrome let go of the tab, as it does for a PDF or when the page
+   * crashes, what was recorded is worth having, and the tab still tells how it loads.)
+   */
+  get taken() {
+    return this.released || this.takenBack || (this.closed && this.endReason !== 'chrome');
+  }
+
   /** Wait ms, but no longer than the session lives. */
   async sleep(ms) {
     await this.waitFor(() => false, ms);
@@ -402,10 +431,10 @@ class TabSession {
    *   Chrome also reports that when only the address changes.
    * - answered: the status and the type are kept by loader until the document with that loader is
    *   there. (Another answer, a 204 for one, says nothing about the document that stays.)
-   * - committed: the new document is there (commits counts them): status, mime, error (the
+   * - committed: the new document is there (commits counts them): url, status, mime, error (the
    *   network error, if it is Chrome's error page), bfcache.
    * - its HTML has been read: interactive. It has loaded: loaded.
-   * - sameDoc: the address changed without a new document since the last commit.
+   * - sameDoc: the address (url) changed without a new document since the last commit.
    * - came to nothing (a download, an empty answer, called off, "Leave site?" answered with no):
    *   stopped, if no document had been committed before; else the one that is there goes on.
    *
@@ -413,11 +442,12 @@ class TabSession {
    * or the time is over. look(): something else that pred depends on has changed. calledOff():
    * Chrome says that what is under way came to nothing. statusOf(loader): before its document is there.
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
+   * own: the caller begins a navigation itself: a page still coming from the one before is left out.
    */
-  navWatch({ fresh = false } = {}) {
+  navWatch({ fresh = false, own = false } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
-      pending: false, interactive: false, mime: '', error: null,
+      pending: false, interactive: false, mime: '', url: null, error: null,
     };
     const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
@@ -497,26 +527,28 @@ class TabSession {
           return;
         case 'Page.frameNavigated': {
           if (p.frame.parentId || (fresh && p.frame.url === 'about:blank')) return;
+          const bfcache = p.type === 'BackForwardCacheRestore'; // (with the loader it had when it was new)
           // The page of the navigation before (Chrome's error page, for one) was just coming when
           // this one began, which takes its place in a moment.
-          if (loader != null && loader !== before && p.frame.loaderId === before) return;
+          if (!bfcache && p.frame.loaderId === before && (own || (loader != null && loader !== before))) return;
           const a = answers.get(p.frame.loaderId);
           answers = new Map();
           asked = false;
           loader = null;
-          const bfcache = p.type === 'BackForwardCacheRestore';
           st.requested = st.committed = true;
           st.commits++;
           st.loaded = st.interactive = st.bfcache = bfcache;
           st.sameDoc = st.stopped = false;
           st.status = a?.status ?? null;
           st.mime = p.frame.mimeType ?? '';
+          st.url = p.frame.unreachableUrl || p.frame.url;
           st.error = p.frame.unreachableUrl ? a?.error || 'net::ERR_FAILED' : null;
           break;
         }
         case 'Page.navigatedWithinDocument':
           if (p.frameId !== this.mainFrameId) return;
           st.sameDoc = true;
+          st.url = p.url;
           break;
         case 'Page.domContentEventFired':
           st.interactive = st.committed;
@@ -977,7 +1009,7 @@ async function attach(tabId) {
     await chrome.debugger.detach(target).catch(() => {});
     throw detachedError(tabId, epoch !== began ? undefined : 'left_group');
   }
-  const s = new TabSession(tabId);
+  const s = new TabSession(tabId, since);
   sessions.set(tabId, s);
   notifyCount();
   // The caller checked that the tab is shared, but it may have left the group since, and the
@@ -1228,7 +1260,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
-  dropSession(source.tabId, 'chrome'); // a closed tab: onRemoved came first
+  // (A closed tab: onRemoved came first. "Cancel" in Chrome's bar pauses cctether, below.)
+  dropSession(source.tabId, reason === 'canceled_by_user' ? 'paused' : 'chrome');
   if (reason === 'canceled_by_user' && Date.now() - lastCancelNotice > 1000) {
     lastCancelNotice = Date.now();
     try { hooks.onUserCanceled?.(); } catch (e) { console.error(e); }
@@ -1255,9 +1288,11 @@ function recheckScope(tabIds) {
     const s = sessions.get(id);
     if (!s) continue;
     const run = (async () => {
-      let tab;
-      try { tab = await chrome.tabs.get(id); } catch { dropSession(id, 'tab_closed'); return; }
-      if (!(await isShared(tab))) await detach(id, 'left_group');
+      const tab = await chrome.tabs.get(id).catch(() => null);
+      const shared = tab && await isShared(tab);
+      if (sessions.get(id) !== s) return; // ended meanwhile: this says nothing about a newer one
+      if (!tab) dropSession(id, 'tab_closed');
+      else if (!shared) await detach(id, 'left_group');
     })();
     const p = Promise.all([s.scopeCheck, run]).catch(() => {}).finally(() => { if (s.scopeCheck === p) s.scopeCheck = null; });
     s.scopeCheck = p;

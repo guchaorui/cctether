@@ -135,10 +135,11 @@ export async function navigate(ctx, args) {
     }
     entryId = h.entries[idx].id;
   }
-  const w = s.navWatch();
+  const w = s.navWatch({ own: true });
   // Chrome answers the command once the new document is there or has failed. All else is seen in
   // the events, so nothing waits for that answer.
   let refused = null;
+  let answered = false;
   const command = async () => {
     const wait = { timeoutMs: left() + 1000 };
     if (entryId != null) return s.send('Page.navigateToHistoryEntry', { entryId }, wait);
@@ -146,19 +147,19 @@ export async function navigate(ctx, args) {
     const { errorText, loaderId } = await s.send('Page.navigate', { url, transitionType: 'typed' }, wait);
     if (errorText === 'net::ERR_ABORTED') w.calledOff();
     else if (errorText) {
-      const e = notLoaded(url, errorText, w.statusOf(loaderId));
+      refused = notLoaded(url, errorText, w.statusOf(loaderId));
       // Chrome's own page about it comes a moment later. It belongs to this call, not to the next one.
       if (!w.st.error) await s.waitFor((m, p) => m === 'Page.frameNavigated' && p.frame.loaderId === loaderId, 1000);
-      refused = e;
     } else if (!loaderId) w.st.sameDoc = true; // only the #hash changed
   };
-  command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => w.look());
-  const over = (st) => refused || arrived(st);
+  command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => { answered = true; w.look(); });
+  const failed = () => refused && answered;
+  const over = (st) => failed() || arrived(st);
   try {
     let t;
     let wait = null; // what waiting for wait_for has come to while the page was loading
     for (let hops = 0; ; hops++) {
-      if (args.wait_for) wait = await metWhileLoading(s, w, args.wait_for, end, () => refused);
+      if (args.wait_for) wait = await metWhileLoading(s, w, args.wait_for, end, failed);
       else await w.until(over, left());
       if (refused) throw refused;
       if (s.closed) {

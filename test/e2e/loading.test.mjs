@@ -81,6 +81,7 @@ before(async () => {
       case '/download': res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.bin"' }).end('data'); return;
       case '/doc.pdf': send(PDF, 200, 'application/pdf'); return;
       case '/404': send(html('Gone', '<p>not here</p>'), 404); return;
+      case '/gone': send(html('Gone', '<meta http-equiv="refresh" content="0;url=/plain?quick"><p>not here any more</p>'), 404); return;
       case '/500': send(html('Broken', '<p>broken</p>'), 500); return;
       case '/500empty': res.writeHead(500).end(); return;
       case '/late': setTimeout(() => send(html('Late', '<p>late page</p>')), ms); return;
@@ -253,6 +254,57 @@ test('a page that was just coming when the next navigation began is not taken fo
   await call('navigate', { tab, url: refused });
   const { entries, currentIndex } = await sw.evaluate(`${session}.send('Page.getNavigationHistory')`);
   assert.equal(entries[currentIndex].url, refused);
+
+  // Also if all of that page comes before Chrome says that the next navigation has begun (the new
+  // one's events are held back here until then), and the next page takes long.
+  const text = await sw.evaluate(`(async () => {
+    const s = ${session};
+    const { handleEvent } = s;
+    let last = null; // of the navigation before
+    const late = [];
+    s.handleEvent = function (m, p) {
+      if (m === 'Page.frameStartedNavigating' && !last) last = p.loaderId;
+      if ((p.loaderId ?? p.frame?.loaderId ?? last) !== last || (late.length && m !== 'Page.frameNavigated' && m !== 'Page.loadEventFired')) { late.push([m, p]); return; }
+      handleEvent.call(s, m, p);
+      if (m === 'Page.loadEventFired') {
+        delete s.handleEvent;
+        setTimeout(() => { for (const e of late) s.handleEvent(...e); }, 100);
+      }
+    };
+    await s.send('Page.navigate', { url: ${js(refused)} });
+    const r = await self.cctether.onCall('navigate', { tab: ${tab}, url: ${js(`${base}/late?ms=1500`)} }, {});
+    return r.ok ? r.data.content[0].text : r.error.message;
+  })()`);
+  assert.equal(text.replaceAll(base, ''), 'Loaded /late?ms=1500 (HTTP 200): "Late"');
+
+  // What is known to have failed is said, also when that page doesn't come in time.
+  await sw.evaluate(`(() => { const s = ${session}; const { handleEvent } = s;
+    s.handleEvent = function (m, p) { if (m === 'Page.frameNavigated') { delete s.handleEvent; setTimeout(() => s.handleEvent(m, p), 900); } else handleEvent.call(s, m, p); }; return true; })()`);
+  const known = await call('navigate', { tab, url: refused, timeout_ms: 400 });
+  assert.match(known.text, /^Could not load \S+: net::ERR_CONNECTION_REFUSED\./);
+  assert.ok(known.ms < 850, `after ${known.ms} ms`);
+});
+
+test('Chrome lets go of the tab while a click waits for the next page: taking the tab away still ends the wait', async () => {
+  for (const back of [false, true]) {
+    const tab = await newTab('/links');
+    await newTab('/plain'); // keeps the group
+    await read(tab, "document.body.insertAdjacentHTML('beforeend', '<a id=\"never\" href=\"/never\">Never</a>'), 1");
+    const click = call('click', { tab, selector: '#never' });
+    await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => /never$/.test(t.pendingUrl ?? ''))`), 'the page to be asked for');
+    // As it does for a PDF, for one.
+    await sw.evaluate(`chrome.debugger.detach({ tabId: ${tab} }).then(() => chrome.debugger.onDetach.dispatch({ tabId: ${tab} }, 'target_closed')).then(() => true)`);
+    await sleep(300);
+    const t0 = Date.now();
+    await ui.evaluate(`(async () => {
+      const { groupId } = await chrome.tabs.get(${tab});
+      await Promise.all([chrome.tabs.ungroup(${tab}), ${back} && chrome.tabs.group({ tabIds: [${tab}], groupId })]);
+    })()`);
+    const r = await click;
+    assert.ok(Date.now() - t0 < 3000, `noticed after ${Date.now() - t0} ms`);
+    assert.match(r.text, /^Clicked link "Never" .* What the page did next is not known: cctether no longer has the tab/);
+    if (back) assert.match(r.text, /\(the user took it out of the cctether group\)\.$/);
+  }
 });
 
 test('navigate: reload, back and forward end in the same ways', async () => {
@@ -359,6 +411,44 @@ test('a click says where the page went, and what came of it', async () => {
   assert.equal(await click('nowhere'), `The page went to http://localhost:${closed}/, but that could not be loaded: net::ERR_CONNECTION_REFUSED. `
     + 'localhost is the computer the browser runs on, which may not be the one you run on.');
   assert.match(await click('/alert'), /^The page is navigating to \/alert \(still loading\)\. A JavaScript alert dialog saying "hello there" is open/);
+});
+
+test('a page that sends the browser on, when Chrome is there before the debugger tells: address, title and status of one page', async () => {
+  const tab = await newTab('/plain', { active: true });
+  await ok('read_page', { tab });
+  // Once a page has loaded, the tab is looked at only when the next one is there, and the debugger's
+  // further news come 100 ms after that.
+  await sw.evaluate(`{
+    const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+    const session = Object.getPrototypeOf(self.cctether.existingSession(${tab}));
+    self.realEvent = session.handleEvent;
+    self.realTab = chrome.tabs.get;
+    let gate = Promise.resolve();
+    const waiting = [];
+    session.handleEvent = function (method, params) {
+      gate = gate.then(() => self.realEvent.call(this, method, params));
+      if (method !== 'Page.loadEventFired') return;
+      const looked = new Promise((r) => { waiting.push(r); });
+      gate = gate.then(() => Promise.race([looked, wait(2000)])).then(() => wait(100));
+    };
+    chrome.tabs.get = async (id) => {
+      for (let i = 0; ; i++) {
+        const t = await self.realTab(id);
+        if ((!t.pendingUrl && !/gone/.test(t.url)) || i === 200) {
+          for (const looked of waiting.splice(0)) looked();
+          return t;
+        }
+        await wait(5);
+      }
+    };
+  } true`);
+  try {
+    assert.equal(await ok('navigate', { tab, url: `${base}/gone` }), 'Loaded /plain?quick (HTTP 200): "Plain"');
+    await ok('evaluate', { tab, expression: "document.body.innerHTML = '<a href=\"/gone\">Go</a>'; 1" });
+    assert.match(await ok('click', { tab, text: 'Go' }), /The page navigated to \/plain\?quick \(HTTP 200\): "Plain"\.$/);
+  } finally {
+    await sw.evaluate(`Object.getPrototypeOf(self.cctether.existingSession(${tab})).handleEvent = self.realEvent, chrome.tabs.get = self.realTab, true`);
+  }
 });
 
 test('a page that sends the browser on, when Chrome knows it before the debugger tells: the page it ends at', async () => {

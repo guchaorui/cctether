@@ -5,7 +5,7 @@ import { ToolError, tooLateError } from './errors.js';
 import { q, untrusted, sleep, localNote, PDF_NOTE } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
-import { tabSummary, arrivedSummary, waitTabComplete, isMac } from './browser.js';
+import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac } from './browser.js';
 import { bringIn, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
@@ -145,7 +145,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
   for (let hops = 0; ; hops++) {
     if (started) loading = !(await w.until(arrived, end - Date.now()));
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
-    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), () => s.released));
+    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
     t = await arrivedSummary(w, tabId);
     if (!started || loading || arrived(w.st) || s.closed || s.dialog || hops === HOPS_MAX) break;
   }
@@ -153,7 +153,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
   const notes = [];
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
-  if (!t.shared || s.released || (s.closed && s.endReason !== 'chrome')) {
+  if (!t.shared || s.taken) {
     newTabs?.stop();
     if (s.endReason === 'tab_closed') return 'The tab was closed.';
     return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;
@@ -220,7 +220,8 @@ export async function click(ctx, args) {
     if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers }));
     const how = [
-      clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
+      r.cut ? `Began to ${clickCount === 2 ? 'double' : 'triple'}-click`
+        : clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
     ];
     if (clickCount > 1 && button !== 'left') how.push(`(${button} button)`);
     const mods = args.modifiers?.length ? ` with ${args.modifiers.join('+')}` : '';
@@ -230,7 +231,7 @@ export async function click(ctx, args) {
     if (p.covered) lines.push(`Note: ${p.covered} was on top of it at that point, so that element got the click.`);
     if (r.dialog) {
       newTabs.stop();
-      if (r.cut) lines.push(`But not all ${clickCount} times: the dialog came first, and the rest was not sent.`);
+      if (r.cut) lines.push(`A dialog came before all ${clickCount} clicks were made, and the rest was not sent.`);
       lines.push(dialogNote(tab.id, r.dialog));
     } else {
       const note = await settle(s, w, tab.id, before, { newTabs, beforeTitle });
@@ -646,7 +647,7 @@ async function pressKeys({ tab, s, deadline }, args) {
       if (!r.cut) done++;
       if (r.dialog) {
         const lines = done ? [`Pressed ${args.key}${done > 1 ? ` ${done} times` : ''}.`] : [];
-        if (r.cut) lines.push(`${done ? 'The next time a' : `Did not press all of ${args.key}: a`} dialog opened as soon as the first of its keys was down, so the others were not pressed.`);
+        if (r.cut) lines.push(`${done ? 'The next time a' : `Did not press all of ${args.key}: a`} dialog opened before all of its keys were down, and the rest was not sent.`);
         return { content: [text([...lines, dialogNote(tab.id, r.dialog)].join(' '))] };
       }
     }

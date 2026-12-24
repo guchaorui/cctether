@@ -10,12 +10,9 @@ import { safeHeaders, fmtExpiry, readableBody } from '../netinfo.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
-/**
- * After a wait: the call ends here if the user has paused cctether or taken the tab back meanwhile.
- * If Chrome let go of the tab (it does when a page crashes), what was recorded is worth having.
- */
+/** After a wait: the call ends here if the user has paused cctether or taken the tab back meanwhile. */
 function stopIfTaken(s) {
-  if (s.closed && s.endReason !== 'chrome') throw detachedError(s.tabId, s.endReason);
+  if (s.taken) throw detachedError(s.tabId, s.endReason);
 }
 
 function sinceNote(s) {
