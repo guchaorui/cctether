@@ -1762,7 +1762,7 @@ export async function waitFor(ctx, args) {
   if (w.met) return { content: [text(metText(c, w))] };
   const what = waitWhat(c);
   if (!w.looked) {
-    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}. It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or reload it with navigate (action: "reload").`);
+    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}. It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or close the tab and open its address again (close_tab, open_tab).`);
   }
   throw new ToolError('timeout', c.gone
     ? `Waited ${timeoutMs} ms, but ${what} is still there.`

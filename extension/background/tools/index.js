@@ -258,7 +258,8 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
   if (e.noAnswer) {
-    e.message += again ? ' It may be busy or frozen, or show a dialog cctether can\'t see (the user can close that): try again, or reload it with navigate (action: "reload").'
+    e.message += again ? ' It may be busy or frozen, or show a dialog cctether can\'t see (the user can close that): try again. '
+      + 'If it stays like that, close the tab and open its address again (close_tab, open_tab): a frozen page doesn\'t reload.'
       : ' What was sent may still take effect: look at the page (screenshot or read_page) before repeating it.';
     return e;
   }

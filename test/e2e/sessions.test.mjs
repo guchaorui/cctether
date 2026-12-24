@@ -1381,12 +1381,27 @@ test('a page that does not answer: try again after looking, look first after act
   const busy = () => inPage(tab, 'setTimeout(() => { const end = Date.now() + 1000; while (Date.now() < end); }, 1); undefined');
   await shorterWaits((ms) => (ms === 10_000 ? 200 : ms));
   await busy();
-  assert.match(await fails('find', { selector: '#go' }, S(12), 'timeout'), /^The page did not answer within 10 s \(Runtime\.callFunctionOn\)\. It may be busy or frozen.* try again, or reload it with navigate \(action: "reload"\)\.$/);
+  assert.match(await fails('find', { selector: '#go' }, S(12), 'timeout'), /^The page did not answer within 10 s \(Runtime\.callFunctionOn\)\. It may be busy or frozen.* try again\. If it stays like that, close the tab and open its address again \(close_tab, open_tab\): a frozen page doesn't reload\.$/);
   await sleep(1000);
   await busy();
   const text = await fails('type', { selector: '#a', text: 'x' }, S(12), 'timeout');
   assert.match(text, /^The page did not answer within 10 s \(Runtime\.callFunctionOn\)\. What was sent may still take effect: look at the page \(screenshot or read_page\) before repeating it\.$/);
   await shorterWaits(null);
+});
+
+test('a frozen page does not reload, but the advice works: close its tab, open the address again', async () => {
+  const tab = await newTab('/form?frozen');
+  await ok('find', { tab, selector: '#go' }, S(12));
+  await inPage(tab, 'setTimeout(() => { const end = Date.now() + 30_000; while (Date.now() < end); }, 1); undefined');
+  await shorterWaits((ms) => (ms === 10_000 ? 200 : ms));
+  const text = await fails('find', { selector: '#go' }, S(12), 'timeout');
+  await shorterWaits(null);
+  assert.match(await ok('navigate', { action: 'reload', timeout_ms: 1000 }, S(12)), /^Still loading/);
+  assert.match(text, /close the tab and open its address again \(close_tab, open_tab\)/);
+  assert.match(await fails('wait_for', { text: 'x', timeout_ms: 500 }, S(12), 'timeout'), /^Waited 500 ms, but the page did not answer.* or close the tab and open its address again \(close_tab, open_tab\)\.$/);
+  assert.match(await ok('close_tab', { tab }, S(12)), /^Closed tab/);
+  assert.match(await ok('open_tab', { url: `${base}/form?frozen` }, S(12)), /^Opened tab/);
+  assert.match(await ok('find', { selector: '#go' }, S(12)), /button/);
 });
 
 test('reload_extension leaves an extension alone that the user has switched off', async () => {
