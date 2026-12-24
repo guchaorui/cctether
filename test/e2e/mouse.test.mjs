@@ -46,6 +46,10 @@ const PAGES = {
   '/player': page('Film', `<div id="film"><div id="bar"><button id="full">Full screen</button> <button id="mute">Mute</button></div></div><script>let gone;
       film.addEventListener('mousemove', () => { bar.style.opacity = 1; clearTimeout(gone); gone = setTimeout(() => { bar.style.opacity = 0; }, 700); });</script>`,
   '#film { position: relative; width: 400px; height: 200px; background: #222 } #bar { position: absolute; bottom: 0; opacity: 0; transition: opacity .1s }'),
+  '/rows': page('Mail', `${[1, 2].map((i) => `<div class="row" id="r${i}"><span>Bank statement ${i}</span><span class="date">Dec ${i}</span></div>`).join('')}<button id="always">Delete</button>
+    <script>for (const r of document.querySelectorAll('.row')) { r.addEventListener('mouseenter', () => r.insertAdjacentHTML('beforeend', '<div class="acts"><button>Delete</button></div>'));
+      r.addEventListener('mouseleave', () => r.querySelector('.acts').remove()); }</script>`, `${ROW} #always { margin-top: 60px }`),
+  '/slowly': page('Mail', row(), `${ROW} .acts { opacity: 0; transition: opacity 6s } .row:hover .acts { opacity: 1 }`),
   '/cover': page('Album', '<div id="tile"><button id="del">Delete</button><img alt="A cover" id="cover" width="200" height="110"></div>',
     '#tile { position: relative; width: 200px; height: 110px; margin: 20px } #del, #cover { position: absolute; inset: 0; width: 100% } #cover { background: #369 } #tile:hover #cover { display: none }'),
   // Buttons in the middle of a tile: there only under the mouse, or transparent until then.
@@ -441,7 +445,39 @@ test('a point of a picture that shows a control is meant for it, also when that 
   // It was elsewhere then.
   await hidden();
   await inPage('bar.style.left = "160px", 1');
+  assert.match(await fails('click', await middle('#full'), 'no_element'), /came up there with the mouse/);
+  await hidden();
   assert.match(await fails('click', { ...(await middle('#full')), screenshot: shows }, 'no_element'), /came up there with the mouse/);
+});
+
+test('the control that a click at a point was refused for, and a screenshot has shown since: only that one, not another of the same name', async () => {
+  await open('/rows');
+  const refused = /button "Delete" \(ref \d+\) came up there with the mouse/;
+  const [one, two] = [await middle('#r1 .date'), await middle('#r2 .date')];
+  assert.match(await fails('click', one, 'no_element'), refused);
+  await ok('screenshot');
+  // The one of the first row is gone again, and the second row makes its own.
+  await ok('hover', { x: 700, y: 500 });
+  assert.equal(await inPage("document.querySelectorAll('.acts').length"), 0);
+  assert.match(await fails('click', two, 'no_element'), refused);
+  assert.deepEqual(await got(), []);
+  // Nor is one that is there all the time taken for it.
+  await ok('hover', { x: 700, y: 500 });
+  assert.match(await ok('click', await middle('#always')), /^Clicked at \(\d+, \d+\), on button "Delete"\.$/);
+  assert.deepEqual(await got(), ['always']);
+});
+
+test('a screenshot taken while a control is only just being faded in has not shown it', async () => {
+  await open('/slowly');
+  const at = await middle('#del');
+  assert.match(await fails('click', at, 'no_element'), /button "Delete" \(ref \d+\) came up there with the mouse/);
+  await ok('screenshot');
+  assert.match(await fails('click', at, 'no_element'), /came up there with the mouse/);
+  assert.deepEqual(await got(), []);
+  while (await inPage('getComputedStyle(del.parentNode).opacity') !== '1') await sleep(100);
+  await ok('screenshot');
+  assert.match(await ok('click', at), /, on button "Delete"\.$/);
+  assert.deepEqual(await got(), ['del']);
 });
 
 test('a control that lies under a cover which goes away with the mouse is not one that the picture has shown', async () => {

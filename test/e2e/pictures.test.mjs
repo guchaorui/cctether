@@ -693,6 +693,34 @@ test('for a picture of more than the window the page is never laid out as narrow
   await closeTabs(tab);
 });
 
+test('what keeps the size of the page for a picture is taken away again, whatever becomes of the picture', async () => {
+  const tab = await newTab('/blocks');
+  const page = await pageOf(tab);
+  const left = () => page.evaluate('document.adoptedStyleSheets.length');
+  // Chrome refuses to end the override of the size.
+  await sw.evaluate(`(() => { const real = chrome.debugger.sendCommand; chrome.debugger.sendCommand = (t, m, p) => {
+    if (m !== 'Emulation.clearDeviceMetricsOverride') return real.call(chrome.debugger, t, m, p);
+    chrome.debugger.sendCommand = real; return real.call(chrome.debugger, t, m, p).then(() => { throw new Error('{"code":-32000,"message":"No"}'); }); }; return true; })()`);
+  await ok('screenshot', { tab, full_page: true });
+  assert.equal(await left(), 0);
+  // The time is over right after it was put there.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const now = Date.now; s.lib = async function (name, ...a) {
+    const r = await Object.getPrototypeOf(this).lib.call(this, name, ...a); if (name === 'keepSize' && a[0][0]) { delete this.lib; Date.now = () => now() + 60_000; setTimeout(() => { Date.now = now; }, 300); } return r; }; return true; })()`);
+  assert.equal((await call('screenshot', { tab, full_page: true })).code, 'timeout');
+  await until(async () => await left() === 0, 'the page to be as it was', 3000);
+  // The page goes while an earlier picture is awaited: nothing is put into the next one.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); let over;
+    s.picture = new Promise((r) => { over = r; }).then(() => { s.picture = null; }); s.pictureAt = Date.now(); self.pictureOver = over; return true; })()`);
+  const running = call('screenshot', { tab, full_page: true });
+  await sleep(500);
+  await ui.evaluate(`chrome.tabs.update(${tab}, { url: '${base}/blocks?next' }).then(() => 1)`);
+  assert.equal((await running).code, 'navigated');
+  await sw.evaluate('self.pictureOver(), true');
+  await sleep(500);
+  assert.equal(await (await pageOf(tab)).evaluate('document.adoptedStyleSheets.length'), 0);
+  await closeTabs(tab);
+});
+
 test('a full-page picture shows the layout of the size that the page has, also right at a breakpoint', async () => {
   const tab = await newTab('/breakpoint');
   const page = await pageOf(tab);
@@ -974,8 +1002,13 @@ test('a point of a full-page picture on one of very many things that stick out o
   await page.evaluate('scrollTo(0, 100)');
   for (const i of [43, 77]) {
     const at = { tab, screenshot: shotNumber(text), x: ((i % 10) * 40 + 15) * k, y: (Math.floor(i / 10) * 25 + 10) * k };
-    assert.match(await fails('click', at, 'stale_screenshot'), /is on button, which does not scroll with the page, and the page has scrolled since\. Take a new screenshot/, `button ${i}`);
+    assert.match(await fails('click', at, 'stale_screenshot'), /(is on button|may be on something that belongs to div#none), which does not scroll with the page, and the page has scrolled since\. Take a new screenshot/, `button ${i}`);
   }
+  // And one of a box that ends below the window, which was not looked at.
+  await page.evaluate("document.querySelector('#none').style.top = '1500px', scrollTo(0, 0)");
+  const low = await ok('screenshot', { tab, full_page: true, format: 'png' });
+  await page.evaluate('scrollTo(0, 100)');
+  assert.match(await fails('click', { tab, screenshot: shotNumber(low.text), x: (7 * 40 + 15) * k, y: (1500 + 7 * 25 + 10) * k }, 'stale_screenshot'), /may be on something that belongs to div#none/);
   // A place with none of them.
   assert.match((await ok('click', { tab, screenshot: shotNumber(text), x: 600 * k, y: 300 * k })).text, /^Clicked at /);
   await closeTabs(tab);
@@ -1054,6 +1087,12 @@ test('an element that a box around it cuts off: only what can be seen of it is i
   // Nothing of it can be seen.
   r = await shot('#next');
   assert.match(r.text, / It is not in the image: it lies outside div#slides\.box, which hides what sticks out of it\. The image shows what is in its place\.$/);
+  // As narrow as no window is, in a page whose body is as high as the window.
+  await page.evaluate(`document.head.insertAdjacentHTML('beforeend', '<style id="thin">html, body { height: 100% }</style>'),
+    document.body.insertAdjacentHTML('beforeend', '<div id="line" style="position:absolute;left:0;top:0;width:5px;height:2500px;background:#0a0;z-index:9"></div>')`);
+  const line = (await ok('screenshot', { tab, selector: '#line', format: 'png' })).image.data;
+  const colors = await pixels(line, [[1, 3], [1, 1000], [1, pngSize(line)[1] - 4]]);
+  assert.ok(colors.every((p) => like(p, [0, 170, 0])), js(colors));
   await closeTabs(tab);
 });
 

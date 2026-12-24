@@ -2096,7 +2096,7 @@ export function cctetherPageLib() {
       const spot = freeSpot(el, box, taken);
       if (spot.x != null) {
         const at = controlAt(deepElementFromPoint(spot.x, spot.y));
-        return { ...out, x: spot.x, y: spot.y, ctl: at && ref(at), note: `Not in its middle, as ${labelIn(taken)} is there.` };
+        return { ...out, x: spot.x, y: spot.y, ctl: at && ref(at), leads: at?.href, note: `Not in its middle, as ${labelIn(taken)} is there.` };
       }
       // A link stretched over all of a card is what any click on the card gets.
       if (field || !spot.all || kindOf(taken) !== 'link') {
@@ -2238,9 +2238,11 @@ export function cctetherPageLib() {
    * at() found (o.was)? { why, new } if a control has come up there with the mouse, as a row's "Delete" does:
    * nobody can have meant that one, unless a picture has shown it. That is: the point is one of a picture
    * that shows it there (o.shot, its record: the buttons of a player hide again after a moment), or this
-   * was said of it before, and a picture since then shows it (o.meant, { ref, desc }; the page may have
-   * made it anew). o.not: the same for one that no picture has shown since. Else what is there now, as from
-   * at(), and note: which control has given way to something that is none.
+   * was said of it before, and a picture since then shows it where it is now (o.meant, see pictureTaken).
+   * o.not: one that this was said of and that no picture has shown since, { ref, desc, x, y (the point), at
+   * (its place) }. Either may have been made anew by the page: then it is one described the same in the same
+   * place; the "Delete" of another row is not. Else what is there now, as from at(), and note: which control
+   * has given way to something that is none.
    */
   async function atCheck(o) {
     await nextFrame();
@@ -2253,35 +2255,20 @@ export function cctetherPageLib() {
     if (!ctl) return { ...now, note: was.ctl ? `Before the mouse arrived, ${was.desc} was there.` : '' };
     const old = refEl(was.ctl);
     const pictured = shotMarks.get(o.shot)?.shown.get(ctl);
-    const is = (c) => !!c && (ref(ctl) === c.ref || (!refEl(c.ref) && labelIn(ctl) === c.desc));
+    const place = pageRect(ctl);
+    const anew = (c) => !refEl(c.ref) && labelIn(ctl) === c.desc;
+    const isNot = (c) => ref(ctl) === c.ref || (anew(c) && (sameRect(place, c.at) || (Math.abs(o.x - c.x) <= 2 && Math.abs(o.y - c.y) <= 2)));
+    const isMeant = (c) => (ref(ctl) === c.ref || anew(c)) && sameRect(place, c.at) && shownNow(ctl);
     const same = () => {
-      if (pictured && shownNow(ctl) && sameRect(pageRect(ctl), pictured)) return true;
-      if (is(o.not)) return false;
-      if (is(o.meant)) return true;
+      if (pictured && shownNow(ctl) && sameRect(place, pictured)) return true;
+      if (o.not && isNot(o.not)) return false;
+      if (o.meant && isMeant(o.meant)) return true;
       if (ctl === old) return was.seen || !shownNow(ctl);
       if (!old || !rendered(old)) return madeAnew(was, hit) === ctl;
       const m = measure(old);
       return !m.__error && previews(ctl, linkAround(old), old, m.box, hit, was.href);
     };
-    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: { ref: ref(ctl), desc: labelIn(ctl) } };
-  }
-
-  /**
-   * Does the part o.clip (page px) of the page show the control that atCheck named: o.ref, or if the page has
-   * made it anew, the one described the same (o.desc) at the point o.x, o.y?
-   */
-  function seenIn(o) {
-    if (o.doc !== docToken) return false;
-    let el = refEl(o.ref);
-    if (!el) {
-      const now = controlAt(deepElementFromPoint(o.x, o.y));
-      if (now && labelIn(now) === o.desc) el = now;
-    }
-    if (!el || !shownNow(el)) return false;
-    const m = measure(el);
-    if (m.__error || m.covered) return false;
-    const [x, y] = [m.x + window.scrollX - o.clip.x, m.y + window.scrollY - o.clip.y];
-    return x >= 0 && y >= 0 && x < o.clip.width && y < o.clip.height;
+    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: { ref: ref(ctl), desc: labelIn(ctl), at: place } };
   }
 
   /**
@@ -2409,10 +2396,13 @@ export function cctetherPageLib() {
    * (articles of Wikipedia) it never comes to an end, while their process takes more and more memory.
    * So for that moment (no window is that narrow) the page and its body keep their sizes, and with
    * them the places that they and what is in them are scrolled to. What is taller all the same (parts
-   * as wide as the window) is cut off. Not by a <style>: the page would see that.
+   * as wide as the window) is cut off. Not by a <style>: the page would see that. It is taken away again
+   * once the picture is over, or here if that call never comes (the debugger has been let go of).
    */
   let sizeKept = null;
+  let sizeKeptFor = 0;
   function keepSize(on) {
+    clearTimeout(sizeKeptFor);
     const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
     if (on) {
       const se = document.scrollingElement || document.documentElement;
@@ -2422,6 +2412,7 @@ export function cctetherPageLib() {
       sizeKept ??= new CSSStyleSheet();
       sizeKept.replaceSync(`@media (max-width:8px){html{${least(`${se.scrollWidth}px`, `${se.scrollHeight}px`)}}${body}}`);
       others.push(sizeKept);
+      sizeKeptFor = setTimeout(keepSize, 30_000, false); // (longer than a picture may take: PICTURE_MS)
     }
     document.adoptedStyleSheets = others;
   }
@@ -2505,10 +2496,13 @@ export function cctetherPageLib() {
 
   /** As many of the things that stick out of one fixed or sticky box are recorded. */
   const OUTSIDE_MAX = 50;
+  const NOWHERE = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+  const ANYWHERE = { left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity };
   /**
    * What can be seen of a fixed or sticky element beside it: a box of no size often holds the button of a
-   * chat, or a bar its open menu. Only the outermost of such things, each with its own place. (out.more: there
-   * may be others, too many or too slow to find.)
+   * chat, or a bar its open menu. Only the outermost of such things, each with its own place. If they are too
+   * many or too slow to find, out.more is the part of the page that the others are in (all of it, if even
+   * that takes too long).
    */
   function outside(bar, end) {
     const out = [];
@@ -2517,13 +2511,21 @@ export function cctetherPageLib() {
     const isKnown = (a) => known.some((b) => a.left >= b.left - 1 && a.top >= b.top - 1 && a.right <= b.right + 1 && a.bottom <= b.bottom + 1);
     let n = 0;
     for (const el of allInside(bar)) {
-      if (++n % 50 === 0 && performance.now() > end) { out.more = true; break; }
+      if (++n % 50 === 0 && performance.now() > end) {
+        out.more ??= { ...NOWHERE };
+        if (performance.now() > end + 50) { out.more = ANYWHERE; break; }
+      }
       const r = el.getBoundingClientRect();
+      if (out.more && r.width >= 1 && r.height >= 1) {
+        const [m, x, y] = [out.more, window.scrollX, window.scrollY];
+        out.more = { left: Math.min(m.left, r.left + x), top: Math.min(m.top, r.top + y), right: Math.max(m.right, r.right + x), bottom: Math.max(m.bottom, r.bottom + y) };
+      }
+      if (out.more) continue;
       if (!(r.width >= 1 && r.height >= 1) || isKnown(r) || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
       const seen = clipBy(cutters(el), r); // (not what is only scrolled away in it)
       if (!visiblePart(seen, r) || isKnown(seen)) continue;
       known.push(seen);
-      if (out.push(el) === OUTSIDE_MAX) { out.more = true; break; }
+      if (out.push(el) === OUTSIDE_MAX) out.more = { ...NOWHERE };
     }
     return out;
   }
@@ -2538,16 +2540,17 @@ export function cctetherPageLib() {
    * a big box that shows only something in a corner (`parts`: the places of what was met in it).
    * What is outside the window can't be looked up: it counts as on top. So do the biggest ones if
    * looking takes long: on a page with very many of them, one point alone can take milliseconds.
-   * What sticks out of one of them is listed by itself (more: { sx, sy, of } the bars where that is not all).
+   * What sticks out of one of them is listed by itself (more: the bars where that is not all, each with the
+   * part of the page that the rest is in).
    */
   function barsShown(bars) {
     const end = performance.now() + 200;
     const els = new Set(bars);
     const [sx, sy, W, H] = [window.scrollX, window.scrollY, vw(), vh()];
-    const more = { sx, sy, of: [] };
+    const more = [];
     for (const bar of bars) {
       const out = outside(bar, end - 100);
-      if (out.more) more.of.push(new WeakRef(bar));
+      if (out.more) more.push({ desc: tagDesc(bar), r: out.more });
       for (const el of out) els.add(el);
     }
     let looking = true;
@@ -2613,7 +2616,8 @@ export function cctetherPageLib() {
   /**
    * For a point of full-page screenshot o.key, once the page is at another scroll position: is
    * something else there now because an element stays in the window? o: page point px, py, which
-   * is viewport point x, y now. { was: the element the screenshot shows there, which has moved on }
+   * is viewport point x, y now. { was: the element the screenshot shows there, which has moved on },
+   * { maybe: the same, where not each of very many was noted }
    * or { over: the one that covers the point now and is not there in the screenshot }, or {}.
    */
   function shotBars(o) {
@@ -2627,12 +2631,8 @@ export function cctetherPageLib() {
       if (shown === 'maybe' && isUnder(el, o.x, o.y)) continue; // (a small thing on a big background)
       if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: `${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
     }
-    // Of these not all is noted. What is in them is still at the same place in the window.
-    for (const w of bars.more.of) {
-      const hit = pageElementFromPoint(o.px - bars.more.sx, o.py - bars.more.sy);
-      const el = w.deref();
-      if (hit && el && composedContains(el, hit) && !onlyBackground(hit, o.px - bars.more.sx, o.py - bars.more.sy)) return { was: `${tagDesc(hit)}, which does not scroll with the page, and the page has scrolled since` };
-    }
+    const near = bars.more.find(({ r }) => o.px >= r.left && o.py >= r.top && o.px < r.right && o.py < r.bottom);
+    if (near) return { maybe: `something that belongs to ${near.desc}, which does not scroll with the page, and the page has scrolled since` };
     for (let n = pageElementFromPoint(o.x, o.y); n && !isRootEl(n); n = parentOf(n)) {
       if (!stays(n)) continue;
       const b = bars.find((x) => x.el.deref() === n);
@@ -2644,34 +2644,71 @@ export function cctetherPageLib() {
   /** What isControl() may be true of. */
   const MAYBE_CONTROL = 'a[href],area[href],button,input,select,textarea,summary,[role],[contenteditable]';
 
+  /** drawnNow()(el): is el neither hidden nor transparent, nor just being faded in or out? */
+  function drawnNow() {
+    const fading = new Set(allDocs().flatMap((d) => d.getAnimations()).filter((a) => a.transitionProperty === 'opacity').map((a) => a.effect?.target));
+    return (el) => {
+      if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      for (let n = fading.size ? el : null; n; n = parentX(n)) if (fading.has(n)) return false;
+      return true;
+    };
+  }
+
+  /**
+   * The picture o.key of the part o.clip (page px) has been taken. It shows only those controls that could be
+   * seen before (shotState) and still can. Is o.asked among them, the control that a click at a point was
+   * refused for (atCheck, `new`, with the point x, y and the page's token doc)? Then its place, else null.
+   */
+  function pictureTaken(o) {
+    const { shown, controls } = shotMarks.get(o.key) ?? {};
+    if (!shown) return null;
+    const drawn = drawnNow();
+    for (const w of controls.splice(0)) {
+      const el = w.deref();
+      if (el && !drawn(el)) shown.delete(el);
+    }
+    const c = o.asked;
+    if (!c || c.doc !== docToken) return null;
+    let el = refEl(c.ref);
+    if (!el) { // made anew?
+      const now = controlAt(deepElementFromPoint(c.x, c.y));
+      if (now && labelIn(now) === c.desc) el = now;
+    }
+    if (!el || !shown.has(el)) return null;
+    const r = topRect(el);
+    const [x, y] = [(r.left + r.right) / 2 + window.scrollX - o.clip.x, (r.top + r.bottom) / 2 + window.scrollY - o.clip.y];
+    return x >= 0 && y >= 0 && x < o.clip.width && y < o.clip.height ? shown.get(el) : null;
+  }
+
   function shotState(page) {
     const fixed = [];
     const marks = new WeakMap();
     // The controls that a picture taken now shows, each with its place (for atCheck). Looked at one by one,
     // so only those in the window: is it on top there, too? (What hides it may go away under the mouse.)
     const shown = new WeakMap();
-    const fading = new Set(allDocs().flatMap((d) => d.getAnimations()).filter((a) => a.transitionProperty === 'opacity').map((a) => a.effect?.target));
-    let looks = 0;
+    const controls = [];
+    const drawn = drawnNow();
     const isShown = (el) => {
       const c = meet(topRect(el), viewport());
-      if (!(c.right > c.left && c.bottom > c.top) || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-      if (++looks > 2000 || controlAt(deepElementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2)) !== el) return false;
-      for (let n = fading.size ? el : null; n; n = parentX(n)) if (fading.has(n)) return false;
-      return true;
+      return c.right > c.left && c.bottom > c.top && drawn(el) && controls.length < 2000
+        && controlAt(deepElementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2)) === el;
     };
     let n = 0;
     const scan = (root) => {
       for (const el of root.querySelectorAll('*')) {
         if (++n > 60000) return;
         if (el.scrollTop || el.scrollLeft) marks.set(el, [el.scrollTop, el.scrollLeft]);
-        if (el.matches(MAYBE_CONTROL) && isShown(el)) shown.set(el, pageRect(el));
+        if (el.matches(MAYBE_CONTROL) && isShown(el)) {
+          shown.set(el, pageRect(el));
+          controls.push(new WeakRef(el));
+        }
         if (page && el.ownerDocument === document && !isRootEl(el) && stays(el)) fixed.push(el);
         if (el.shadowRoot) scan(el.shadowRoot);
       }
     };
     for (const d of allDocs()) scan(d);
     const key = nextMark++;
-    shotMarks.set(key, { marks, shown, bars: page ? barsShown(fixed) : null });
+    shotMarks.set(key, { marks, shown, controls, bars: page ? barsShown(fixed) : null });
     while (shotMarks.size > 25) shotMarks.delete(shotMarks.keys().next().value);
     return { key, frames: frames().map((f) => ({ ...frameRecord(f), top: onTop(f.el) })) };
   }
@@ -3989,7 +4026,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, seenIn, keepSize,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

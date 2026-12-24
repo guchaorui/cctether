@@ -424,7 +424,7 @@ export async function shotPoint(s, tabId, id, x, y) {
       b = await look();
     }
     const again = 'Take a new screenshot and use its number.';
-    if (b.was) throw new ToolError('stale_screenshot', `Not done: that point of screenshot ${id} is on ${b.was}. ${again}`);
+    if (b.was || b.maybe) throw new ToolError('stale_screenshot', `Not done: that point of screenshot ${id} ${b.was ? `is on ${b.was}` : `may be on ${b.maybe}`}. ${again}`);
     if (b.over) throw new ToolError('stale_screenshot', `Not done: ${b.over}, which does not scroll with the page, now covers what screenshot ${id} shows at that point. ${again}`);
   }
   // What is at the point itself: the frames there and the areas that scroll there must be as
@@ -524,18 +524,26 @@ function takePicture(ctx, params, timeoutMs) {
   chrome.tabs.onActivated.addListener(noteShown);
   let size = null;
   let sent = false;
+  let kept = false; // keepSize
+  // Too late: it is another page now, and the call may be over (lost).
+  const still = (end) => {
+    if (s.docGen !== docGen) navigated();
+    inTime(end);
+  };
   const answer = (async () => {
     const end = Date.now() + timeoutMs;
     await pictureOver(s, end);
     size = await tabSize(tabId);
     const zoom = hold && await pageZoom(tabId);
-    // (Not every document can have it, one of XML for instance.)
-    if (beyond) await s.lib('keepSize', [true], { timeoutMs: upTo(end, timeoutMs) }).catch(() => {});
+    still(end);
+    if (beyond) {
+      kept = true;
+      // (Not every document can have it, one of XML for instance.)
+      await s.lib('keepSize', [true], { timeoutMs: upTo(end, timeoutMs), retry: false, check: () => still(end) }).catch(() => {});
+    }
     while (s.scopeCheck) await s.scopeCheck; // (send would wait for it, after what is checked here)
     if (s.dialog) throw dialogError(tabId, s.dialog);
-    // Too late: it is another page now, and the call may be over (lost).
-    if (s.docGen !== docGen) navigated();
-    inTime(end);
+    still(end);
     sent = true;
     if (hold) sendViewport(s, hold, zoom).catch(() => {});
     const r = await s.send('Page.captureScreenshot', params, { timeoutMs: upTo(end, timeoutMs) });
@@ -552,13 +560,15 @@ function takePicture(ctx, params, timeoutMs) {
     off();
     const now = await tabSize(tabId);
     chrome.tabs.onActivated.removeListener(noteShown);
-    if (s.closed || !sent) return; // (nothing of this one is under way)
+    if (s.closed) return;
+    // (Should this fail, the page does it itself after a while.)
+    if (kept) await s.lib('keepSize', [false], { timeoutMs: 1000, retry: false }).catch(() => {});
+    if (!sent) return; // (nothing of this one is under way)
     if (gone) s.picture = null;
     const resized = size && now && (now.width !== size.width || now.height !== size.height);
     ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
     if (gone || resized) await fitTab(s, tabId, Date.now() + 10_000);
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
-    if (beyond && !gone) await s.lib('keepSize', [false], { timeoutMs: 1000 });
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
 }
@@ -840,8 +850,10 @@ async function pageShot(ctx, args) {
     key: m.key, frames: m.frames,
     x0: clip.x, y0: clip.y, rx: clip.width / size.width, ry: clip.height / size.height, w: size.width, h: size.height,
   });
-  // Can the control be seen in it that a click at a point was refused for? From now on it may be meant.
-  if (s.cameUp && !s.cameUp.shown && await s.lib('seenIn', [{ ...s.cameUp, clip }]).catch(() => false)) s.cameUp.shown = id;
+  // Is the control in it that a click at a point was refused for? From now on it may be meant.
+  const asked = s.cameUp?.shown ? null : s.cameUp;
+  const at = await s.lib('pictureTaken', [{ key: m.key, clip, asked }]).catch(() => null);
+  if (at) Object.assign(asked, { shown: id, at });
   let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;
   desc += ` This is screenshot ${id}: to click, hover or scroll at a point you see in it, pass the point's image x, y with screenshot: ${id}`
     + `${mode === 'full page' ? ' (the page is scrolled to it first if needed)' : ''}; cctether converts them.`;

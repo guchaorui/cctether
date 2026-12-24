@@ -272,8 +272,8 @@ async function moveToPoint(ctx, p, { modifiers, shot }) {
   const { s, deadline } = ctx;
   const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
-  const { doc, shown, ref, desc } = s.cameUp ?? {};
-  const last = doc === p.was.doc ? { ref, desc } : null;
+  const last = s.cameUp?.doc === p.was.doc ? s.cameUp : null;
+  const shown = last?.shown;
   const c = await lastLook(ctx, 'atCheck', {
     x: p.x, y: p.y, was: p.was, shot: p.shot,
     not: last && !(shown && (shot == null || shot >= shown)) ? last : null,
