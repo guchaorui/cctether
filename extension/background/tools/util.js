@@ -76,6 +76,9 @@ export function localNote(url) {
 /** What Claude can do with a PDF, where its address and title have been said. */
 export const PDF_NOTE = "It is a PDF, whose text cctether can't read: take a screenshot to see it, and scroll to see more.";
 
+/** Why Chrome let go of the tab and no page came. */
+export const OTHER_PROGRAM = 'the address seems to be one that another program opens (like mailto:), and Chrome may be asking the user about it.';
+
 /**
  * Normalise a user/Claude-supplied URL. "example.com" → "https://example.com",
  * "localhost:3000" → "http://localhost:3000". Rejects javascript: URLs.

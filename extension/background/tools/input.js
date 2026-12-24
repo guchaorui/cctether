@@ -2,7 +2,7 @@
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
 import { ToolError, tooLateError } from './errors.js';
-import { q, untrusted, sleep, localNote, PDF_NOTE } from './util.js';
+import { q, untrusted, sleep, localNote, PDF_NOTE, OTHER_PROGRAM } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, isMac } from './browser.js';
@@ -157,6 +157,8 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (s.endReason === 'tab_closed') return 'The tab was closed.';
     return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;
   }
+  // (Chrome lets go of the tab before it tells of a page that extensions can't control.)
+  const newPage = w.st.committed || (s.endReason === 'chrome' && !w.st.sameDoc);
   if (t.url !== beforeUrl || w.st.committed) {
     const status = w.st.status ? ` (HTTP ${w.st.status})` : '';
     let where = t.url;
@@ -170,14 +172,15 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     } else if (w.st.error) {
       notes.push(`The page went to ${where}, but that could not be loaded: ${w.st.error}${status}.${quiet ? '' : localNote(t.url)}`);
     } else {
-      notes.push(`The page ${w.st.committed ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
+      notes.push(`The page ${newPage ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
     }
     if (w.st.mime === 'application/pdf') notes.push(PDF_NOTE);
     // Pages with a router change the address first, and then what they show.
-    if (!w.st.committed && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
+    if (!newPage && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
       notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
     }
   }
+  if (t.url === beforeUrl && newPage && !w.st.committed && w.st.requested && !loading) notes.push(`No new page came: ${OTHER_PROGRAM}`);
   if (newTabs) {
     for (const { tab: nt, asked } of await openedTabs(w, newTabs)) {
       if (await isShared(nt)) {

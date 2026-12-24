@@ -1,7 +1,7 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
-import { q, clip, normalizeUrl, withTimeout, localNote, PDF_NOTE } from './util.js';
+import { q, clip, normalizeUrl, withTimeout, localNote, PDF_NOTE, OTHER_PROGRAM } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
@@ -66,13 +66,15 @@ export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
       if (id === tabId && info.status === 'complete' && !tab.pendingUrl) finish(true);
     };
     const onRemoved = (id) => { if (id === tabId) finish(false); };
+    const look = () => chrome.tabs.get(tabId).then((t) => {
+      if (t.status === 'complete' && !t.pendingUrl && t.url) finish(true);
+    }, () => finish(false));
     const timer = setTimeout(() => finish(false), timeoutMs);
-    const poll = setInterval(() => { if (stop()) finish(false); }, 100);
+    // (Not every end has an event: when another program takes the address, the tab just stops loading.)
+    const poll = setInterval(() => { if (stop()) finish(false); else look(); }, 100);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
-    chrome.tabs.get(tabId).then((t) => {
-      if (t.status === 'complete' && !t.pendingUrl && t.url && t.url !== '') finish(true);
-    }, () => finish(false));
+    look();
   });
 }
 
@@ -185,6 +187,7 @@ function loadNote(st, loaded, waited, url, dialog) {
   if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
   if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
   if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
+  if (loaded && st && !st.committed && url === 'about:blank') return `But no page came: ${OTHER_PROGRAM} `;
   const notes = [];
   if (st?.status >= 400) notes.push(`But the server answered with HTTP ${st.status}.${localNote(url)}`);
   if (st?.mime === 'application/pdf') notes.push(PDF_NOTE);

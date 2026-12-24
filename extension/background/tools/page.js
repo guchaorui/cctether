@@ -3,7 +3,7 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError } from './errors.js';
-import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE } from './util.js';
+import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE, OTHER_PROGRAM } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, timesReturned } from '../tabs.js';
 import {
@@ -90,13 +90,19 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
     // for Claude to see, and cctether doesn't attach.
     return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
   }
-  let msg = loadedText(t, st, ok, timeoutMs);
+  // Chrome let go of the tab before it said what came: a page extensions can't control, or none at
+  // all, as for an address that another program opens. The tab's own address tells which.
+  if (st && !st.committed) {
+    st.committed = await chrome.tabs.get(tab.id).then((x) => x.url !== tab.url, () => false);
+    st.stopped = ok && !st.committed;
+  }
+  let msg = st?.stopped ? `No new page came: ${OTHER_PROGRAM} The tab shows ${t.url}.` : loadedText(t, st, ok, timeoutMs);
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
       msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
-    } else if (st?.mime === 'application/pdf') {
+    } else if (st?.stopped || st?.mime === 'application/pdf') {
       msg += ` So it did not wait for ${what}.`;
     } else {
       const s = await session(tab.id, ctx);

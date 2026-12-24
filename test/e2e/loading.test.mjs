@@ -31,6 +31,8 @@ const html = (title, body) => `<!doctype html><title>${title}</title>${body}`;
 const PDF = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
   + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
 
+const STORE = 'https://chromewebstore.google.com/';
+
 const PAGES = {
   '/plain': html('Plain', '<p>plain page</p>'),
   '/other': html('Other', '<p>other page</p>'),
@@ -68,7 +70,7 @@ const PAGES = {
   // Chrome loads the next page in advance, and shows it at once when the link is clicked.
   '/ahead': html('Ahead', `<p><a href="/plain?ahead">on</a></p>
     <script type="speculationrules">{ "prerender": [{ "source": "list", "urls": ["/plain?ahead"], "eagerness": "immediate" }] }</script>`),
-  '/links': html('Links', ['/plain', '/204', '/doc.pdf', '/alert', '/404', '/meta', '/jsload', '/embed']
+  '/links': html('Links', ['/plain', '/204', '/doc.pdf', '/alert', '/404', '/meta', '/jsload', '/embed', '/store', '/program']
     .map((p) => `<p><a href="${p}">to ${p}</a></p>`).join('') + '<p><a href="/nowhere">to nowhere</a></p>'),
 };
 
@@ -82,6 +84,8 @@ before(async () => {
       case '/never': return;
       case '/204': res.writeHead(204).end(); return;
       case '/nowhere': res.writeHead(302, { location: `http://localhost:${closed}/` }).end(); return;
+      case '/store': res.writeHead(302, { location: STORE }).end(); return;
+      case '/program': res.writeHead(302, { location: 'cctether-test:x' }).end(); return;
       case '/302': res.writeHead(302, { location: '/plain?302' }).end(); return;
       case '/download': res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.bin"' }).end('data'); return;
       case '/doc.pdf': send(PDF, 200, 'application/pdf'); return;
@@ -110,7 +114,8 @@ before(async () => {
   await new Promise((r) => { other.listen(0, '127.0.0.1', r); });
   closed = other.address().port;
   await new Promise((r) => { other.close(r); });
-  browser = await launchChrome({ extensions: [EXT], headless: process.env.CCTETHER_HEADED !== '1' });
+  // (Chrome's store, which no extension controls, is never really asked.)
+  browser = await launchChrome({ extensions: [EXT], headless: process.env.CCTETHER_HEADED !== '1', args: [`--host-resolver-rules=MAP chromewebstore.google.com 127.0.0.1:${closed}`] });
   sw = await browser.extensionWorker(EXT_ID);
   const { targetId } = await browser.cdp.send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/options/options.html` });
   ui = await browser.cdp.attach(targetId);
@@ -241,6 +246,26 @@ test('navigate says how it ended', async () => {
   // A dialog freezes the page, so its load can't end.
   assert.equal(await to('/alert'), 'Opened /alert (HTTP 200): "Alert". While it was loading, a JavaScript alert dialog saying "hello there" opened. '
     + 'The page is frozen until it is closed: call handle_dialog first (accept: true or false).');
+});
+
+test('Chrome lets go of the tab before the page comes: a page of its own, or another program', async () => {
+  const other = 'No new page came: the address seems to be one that another program opens (like mailto:), and Chrome may be asking the user about it.';
+  const soon = async (tool, args) => {
+    const r = await call(tool, args);
+    assert.ok(r.ms < 5000, `${tool} ${js(args)}: ${r.ms} ms`);
+    return r.text.replace(/^Clicked link "[^"]*" at \(\d+, \d+\)\. /, '');
+  };
+  // More than once: the tab may or may not have stopped loading by the time it is looked at.
+  for (let i = 0; i < 4; i++) {
+    const tab = await newTab('/links', { active: true });
+    assert.equal(await soon('click', { tab, text: 'to /program' }), other);
+    assert.equal(await soon('navigate', { tab, url: 'cctether-test:x' }), `${other} The tab shows /links.`);
+    assert.equal(await soon('navigate', { tab, url: `${base}/program`, wait_for: { text: 'x' } }), `${other} The tab shows /links. So it did not wait for the text "x".`);
+  }
+  assert.ok((await soon('open_tab', { url: `${base}/program` })).includes(`: "about:blank" about:blank. But ${other.replace('No new', 'no')} It is now`));
+  const tab = await newTab('/links', { active: true });
+  assert.match(await soon('click', { tab, text: 'to /store' }), /^The page navigated to https:\/\/chromewebstore\.google\.com\/: "[^"]*"\.$/);
+  assert.match(await soon('navigate', { tab: await newTab(), url: `${base}/store` }), /^Loaded https:\/\/chromewebstore\.google\.com\/: "/);
 });
 
 test('navigate: reload, back and forward end in the same ways', async () => {
