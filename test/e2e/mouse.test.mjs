@@ -107,9 +107,10 @@ const PAGES = {
     <script>window.down = []; window.up = []; addEventListener('mousedown', (e) => down.push(e.target.id)); addEventListener('mouseup', (e) => up.push(e.target.id));</script>`,
   'body { margin: 0 } .line { height: 50px } #drop { position: fixed; right: 40px; top: 120px; width: 100px; height: 40px; background: #cde }'),
 };
+PAGES['/menu-frame'] = `<!doctype html><title>Menu</title><h1>Shop</h1><iframe style="width:600px;height:600px" srcdoc="${PAGES['/menu'].replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`;
 PAGES['/moving'] = `${PAGES['/still']}<div id="dot" style="position:fixed;right:0;bottom:0;width:20px;height:20px;background:red"></div>
   <script>let n = 0; (function f() { dot.style.bottom = (n++ % 300) + 'px'; requestAnimationFrame(f); })();</script>`;
-PAGES['/reveal'] = page('Reveal', `<div style="height:3000px"></div><p id="far">Far down</p><div style="height:2000px"></div><div id="swap">First</div><div style="height:2000px"></div>
+PAGES['/reveal'] = page('Reveal', `<div style="height:3000px"></div><p id="far">Far down</p><div style="height:2000px"></div><div id="swap">First</div><div style="height:2000px"></div><div id="none" hidden>Nowhere</div><div id="off" style="position:absolute;left:-900px;top:9000px">Outside</div>
   <script>const seen = (el, fn) => new IntersectionObserver((e, o) => { if (e[0].isIntersecting) { o.disconnect(); fn(); } }).observe(el);
     seen(far, () => { far.animate([{ translate: '0 0' }, { translate: '0 60px' }], { duration: 300, fill: 'forwards' }); }); seen(swap, () => { swap.outerHTML = '<div id="swap">Second</div>'; });</script>`);
 const LONG = '<div style="height:3000px">long</div>';
@@ -276,7 +277,7 @@ test('what lies under a bar that stays in place is scrolled clear; if that is no
   }
   // At the end of the page there is nothing left to scroll.
   const t = await fails('click', { selector: '#last' }, 'no_element');
-  assert.match(t, /^Did not click button "Send": footer lies over it and does not scroll with the page \(scrolling did not bring it out\), and button "Accept all" \(ref \d+\) in it would get the click\. Close or move what covers it first/);
+  assert.match(t, /^Did not click button "Send": footer lies over it, also after scrolling, and button "Accept all" \(ref \d+\) in it would get the click\. Close or move what covers it first/);
   assert.match(await fails('click', { text: 'Send' }, 'no_element'), /button "Accept all"/);
   assert.deepEqual(await got(), []);
   // Where the bar has no control, as before: the click goes ahead and the result says where.
@@ -296,7 +297,7 @@ test('behind an open dialog nothing is scrolled, and no button of the dialog is 
   await open('/modal');
   assert.match(await ok('click', { selector: '#b1' }), /Note: div#backdrop .* was on top of it at that point/, 'the backdrop often closes it');
   assert.deepEqual(await got(), ['backdrop']);
-  assert.match(await fails('click', { selector: '#b2' }, 'no_element'), /^Did not click button "Also behind": div#backdrop lies over it and does not scroll with the page, and button "Yes, delete" \(ref \d+\) in it would get the click\./);
+  assert.match(await fails('click', { selector: '#b2' }, 'no_element'), /^Did not click button "Also behind": div#backdrop lies over it, and button "Yes, delete" \(ref \d+\) in it would get the click\./);
   assert.deepEqual(await inPage('[log.length, scrollY]'), [0, 0]);
 });
 
@@ -356,6 +357,10 @@ test('an entry of a menu that opens under the mouse and closes when the page scr
   await ok('hover', { selector: '#trigger' });
   assert.match(await ok('click', { selector: '#item' }), /^Clicked div "Games ?New" at .* Note: link "Games" in it got the click\./);
   assert.deepEqual(await got(), ['two', 'one', 'three']);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  await open('/menu-frame');
+  await ok('hover', { selector: '#trigger' });
+  assert.match(await ok('click', { selector: '#item' }), /^Clicked div "Games ?New" in a frame at .* Note: link "Games" in a frame in it got the click\./);
 });
 
 test('something else on top still gets the click, and the result says so', async () => {
@@ -416,12 +421,14 @@ for (const path of ['/still', '/moving']) {
   });
 }
 
-test('scroll to an element that the page moves, or replaces, once it comes into view', async () => {
+test('scroll to an element that the page moves, or replaces, once it comes into view, or that has no place to be seen', async () => {
   await open('/reveal');
   const t = await ok('scroll', { selector: '#far' });
   const at = await inPage('(() => { const r = far.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2].map(Math.round); })()');
   assert.deepEqual(t.match(/centre is now at \((\d+), (\d+)\)/).slice(1).map(Number), at, t);
   assert.match(await ok('scroll', { selector: '#swap' }), /^Scrolled div "First" into view; the page has taken it out or replaced it since, so find it again\. Page scroll position: /);
+  assert.match(await ok('scroll', { selector: '#none' }), /^Did not scroll to div "Nowhere": the page hides it, so it has no place there\. Page scroll position: /);
+  assert.match(await ok('scroll', { selector: '#off' }), /^Tried to scroll div "Outside" into view, but it is not in the viewport: .* Its centre is now at \(-\d+, \d+\)\. Page scroll position: /);
 });
 
 test('scrolling over a map, a canvas, another site\'s frame or a PDF: no "already at the bottom", and the page is not scrolled on top of it', async () => {

@@ -1930,7 +1930,12 @@ export function cctetherPageLib() {
 
   /** A point on what the mouse is on now ({ x, y }), or null. */
   function mouseSpot() {
-    const on = [...document.querySelectorAll(':hover')].at(-1);
+    let on = null;
+    for (let d = document; d;) {
+      const n = [...d.querySelectorAll(':hover')].at(-1);
+      on = n ?? on;
+      d = n && (isFrameEl(n) ? frameDoc(n) : n.shadowRoot);
+    }
     if (!on) return null;
     const r = topRect(on);
     const [x, y] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
@@ -1984,7 +1989,7 @@ export function cctetherPageLib() {
       out.off = letsThrough(el, hit);
       if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
         const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
-        out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it and does not scroll with the page${scrolled ? ' (scrolling did not bring it out)' : ''}, ${what}. `
+        out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it${scrolled ? ', also after scrolling' : ''}, ${what}. `
           + `Close or move what covers it first (look at a screenshot).${isFrameEl(hit) ? '' : ` ${IF_MEANT}`}`;
       } else if (ctl && !composedContains(ctl, el) && !previews(ctl, linkAround(el), el, box, hit)) {
         out.rival = named(ctl);
@@ -3265,7 +3270,8 @@ export function cctetherPageLib() {
 
   /**
    * Where the middle of the element o.ref is once the page stands still (at most o.ms; at: null if
-   * the page took it out meanwhile), whether it can be seen there, and scrollState().
+   * the page took it out meanwhile), whether it can be seen there, hidden: whether it has no place
+   * in the page at all, and scrollState().
    */
   async function scrolledTo(o) {
     const el = resolve(o);
@@ -3275,7 +3281,8 @@ export function cctetherPageLib() {
     const st = scrollState({});
     if (el.__error || !el.isConnected) return { ...st, at: null, seen: false };
     const r = topRect(el);
-    return { ...st, at: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, seen: !where(el) };
+    const hidden = !el.checkVisibility();
+    return { ...st, at: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, seen: !hidden && !where(el), hidden };
   }
 
   function scrollTo(o) {

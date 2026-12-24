@@ -1097,12 +1097,15 @@ async function scrollNow(ctx, args) {
   if (hasEl && args.direction == null) {
     let r = await bringIn(s, tab.id, 'scrollTo', elTarget(args));
     let st = await rest(ctx, 'scrolledTo', { ref: r.ref, doc: r.doc }, 1000);
-    if (st.at && !st.seen) { // something else was still moving the page
+    if (st.at && !st.seen && !st.hidden) { // something else was still moving the page
       r = await bringIn(s, tab.id, 'scrollTo', { ref: r.ref, doc: r.doc });
       st = await rest(ctx, 'scrolledTo', { ref: r.ref, doc: r.doc }, 1000);
     }
-    const now = st.at ? `its centre is now at (${st.at.x}, ${st.at.y}).` : 'the page has taken it out or replaced it since, so find it again.';
-    return { content: [text(`Scrolled ${r.desc} into view; ${now} ${scrollSummary(st)}`)] };
+    let done = `Scrolled ${r.desc} into view; its centre is now at (${st.at?.x}, ${st.at?.y}).`;
+    if (!st.at) done = `Scrolled ${r.desc} into view; the page has taken it out or replaced it since, so find it again.`;
+    else if (st.hidden) done = `Did not scroll to ${r.desc}: the page hides it, so it has no place there.`;
+    else if (!st.seen) done = `Tried to scroll ${r.desc} into view, but it is not in the viewport: something else moves the page or it, or cuts it off. Its centre is now at (${st.at.x}, ${st.at.y}).`;
+    return { content: [text(`${done} ${scrollSummary(st)}`)] };
   }
   const dir = args.direction ?? 'down';
   let x;
