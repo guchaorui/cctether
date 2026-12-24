@@ -433,15 +433,17 @@ async function tabSize(tabId) {
 
 /** How long after the page has gone its picture may still come. */
 const PICTURE_LOST_MS = 1000;
+/** How long after the end of its call a picture may still keep others waiting (longer while a dialog is open). */
+const PICTURE_STUCK_MS = 30000;
 
 /**
  * Page.captureScreenshot. While Chrome takes a picture of a part of the page, the tab has another
  * size, and afterwards it gets the size back that it had at the start. Whatever else changes the
  * size in between leaves the user's tab at a wrong one: a second picture, another viewport, the
- * window being resized, the debugger letting go. So a tab has one at a time, with no change of the viewport
- * meanwhile (the lane 'shot', debugger.js), until Chrome has answered, which can be long after the
- * call has ended (a dialog, a time limit): pictureRest. If the size was changed all the same, or
- * the answer went away with the page, the tab is put right after it.
+ * window being resized, the debugger letting go. So a tab has one at a time, with no change of the
+ * viewport meanwhile (the lane 'shot', debugger.js), until Chrome has answered, which can be long
+ * after the call has ended (a dialog, a time limit): pictureRest. If the size was changed all the
+ * same, or the answer went away with the page, the tab is put right after it.
  */
 function takePicture({ s, tab, docGen, room }, params, timeoutMs) {
   const tabId = tab.id;
@@ -468,7 +470,11 @@ function takePicture({ s, tab, docGen, room }, params, timeoutMs) {
     return r;
   })();
   s.pictureRest = (async () => {
-    const gone = await Promise.race([answer.catch(() => {}).then(() => s.picture), lost]);
+    const stuck = async () => {
+      do await sleep(PICTURE_STUCK_MS); while (s.dialog);
+      return true;
+    };
+    const gone = await Promise.race([answer.catch(() => {}).then(() => s.picture && Promise.race([s.picture, stuck()])), lost]);
     off();
     if (s.closed || !size) return;
     if (gone) s.picture = null;
@@ -483,8 +489,8 @@ function takePicture({ s, tab, docGen, room }, params, timeoutMs) {
 /**
  * Give the tab the size it should have, wherever Chrome has it now. With a viewport override, that
  * is set again. Without one there is no command for it, but a picture does it: it puts back the size
- * it found, so one is taken while the tab is held at the right size by an override, which ends in the middle
- * of it. The page sees no more than one px less for a moment.
+ * it found, so one is taken while the tab is held at the right size by an override, which ends in the
+ * middle of it. The page sees no more than one px less for a moment.
  */
 async function fitTab(s, tabId) {
   s.unsettled = false;
@@ -1035,7 +1041,8 @@ async function resetViewport({ tab, s }) {
     : had ? (m) => m.vw !== before.vw || m.vh !== before.vh : () => true;
   const now = await whilePainting(s, tab.id, async () => {
     const m = await pollMetrics(s, back, RESET_SETTLE_MS);
-    // Chrome may have kept the tab at a wrong size (see takePicture), before this call or cctether's time on the tab.
+    // Chrome may have kept the tab at a wrong size (see takePicture), also from before cctether's
+    // time on the tab.
     if (s.closed || !real || (m && back(m) && !s.unsettled && await drawnWhole(s, tab.id, m))) return m;
     await fitTab(s, tab.id);
     return await pollMetrics(s, back, RESET_SETTLE_MS) ?? m;

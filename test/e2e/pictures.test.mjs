@@ -98,7 +98,7 @@ before(async () => {
 });
 
 afterEach(async () => {
-  await sw.evaluate('Object.assign(self.spy, { busy: 0, deaf: false, calls: [], pictures: [] }), true');
+  await sw.evaluate('Object.assign(self.spy, { busy: 0, next: "", lost: 0, deaf: false, calls: [], pictures: [] }), true');
   await shorterWaits(null);
   await setPaused(false);
   // What a failed test has left open would be taken for the next one's (pageOf goes by address).
@@ -173,11 +173,11 @@ async function pageOf(tab) {
 
 /**
  * In the worker: notes every picture cctether asks Chrome for, and can make one take long: `busy`
- * keeps the page busy for so many ms, so that the next picture is not done before that. deaf: Chrome
- * doesn't answer until the tab is in front.
+ * keeps the page busy for so many ms, so that the next picture is not done before that, and `next` is what the page does then. deaf: Chrome
+ * doesn't answer until the tab is in front. lost: so many pictures are never answered.
  */
 const SPY = `(() => {
-  const t = self.spy = { busy: 0, deaf: false, calls: [], pictures: [], attached: new Set() };
+  const t = self.spy = { busy: 0, next: '', lost: 0, deaf: false, calls: [], pictures: [], attached: new Set() };
   const { attach, detach } = chrome.debugger;
   chrome.debugger.attach = (target, ...a) => attach.call(chrome.debugger, target, ...a).then(() => { t.attached.add(target.tabId); });
   chrome.debugger.detach = (target) => detach.call(chrome.debugger, target).then(() => { t.attached.delete(target.tabId); });
@@ -189,12 +189,13 @@ const SPY = `(() => {
     if (method !== 'Page.captureScreenshot') return real.call(chrome.debugger, target, method, ...a);
     const p = { at: Date.now(), clip: a[0].clip, over: false };
     t.pictures.push(p);
-    const { busy } = t;
-    t.busy = 0;
-    if (busy) real.call(chrome.debugger, target, 'Runtime.evaluate', { expression: '{ const e = performance.now() + ' + busy + '; while (performance.now() < e); }' }).catch(() => {});
+    if (t.lost > 0) { t.lost--; return new Promise(() => {}); }
+    const { busy, next } = t;
+    Object.assign(t, { busy: 0, next: '' });
+    if (busy) real.call(chrome.debugger, target, 'Runtime.evaluate', { expression: '{ setTimeout(() => { ' + next + ' }, 0); const e = performance.now() + ' + busy + '; while (performance.now() < e); }' }).catch(() => {});
     const inFront = async () => { while (t.deaf && !(await chrome.tabs.get(target.tabId)).active) await new Promise((r) => { setTimeout(r, 20); }); };
     const send = () => real.call(chrome.debugger, target, method, ...a);
-    return (t.deaf ? inFront().then(send) : send()).finally(() => { p.over = true; });
+    return (t.deaf ? inFront().then(send) : send()).finally(() => { p.over = true; p.end = Date.now(); });
   };
   return true;
 })()`;
@@ -351,15 +352,14 @@ test('a picture that Chrome does not get done: the debugger lets go after 2 s, a
 test('a dialog in the middle of a picture ends the call; the next picture waits until that one is over', async () => {
   const tab = await newTab('/blocks');
   const page = await pageOf(tab);
-  await page.evaluate('addEventListener("resize", () => setTimeout(() => alert("wait"), 0), { once: true }), 1');
-  await spy('busy = 200');
-  // A viewport other than the picture's: the page notices.
-  const text = await fails('screenshot', { tab, selector: '#a' }, 'dialog_open').catch((e) => e.message);
-  if (/should fail/.test(text)) return closeTabs(tab); // (the picture was done before the page noticed)
+  await sw.evaluate('Object.assign(self.spy, { busy: 200, next: "alert(1)" }), true');
+  await fails('screenshot', { tab, selector: '#a' }, 'dialog_open');
+  assert.equal(await spy('pictures[0].over'), false, 'still in the middle');
   await ok('handle_dialog', { tab, accept: true });
-  await ok('screenshot', { tab, selector: '#b' });
-  const pictures = await spy('pictures');
-  assert.ok(pictures.length >= 2);
+  const { image } = await ok('screenshot', { tab, selector: '#b', format: 'png' });
+  assert.ok((await pixels(image.data, [[2, 2], [637, 257]])).every((p) => like(p, [255, 0, 0])));
+  const [one, two] = await spy('pictures');
+  assert.ok(one.end <= two.at, js([one, two]));
   await looksRight(tab, page, 'after the dialog');
   await closeTabs(tab);
 });
@@ -479,7 +479,7 @@ test('a call that runs out of time behind another picture: "busy", without a pic
     .then(() => null, (e) => ({ code: e.code, text: e.message }))`);
   await ok('find', { tab, selector: '#a' });
   const budget = await sw.evaluate(`(async () => { // how long a screenshot may take
-    for (let ago = 5000; ago < 200_000; ago += 500) {
+    for (let ago = 5000; ago < 200_000; ago += 1000) {
       const e = await self.cctether.runTool('screenshot', { tab: ${tab}, selector: '#nothing' }, { startedAt: Date.now() - ago }).catch((x) => x);
       if (e.code !== 'no_element') return ago;
     }
@@ -489,7 +489,7 @@ test('a call that runs out of time behind another picture: "busy", without a pic
   await sw.evaluate('Object.assign(self.spy, { deaf: true, calls: [], pictures: [] }), true');
   const one = call('screenshot', { tab, selector: '#a' });
   await inPicture();
-  const two = await late({ selector: '#b' }, budget - 1000);
+  const two = await late({ selector: '#b' }, budget - 3000);
   assert.deepEqual(two, { code: 'busy', text: `Not done: earlier screenshots or viewport changes on tab ${tab} took so long that this call's turn did not come in time. Try again.` });
   assert.equal(await spy('pictures.length'), 1);
   assert.equal(await isActive(tab), false);
@@ -502,12 +502,29 @@ test('a call that runs out of time behind another picture: "busy", without a pic
   // Its own time is over while it waits for Chrome: not brought to the front after that either.
   await ok('find', { tab, selector: '#a' });
   await sw.evaluate('Object.assign(self.spy, { deaf: true, calls: [], pictures: [] }), true');
-  await shorterWaits('(ms) => (ms === 8000 ? 3000 : ms)');
-  const slow = await late({ selector: '#a' }, budget - 1500);
+  await shorterWaits('(ms) => (ms === 8000 ? 6000 : ms)');
+  const slow = await late({ selector: '#a' }, budget - 4000);
   assert.equal(slow?.code, 'timeout', js(slow));
-  await sleep(2500);
+  assert.match(slow.text, /^The page did not answer within \S+ s \(Page\.captureScreenshot\)/);
+  await sleep(3000);
   assert.ok(!(await spy('calls')).includes('tabs.update'), 'after the end of the call');
   assert.equal(await isActive(tab), false);
+  // Chrome is still at it: the next one waits, though the call has ended.
+  const next = await late({ selector: '#a' }, budget - 3000);
+  assert.equal(next?.code, 'busy', js(next));
+  await closeTabs(tab);
+});
+
+test('a picture that Chrome never answers does not keep the next ones waiting for ever', async () => {
+  const tab = await newTab('/blocks');
+  const page = await pageOf(tab);
+  await ok('find', { tab, selector: '#a' });
+  await spy('lost = 1');
+  await shorterWaits('(ms) => (ms > 20_000 && ms <= 23_000 ? 500 : ms === 30_000 ? 700 : ms)');
+  assert.match(await fails('screenshot', { tab, selector: '#a' }, 'timeout'), /^The page did not answer/);
+  const { image } = await ok('screenshot', { tab, selector: '#b', format: 'png' });
+  assert.deepEqual(pngSize(image.data), [640, 260]);
+  await looksRight(tab, page, 'afterwards');
   await closeTabs(tab);
 });
 
