@@ -138,7 +138,7 @@ const PAGES = {
       code.addEventListener('change', () => alert('Changed'));</script>`),
   // Clearing the field moves the focus on, or takes the field away.
   '/moves-on': page('Moves on', `<input id="one" aria-label="One" value="precious"> <input id="none" aria-label="None"> <input id="two" aria-label="Two">
-    <script>one.addEventListener('input', () => { if (!one.value) setTimeout(() => two.focus(), wait); }); let wait = 0; none.addEventListener('focus', () => setTimeout(() => two.focus(), 30));</script>`),
+    <script>one.addEventListener('input', () => { if (one.value) return; if (wait) setTimeout(() => two.focus(), wait); else two.focus(); }); let wait = 0; none.addEventListener('focus', () => setTimeout(() => two.focus(), 30));</script>`),
   // A key leads to another page, which counts what still comes.
   '/leaves': page('Leaves', `<input id="a" aria-label="Go" onkeydown="location.href = '/arrives'; for (const end = performance.now() + 20; performance.now() < end;) { /* busy */ }">`),
   '/arrives': page('Arrives', `<script>let got = 0; addEventListener('keydown', () => { got++; });</script>`),
@@ -607,7 +607,7 @@ test('press_key doesn’t go on in the page that a key has led to', async () => 
   await open('/leaves');
   await ok('click', { selector: '#a' });
   const t = await ok('press_key', { key: 'ArrowDown', repeat: 50 });
-  const n = Number(t.match(/^Pressed ArrowDown (\d+) times?, not 50: then the page went to another one, which the rest was not meant for\. .*\/arrives/)?.[1]);
+  const n = Number(t.match(/^Pressed ArrowDown (\d+) times?, not 50: then the page was on its way to another one, which the rest was not meant for\. .*\/arrives/)?.[1]);
   assert.ok(n < 50, t);
   await sleep(300);
   // (One can be on its way when the page changes.)

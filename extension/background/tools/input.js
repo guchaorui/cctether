@@ -779,7 +779,7 @@ async function pressKeys({ tab, s, deadline }, args) {
   let done = 0;
   try {
     while (done < repeat) {
-      if (done && (w.st.committed || Date.now() > deadline - KEYS_REST_MS)) break;
+      if (done && (w.st.requested || Date.now() > deadline - KEYS_REST_MS)) break;
       const r = await s.input(deadline, comboEvents(combo));
       if (!r.cut) done++;
       if (r.dialog) {
@@ -788,7 +788,7 @@ async function pressKeys({ tab, s, deadline }, args) {
         return { content: [text([...lines, dialogNote(tab.id, r.dialog)].join(' '))] };
       }
     }
-    const lines = [done < repeat && w.st.committed ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: then the page went to another one, which the rest was not meant for.`
+    const lines = [done < repeat && w.st.requested ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: then the page was on its way to another one, which the rest was not meant for.`
       : done < repeat ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: the page answers so slowly that the time for this call ran out. Look at the page before you press it again.`
       : `Pressed ${args.key}${repeat > 1 ? ` ${repeat} times` : ''}.`];
     const note = await settle(s, w, tab.id, before.url, { startMs: 250, ...settleFrom(before, deadline) });

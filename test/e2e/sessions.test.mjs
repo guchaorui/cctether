@@ -477,7 +477,7 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
         // (Not kept waiting by what is held, a call can end between the pause and the resuming.)
         assert.match(r.text, how === 'blink' ? /The user has resumed it since\.$|ask the user to resume it/ : /ask the user to resume it/, where);
       }
-      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then|had been sent as key presses/, `${where}: admits it may have worked`);
+      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then|had been sent as key presses|is (most likely )?gone[.:]/, `${where}: admits it may have worked`);
     }
     await check?.(r);
     if (how === 'pause') assert.deepEqual(await setPaused(false), { ok: true });
