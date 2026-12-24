@@ -1109,7 +1109,8 @@ export function cctetherPageLib() {
     }
     // The weak ones last, labels in a picture and icon buttons named by such a label: what else says
     // the same is more likely what was meant, also when only they have the same upper and lower case.
-    const byLabelInside = (el) => iconOnly(el) && (!!norm(el.textContent) || !accName(el, '', false));
+    const ownLabel = (el) => textOfIds(el, el.getAttribute('aria-labelledby') || '') || norm(el.getAttribute('aria-label'));
+    const byLabelInside = (el) => iconOnly(el) && !ownLabel(el) && (!!norm(el.textContent) || !accName(el, '', false));
     const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
     const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
     if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;
@@ -1497,8 +1498,9 @@ export function cctetherPageLib() {
     let scripts = 0;
     let styles = 0;
     let attrs = 0;
-    const all = [clone, ...clone.querySelectorAll('*')];
-    for (const e of all) {
+    // What a <template> holds stands beside the document, but is in its HTML.
+    const everything = (from) => [...from].flatMap((e) => (e.localName === 'template' && e.content ? [e, ...everything(e.content.querySelectorAll('*'))] : [e]));
+    for (const e of everything([clone, ...clone.querySelectorAll('*')])) {
       if ((e.localName === 'script' || e.localName === 'style') && e.textContent.length) {
         const n = e.textContent.length;
         e.textContent = `/* ${n} chars removed */`;

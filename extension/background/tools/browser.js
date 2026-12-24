@@ -6,7 +6,7 @@ import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
 } from '../tabs.js';
-import { existingSession, session, dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
+import { existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 
 const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '', shared: true });
 
@@ -18,6 +18,18 @@ const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl ||
 export async function tabSummary(tabId) {
   const t = await chrome.tabs.get(tabId).catch(() => null);
   return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '', shared: false };
+}
+
+/**
+ * tabSummary once w (navWatch) says that the tab has arrived somewhere. Chrome can know of a further
+ * page that is on its way a moment before the debugger tells: then this waits for that news, so
+ * that the caller sees that it goes on (arrived(w.st) is false).
+ */
+export async function arrivedSummary(w, tabId) {
+  const t = await tabSummary(tabId);
+  const further = t.shared && arrived(w.st) && await chrome.tabs.get(tabId).then((x) => !!x.pendingUrl, () => false);
+  if (further) await w.until((st) => !arrived(st), 300);
+  return t;
 }
 
 export async function browserVersion() {
@@ -138,7 +150,7 @@ export async function openTab(args, ctx) {
       if (w && !s.closed) loaded = await w.until(arrived, left());
       if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), () => paused() || s?.endReason === 'left_group');
       if (w && s.closed) w.st.loaded = loaded;
-      t = await tabSummary(id);
+      t = await (w ? arrivedSummary(w, id) : tabSummary(id));
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
       if (!w || !loaded || s.closed || s.dialog || arrived(w.st) || hops === 5) break;
     }
@@ -187,10 +199,19 @@ function loadNote(st, loaded, waited, url, dialog) {
 /**
  * Tabs Chrome was told to close that are still there, by id: the page may be asking "Leave site?".
  * Closing such a tab once more closes it without an answer, and what was entered there is lost.
- * running: the close_tab call is still waiting; gone: settles when the tab is closed.
- * @type {Map<number, { running: boolean, gone: Promise<void> }>}
+ * running: the close_tab call is still waiting; gone: settles when the tab is closed (null if an
+ * earlier instance of the worker told Chrome to: the ids are kept for the next one).
+ * @type {Map<number, { running: boolean, gone: Promise<void> | null }>}
  */
 const closing = new Map();
+const CLOSING_KEY = 'closingTabs'; // chrome.storage.session
+const closingLoaded = chrome.storage.session.get(CLOSING_KEY)
+  .then((s) => { for (const id of s[CLOSING_KEY] ?? []) closing.set(id, { running: false, gone: null }); }, () => {});
+function setClosing(tabId, mark) {
+  if (mark) closing.set(tabId, mark);
+  else closing.delete(tabId);
+  chrome.storage.session.set({ [CLOSING_KEY]: [...closing.keys()] }).catch(() => {});
+}
 /** For handle_dialog: settles when a tab that close_tab has asked to close is gone; null if none was. */
 export const closingTab = (tabId) => closing.get(tabId)?.gone ?? null;
 
@@ -213,7 +234,8 @@ export async function closeTab(args, ctx) {
 /** Close a tab as if the user did: the page may ask first. Returns once it is gone, else throws. */
 async function closeAsked(tab, ctx) {
   const { id } = tab;
-  const { paused, sessionId, deadline } = ctx;
+  const { paused, deadline } = ctx;
+  await closingLoaded;
   // Only an attached tab tells about its dialogs. Where that isn't possible (or takes too long),
   // close it without. (A discarded tab has no page to ask, and attaching would load it again.)
   if (!tab.discarded && !(await isRestrictedUrl(tab.pendingUrl || tab.url))) {
@@ -226,7 +248,7 @@ async function closeAsked(tab, ctx) {
     // isn't waiting for one any more.
     const mark = closing.get(id);
     const answers = s && await s.send('Runtime.evaluate', { expression: '1' }, { timeoutMs: 1000 }).then(() => true, () => false);
-    if (answers && closing.get(id) === mark) closing.delete(id);
+    if (answers && closing.get(id) === mark) setClosing(id, null);
   }
   await stillAllowed(ctx, id);
   if (s?.dialog) throw dialogError(id, s.dialog);
@@ -235,10 +257,14 @@ async function closeAsked(tab, ctx) {
       : `Not done: Chrome was asked to close tab ${id} before, and it is still open: the page may be asking the user whether to leave. Closing it again would skip that question and lose what was entered. Ask the user to look at the tab.`);
   }
   const mark = { running: true, gone: null };
-  closing.set(id, mark);
+  setClosing(id, mark);
   // Only while this close stands: once it was called off ("Cancel"), the tab closes some other day.
-  const ended = () => closing.get(id) === mark && closing.delete(id);
-  mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, sessionId) : undefined), (e) => { ended(); throw e; });
+  const ended = () => {
+    if (closing.get(id) !== mark) return false;
+    setClosing(id, null);
+    return true;
+  };
+  mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, ctx) : undefined), (e) => { ended(); throw e; });
   mark.gone.catch(() => {});
   const waitMs = Math.max(0, Math.min(s ? CLOSE_MS : CLOSE_BLIND_MS, deadline - Date.now()));
   let timer;
@@ -288,13 +314,14 @@ export function mutedBy(info, selfId = chrome.runtime.id) {
  * Right before a direct chrome.tabs / chrome.windows change made for a call (ctx): may it still be
  * made? Returns the tab as it is now, so the caller decides from it (mutedInfo too) and makes the
  * change with nothing awaited in between. Throws not_shared or no_tab if the tab left the group or
- * was closed, paused if the user paused cctether since the call began, timeout after its deadline.
+ * was closed, paused if the user paused cctether since the call began, timeout after its deadline,
+ * and why the call's debugger session (ctx.s) is over, if it is.
  *
  * Read are the tab, its group, then the tab again (it may have left the group while the group was
  * read). If a tab or group event came in meanwhile (a rename keeps the group id), all of it again.
  * Chrome can't check and change in one step: what remains is the time of one call.
  */
-export async function stillAllowed({ paused = () => false, deadline = Infinity }, tabId) {
+export async function stillAllowed({ paused = () => false, deadline = Infinity, s = null }, tabId) {
   const get = () => chrome.tabs.get(tabId).catch(() => { throw new ToolError('no_tab', `Tab ${tabId} was closed.`); });
   for (let i = 0; i < 5; i++) {
     const n = scopeEventCount();
@@ -302,6 +329,7 @@ export async function stillAllowed({ paused = () => false, deadline = Infinity }
     const shared = await isShared(t);
     const again = await get();
     if (paused()) throw pausedError();
+    if (s?.closed) throw detachedError(tabId, s.endReason);
     if (!shared || again.groupId !== t.groupId) throw new ToolError('not_shared', `Tab ${tabId} left the cctether group, so cctether did not change it.`);
     if (Date.now() > deadline) throw tooLateError();
     if (scopeEventCount() === n) return again;

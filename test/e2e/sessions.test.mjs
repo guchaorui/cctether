@@ -36,6 +36,7 @@ const PAGES = {
   '/unsaved': `<!doctype html><title>Unsaved</title><input id="a">
     <script>addEventListener('beforeunload', (e) => { if (document.getElementById('a').value) e.preventDefault(); });</script>`,
   '/plain': '<!doctype html><title>Plain</title><p>Nothing here</p>',
+  '/hop': '<!doctype html><title>Hop</title><script>location.replace("/plain?private")</script>',
   '/typing': `<!doctype html><title>Typing</title><input id="a" value="old"> <input id="day" type="date" value="2026-01-01">
     <div id="rich" contenteditable>old text</div>`,
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
@@ -126,6 +127,11 @@ const share = (tab) => ui.evaluate(`(async () => {
   if (g) await chrome.tabs.group({ tabIds: [${tab}], groupId: g.id });
   else await chrome.tabGroups.update(await chrome.tabs.group({ tabIds: [${tab}] }), { title: 'cctether' });
 })()`);
+/** Take a tab out of its group and put it straight back, faster than cctether can look. Another tab must be in it. */
+const outAndBack = (tab) => ui.evaluate(`(async () => {
+  const { groupId } = await chrome.tabs.get(${tab});
+  await Promise.all([chrome.tabs.ungroup(${tab}), chrome.tabs.group({ tabIds: [${tab}], groupId })]);
+})()`);
 /** A shared tab that no call has touched. active: in front (Chrome handles input in others slowly). */
 async function newTab(path = '/plain', { active = false } = {}) {
   const url = path.startsWith('/') ? base + path : path;
@@ -199,6 +205,13 @@ test('each session has a current tab of its own', async () => {
   assert.match(opened, /It is now the current tab\.$/);
   assert.equal(await where(S(2)), 'mine');
   assert.equal(await where(S(1)), 'a');
+
+  // Which session used the browser last is kept too: at most 100 are, and after a restart of the
+  // worker it must still be the right one that is forgotten.
+  const lastKept = () => until(() => sw.evaluate(`chrome.storage.session.get('currentTabs').then((s) => s.currentTabs.at(-1)[0])`), 'the record');
+  assert.equal(await lastKept(), S(1));
+  assert.equal(await where(S(2)), 'mine');
+  assert.equal(await lastKept(), S(2));
 
   // Chrome can give a tab another id: it is still the same tab.
   await sw.evaluate(`chrome.tabs.onReplaced.dispatch(${b}, ${a}), true`);
@@ -310,6 +323,14 @@ test('of calls that overlap, the one that started last says which tab is the cur
   await letGo();
   assert.ok((await naming).ok);
   assert.equal(await where(S(6)), 'b');
+  // The session closes the tab itself while an older call that names it is still looking for it.
+  await hold('tabGroups\\.get');
+  const slow = call('read_page', { tab: b }, S(6));
+  await held();
+  await ok('close_tab', { tab: b }, S(6));
+  await letGo();
+  assert.equal((await slow).code, 'no_tab');
+  assert.match(await ok('list_tabs', {}, S(6)), /you have no current tab yet/, 'it closed that tab, so it is not told that it is gone');
 });
 
 test('over the real connection, a call says which session it comes from', async () => {
@@ -382,8 +403,9 @@ const READS = /^(tabs\.(get|query|getZoom)|tabGroups\.(get|query)|windows\.(get|
 /**
  * Run a call again and again, each time holding it one chrome.* call later. At that moment the
  * user pauses ('pause': the call goes on in the same moment), pauses and resumes at once ('blink':
- * it goes on after both), or takes the tab out of the group ('leave'). From then on nothing may be sent or changed any more,
- * and the answer must be right: why it was stopped, or, if it had done its work, what it did.
+ * it goes on after both), or takes the tab out of the group ('leave'), or does that and puts it
+ * straight back ('back'). From then on nothing may be sent or changed any more, and the answer must
+ * be right: why it was stopped, or, if it had done its work, what it did.
  * acts: the chrome.* calls that do something to the page or the browser; allowed: further ones
  * that may still come afterwards; skip: moments not to try; looks: the tool has no effect that it
  * would have to admit. Returns the moments tried.
@@ -407,8 +429,8 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
     }
     moments.push(reached);
     let user;
-    if (how === 'leave') {
-      user = leaveGroup(a.tab);
+    if (how === 'leave' || how === 'back') {
+      user = how === 'leave' ? leaveGroup(a.tab) : outAndBack(a.tab);
       await user;
       await sleep(20); // for the events to arrive in the worker
       await sw.evaluate('self.trace.mark = self.trace.calls.length, true');
@@ -430,8 +452,9 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
     const acted = calls.slice(0, mark).some((c) => acts.test(c));
     if (r.ok) assert.ok(acted, `${where}: says it did it: ${r.text}`);
     else {
-      if (how === 'leave') {
+      if (how === 'leave' || how === 'back') {
         assert.equal(r.code, 'not_shared', `${where}: ${r.text}`);
+        assert.match(r.text, how === 'back' ? /It is shared again now\./ : /ask the user to share it|left the cctether group/, where);
       } else {
         assert.equal(r.code, 'paused', `${where}: ${r.text}`);
         // (Not kept waiting by what is held, a call can end between the pause and the resuming.)
@@ -441,10 +464,8 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
     }
     await check?.(r);
     if (how === 'pause') assert.deepEqual(await setPaused(false), { ok: true });
-    if (how === 'leave') {
-      assert.equal(await attached(a.tab), false, `${where}: lets go of the tab`);
-      await share(a.tab);
-    }
+    if (how === 'leave' || how === 'back') assert.equal(await attached(a.tab), false, `${where}: lets go of the tab`);
+    if (how === 'leave') await share(a.tab);
   }
 }
 
@@ -456,6 +477,52 @@ test('a click stopped at any moment: nothing more reaches the page, also when th
   await stopEverywhere('click', 'pause', { ...opts, skip: /^(?!debugger.*(IsolatedWorld|callFunctionOn|Input))/ });
   // (Attaching is all it may still do: it finds out then, and lets go again.)
   await stopEverywhere('click', 'leave', { ...opts, skip: /\.enable|getFrameTree|Emulation/, allowed: /^debugger\.attach$/ });
+  await newTab(); // keeps the group
+  await stopEverywhere('click', 'back', { ...opts, skip: /^(?!debugger.*(callFunctionOn|Input))/ });
+});
+
+test('taking a tab out of the group stops what runs on it, also if it is back at once; moving the group does not', async () => {
+  const [tab, other] = [await newTab('/form'), await newTab('/form?other')];
+  const waiting = async (tool, args, command) => {
+    await sw.evaluate('self.trace.calls = [], true');
+    const running = call(tool, { tab, ...args }, S(7));
+    await until(() => sw.evaluate(`self.trace.calls.some((c) => ${command}.test(c))`), `${tool} to wait`);
+    await sleep(100);
+    return { running };
+  };
+  // While it waits for the page, and while a page loads without the debugger.
+  let { running } = await waiting('wait_for', { text: 'never there', timeout_ms: 20_000 }, /callFunctionOn/);
+  await outAndBack(tab);
+  let r = await running;
+  assert.equal(r.code, 'not_shared', r.text);
+  assert.match(r.text, /^The user took tab \d+ out of the cctether group while this call was running, which stopped it\. It is shared again now\.$/);
+  await load(tab, 'chrome://version/');
+  ({ running } = await waiting('navigate', { url: `${base}/never` }, /^tabs\.update$/));
+  await outAndBack(tab);
+  r = await running;
+  assert.equal(r.code, 'not_shared', r.text);
+  assert.match(r.text, /What was running may already have taken effect\. It is shared again now\.$/);
+
+  // The user moves the whole group to another window: Chrome takes every tab out and puts it back,
+  // but nobody took anything away.
+  await load(tab, `${base}/form`);
+  ({ running } = await waiting('wait_for', { text: 'here it is', timeout_ms: 20_000 }, /callFunctionOn/));
+  const { groupId, windowId } = await ui.evaluate(`chrome.tabs.get(${tab})`);
+  const moved = await ui.evaluate(`(async () => {
+    const w = await chrome.windows.create({ url: 'about:blank' });
+    self.regrouped = 0;
+    chrome.tabs.onUpdated.addListener((id, info) => { if (id === ${tab} && 'groupId' in info) self.regrouped++; });
+    await chrome.tabGroups.move(${groupId}, { windowId: w.id, index: -1 });
+    return w.id;
+  })()`);
+  assert.notEqual(moved, windowId);
+  await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.windowId === ${moved} && t.groupId !== -1)`), 'the group to arrive');
+  assert.equal(await ui.evaluate('self.regrouped'), 2, 'out of the group and in again');
+  await sleep(100);
+  await inPage(tab, "document.body.append('here it is'), 1");
+  r = await running;
+  assert.ok(r.ok, r.text);
+  assert.ok((await call('find', { tab: other, selector: '#go' }, S(7))).ok);
 });
 
 test('typing stopped at any moment, into each thing that takes it in its own way', async () => {
@@ -503,20 +570,35 @@ test('a call that changes the tab without the debugger, stopped at any moment', 
   assert.ok((await stopEverywhere('navigate', 'blink', { args, acts })).includes('tabs.update'));
   assert.ok((await stopEverywhere('navigate', 'leave', { args, acts })).includes('tabs.update'));
 
-  // Opening one: a tab that was still being made is taken back; else the answer says what it shows.
+  // Opening one: it stays as it is at that moment, and the answer says what it shows and whether it
+  // is in the group. First with a group there already, then with none, which is made first.
   const skip = /sendCommand/; // attaching: tried with the click above
-  const all = () => ui.evaluate('chrome.tabs.query({}).then((ts) => ts.map((t) => [t.id, t.pendingUrl || t.url]))');
-  const known = new Set((await all()).map(([id]) => id));
-  const opened = await stopEverywhere('open_tab', 'blink', {
-    args: { url: `${base}/plain?opened`, active: true }, acts, skip, allowed: /^(tabs\.remove|tabGroups\.update)$/,
-    check: async (r) => {
-      const left = (await all()).filter(([id]) => !known.has(id));
-      const shows = /^Not done/.test(r.text) ? [] : /shows about:blank/.test(r.text) ? ['about:blank'] : [`${base}/plain?opened`];
-      assert.deepEqual(left.map(([, url]) => url), shows, r.text);
-      await closeTabs(...left.map(([id]) => id));
-    },
-  });
-  for (const m of ['tabs.create', 'tabs.group', 'windows.update', 'tabs.update', 'debugger.attach']) assert.ok(opened.includes(m), `${m} in ${opened.join(', ')}`);
+  const known = new Set(await ui.evaluate('chrome.tabs.query({}).then((ts) => ts.map((t) => t.id))'));
+  const added = () => ui.evaluate(`(async () => {
+    const shared = (await chrome.tabGroups.query({ title: 'cctether' })).map((g) => g.id);
+    return (await chrome.tabs.query({})).filter((t) => !${js([...known])}.includes(t.id))
+      .map((t) => ({ id: t.id, url: t.pendingUrl || t.url, shared: shared.includes(t.groupId) }));
+  })()`);
+  for (const group of [true, false]) {
+    if (!group) await leaveGroup(from);
+    const opened = await stopEverywhere('open_tab', 'blink', {
+      args: { url: `${base}/plain?opened`, active: true }, acts, skip,
+      check: async (r) => {
+        const left = await added();
+        if (/^Not done|^The user paused/.test(r.text)) assert.deepEqual(left, [], r.text);
+        else {
+          assert.equal(left.length, 1, r.text);
+          assert.match(r.text, new RegExp(`Opened tab ${left[0].id}\\b`));
+          assert.equal(left[0].url, /shows about:blank/.test(r.text) ? 'about:blank' : `${base}/plain?opened`, r.text);
+          assert.equal(left[0].shared, !/not shared with cctether/.test(r.text), r.text);
+        }
+        await closeTabs(...left.map((t) => t.id));
+      },
+    });
+    for (const m of ['tabs.create', 'tabs.group', 'windows.update', 'tabs.update', 'debugger.attach']) assert.ok(opened.includes(m), `${m} in ${opened.join(', ')}`);
+    assert.equal(opened.includes('tabGroups.update'), !group);
+  }
+  await share(from);
 
   // Muting and closing.
   let tab = from;
@@ -843,6 +925,77 @@ test('input on one tab: one call after the other, in time or not at all', async 
   for (const r of [await click, await waiting]) assert.ok(r.ok, r.text);
 });
 
+test('a dialog in the middle of a click or a key press: the rest of it comes when the dialog is closed, before anything else', async () => {
+  const tab = await newTab('/form?middle', { active: true });
+  const page = await pageOf(tab);
+  await page.evaluate(`window.seen = [];
+    for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'keyup']) {
+      addEventListener(type, (e) => { seen.push(type + (e.key ? ' ' + e.key : ' ' + e.target.id)); });
+    }
+    go.onmousedown = () => { if (!window.asked) { window.asked = true; confirm('Now?'); } };
+    document.onkeydown = (e) => { if (e.key === 'k' && !window.asked) { window.asked = true; confirm('Key?'); } }; 1`);
+  const seen = () => page.evaluate('seen.splice(0).join(", ")');
+  // The call is told of the dialog at once, and so is one that waits for its turn.
+  await hold('.*mousePressed');
+  const click = call('click', { tab, selector: '#go' }, S(10));
+  const waiting = call('press_key', { tab, key: 'x' }, S(11));
+  let r = await click;
+  assert.ok(r.ok, r.text);
+  assert.match(r.text, /^Clicked button "Go" at .* It opened a JavaScript confirm dialog saying "Now\?"/);
+  r = await waiting;
+  assert.equal(r.code, 'dialog_open', r.text);
+  // While the page is still busy with the press, two more calls come: they wait for the rest.
+  await ok('handle_dialog', { tab, accept: true }, S(10));
+  await held();
+  const next = [call('click', { tab, selector: '#b' }, S(10)), call('press_key', { tab, key: 'y' }, S(11))];
+  await until(() => sw.evaluate(`self.cctether.existingSession(${tab}).busy === 2`), 'both calls to come');
+  await sleep(200);
+  assert.equal(await seen(), 'mousedown go');
+  await letGo();
+  for (const c of next) assert.ok((await c).ok, (await c).text);
+  assert.equal(await seen(), 'mouseup go, click go, mousedown b, mouseup b, click b, keydown y, keyup y');
+  // Also when it takes longer to answer the dialog than a command may take.
+  await page.evaluate('asked = false, 1');
+  await shorterWaits('(ms) => (ms === 10_000 ? 1500 : ms)');
+  assert.match(await ok('click', { tab, selector: '#go' }, S(10)), /"Now\?"/);
+  await sleep(2000);
+  await ok('handle_dialog', { tab, accept: true }, S(10));
+  await shorterWaits(null);
+  await ok('press_key', { tab, key: 'z' }, S(10));
+  assert.equal(await seen(), 'mousedown go, mouseup go, click go, keydown z, keyup z');
+  // A key press with others held: all of them are let go of.
+  await page.evaluate('asked = false, 1');
+  assert.match(await ok('press_key', { tab, key: 'Control+Shift+K' }, S(10)), /Pressed Control\+Shift\+K\./);
+  assert.equal(await seen(), 'keydown Control, keydown Shift, keydown K, keyup K, keyup Shift, keyup Control');
+  assert.match(await ok('press_key', { tab, key: 'Control+k' }, S(10)), /It opened a JavaScript confirm dialog saying "Key\?"/);
+  await ok('handle_dialog', { tab, accept: false }, S(10));
+  await ok('press_key', { tab, key: 'z' }, S(10));
+  assert.equal(await seen(), 'keydown Control, keydown k, keyup k, keyup Control, keydown z, keyup z');
+  await page.detach();
+});
+
+test('input is not begun once the time for the call is over', async () => {
+  const tab = await newTab('/form?late', { active: true });
+  await ok('find', { tab, selector: '#go' }, S(10));
+  // Called with half a second left, and held longer than that right before it would act.
+  for (const [tool, args, before, n] of [ // the last thing each does before that
+    ['click', { selector: '#go' }, 'tabs\\.get', 2], ['hover', { selector: '#go' }, '.*callFunctionOn', 1], ['scroll', { direction: 'down' }, '.*callFunctionOn', 2],
+    ['press_key', { key: 'x' }, 'tabs\\.get', 2], ['type', { selector: '#a', text: 'x' }, '.*callFunctionOn', 3],
+  ]) {
+    await hold(before, n);
+    const running = sw.evaluate(`self.cctether.runTool(${js(tool)}, ${js({ tab, ...args })}, { startedAt: Date.now() - 27_500 })
+      .then((r) => ({ text: r.content[0].text }), (e) => ({ code: e.code, text: e.message }))`);
+    await held();
+    await sleep(600);
+    await sw.evaluate('self.trace.calls = [], true');
+    await letGo();
+    const r = await running;
+    assert.equal(r.code, 'timeout', `${tool}: ${r.text}`);
+    assert.match(r.text, /^(Not done: the time for this call ran out before cctether got to it|Nothing was typed: the time for this call ran out)/, tool);
+    assert.deepEqual((await sw.evaluate('self.trace.calls')).filter((c) => /Input\./.test(c)), [], tool);
+  }
+});
+
 // ---- what a call may say ------------------------------------------------------------------------
 
 test('no title or address of a tab the user has taken back', async () => {
@@ -859,6 +1012,41 @@ test('no title or address of a tab the user has taken back', async () => {
   assert.doesNotMatch(r.text, /private|Plain/);
   const { activity } = await sw.evaluate("chrome.storage.session.get('activity')");
   assert.deepEqual([activity[0].tool, activity[0].tab], ['evaluate', { id: tab, title: '', host: '' }]);
+});
+
+test('of a new tab that is not shared, only the address the page itself asked for is told', async () => {
+  const tab = await newTab('/form?opens', { active: true });
+  await inPage(tab, "go.onclick = () => { window.open('/hop', '', 'width=300,height=300'); }, 1"); // a window of its own: in no group
+  const text = await ok('click', { tab, selector: '#go' }, S(12));
+  const id = Number(text.match(/It opened a new tab (\d+)/)[1]);
+  assert.match(await tabUrl(id), /private/, 'it has gone on from there');
+  assert.match(text, new RegExp(` It opened a new tab ${id} \\(${base}/hop\\); that tab is not shared with cctether, so to use it, open its URL with open_tab\\.$`));
+});
+
+test('a list that was cut off says so, and is not given as if that were all', async () => {
+  const tab = await newTab('/form?says', { active: true });
+  await inPage(tab, 'console.log({ said: "this" }), 1'); // before cctether attaches: what is in it has to be asked for
+  /** Stopped with one answer of Chrome's still on its way: what would be asked next is never got. */
+  const stopped = async (how, tool, args, command) => {
+    await hold(`.*${command}`);
+    const running = call(tool, { tab, ...args }, S(12));
+    await held();
+    await (how === 'pause' ? setPaused(true) : leaveGroup(tab));
+    await sleep(20);
+    await letGo();
+    const r = await running;
+    assert.equal(r.code, how === 'pause' ? 'paused' : 'not_shared', `${tool}: ${r.text}`);
+    await (how === 'pause' ? setPaused(false) : share(tab));
+  };
+  for (const how of ['pause', 'leave']) {
+    await stopped(how, 'console_messages', {}, 'getProperties');
+    // The body that was sent has been read by then, the one that was received has not.
+    await ok('find', { tab, selector: '#go' }, S(12));
+    await inPage(tab, `fetch('/plain?${how}', { method: 'POST', body: new Blob(['x']) }).then((r) => r.text())`);
+    const line = new RegExp(`#(\\d+) POST \\d+ \\S+ \\S*\\?${how}\\b`);
+    const list = await until(async () => { const t = await ok('network_requests', { tab }, S(12)); return line.test(t) && t; }, 'the request');
+    await stopped(how, 'network_requests', { id: Number(list.match(line)[1]) }, 'getRequestPostData');
+  }
 });
 
 test('a shared tab that never got a page has no address, and is no lost tab for that', async () => {
@@ -897,12 +1085,16 @@ test('reload_extension leaves an extension alone that the user has switched off'
 
 test('a page that makes Chrome let go of the tab (a PDF): the tab itself still tells when it has loaded', async () => {
   const tab = await newTab('/form', { active: true });
-  const t0 = Date.now();
-  assert.match(await ok('navigate', { tab, url: `${base}/doc.pdf` }, S(12)), /^Loaded http:\S+\/doc\.pdf \(HTTP 200\)/);
+  const inTime = async (tool, args, limit) => { // before its own time limit
+    const t0 = Date.now();
+    const text = await ok(tool, { tab, ...args }, S(12));
+    assert.ok(Date.now() - t0 < limit, `${tool} took ${Date.now() - t0} ms`);
+    return text;
+  };
+  assert.match(await inTime('navigate', { url: `${base}/doc.pdf` }, 25_000), /^Loaded http:\S+\/doc\.pdf \(HTTP 200\)/);
   await ok('navigate', { tab, url: `${base}/form` }, S(12));
   await ok('evaluate', { tab, expression: `go.onclick = () => { location = '/doc.pdf?2'; }, 1` }, S(12));
-  assert.match(await ok('click', { tab, selector: '#go' }, S(12)), /^Clicked button "Go" .* The page navigated to http:\S+\/doc\.pdf\?2 \(HTTP 200\)/);
-  assert.ok(Date.now() - t0 < 8000, `not after its time limit: ${Date.now() - t0} ms`);
+  assert.match(await inTime('click', { selector: '#go' }, 9000), /^Clicked button "Go" .* The page navigated to http:\S+\/doc\.pdf\?2 \(HTTP 200\)/);
 
   // It did load, also when there is something to wait for: that can't be looked for in a PDF.
   await ok('navigate', { tab, url: `${base}/form` }, S(12));
@@ -1017,6 +1209,35 @@ test('"Cancel" on Chrome\'s debugging bar pauses, which stops every call', async
   await ok('find', { tab: a, selector: '#go' }, S(14));
 });
 
+/** The worker crashes; what the user clicks next is what starts the new one. (It has no TRACE.) */
+async function crash(clicks) {
+  const helper = await browser.cdp.attach((await browser.cdp.send('Target.createTarget', { url: 'about:blank' })).targetId);
+  await helper.send('ServiceWorker.enable');
+  await sw.evaluate('self.beforeCrash = true');
+  await helper.send('ServiceWorker.stopAllWorkers');
+  await clicks();
+  sw = await until(async () => {
+    const w = await browser.extensionWorker(EXT_ID, 2000).catch(() => null);
+    return w && (await w.evaluate('self.beforeCrash === undefined').catch(() => false)) && w;
+  }, 'the new worker', 15_000);
+  await helper.detach();
+}
+
+test('the worker crashes while a page asks "Leave site?": closing the tab again does not skip the question', async () => {
+  const tab = await newTab('/unsaved?crash');
+  await ok('type', { tab, selector: '#a', text: 'draft' }, S(16));
+  const page = await pageOf(tab);
+  await page.send('Page.enable');
+  await fails('close_tab', { tab }, S(16), 'dialog_open');
+  await crash(() => ui.evaluate("chrome.runtime.sendMessage({ type: 'tabInfo' })"));
+  assert.match(await fails('close_tab', { tab }, S(16), 'busy'), new RegExp(`^Not done: Chrome was asked to close tab ${tab} before, and it is still open: the page may be asking the user whether to leave\\.`));
+  await page.send('Page.handleJavaScriptDialog', { accept: false }); // the user stays
+  assert.equal(await page.evaluate('a.value'), 'draft');
+  assert.match(await fails('close_tab', { tab }, S(16), 'dialog_open'), /the page asks "Leave site\?"/);
+  assert.match(await ok('handle_dialog', { tab, accept: true }, S(16)), /The tab was closed\.$/);
+  assert.deepEqual(await sw.evaluate("chrome.storage.session.get('closingTabs').then((s) => s.closingTabs)"), []);
+});
+
 test('the worker crashes: its tabs are let go of, and sessions keep their current tab', async () => {
   const [a, b] = [await newTab('/form?a'), await newTab('/form?b')];
   // At most 100 sessions: the one whose last call is longest ago is forgotten.
@@ -1032,19 +1253,16 @@ test('the worker crashes: its tabs are let go of, and sessions keep their curren
   assert.deepEqual([await kept(1), await kept(3), await kept(4), await kept(101)], ['a', 'a', 'b', 'b']);
 
   assert.deepEqual([await attached(a), await attached(b)], [true, true]);
-  await sw.evaluate('self.beforeCrash = true');
-  const helper = await browser.cdp.attach((await browser.cdp.send('Target.createTarget', { url: 'about:blank' })).targetId);
-  await helper.send('ServiceWorker.enable');
-  await helper.send('ServiceWorker.stopAllWorkers');
-  // The click on "pause" is what starts the new one: it counts at once.
-  await setPaused(true);
-  assert.deepEqual([await attached(a), await attached(b)], [false, false]);
-  sw = await until(async () => {
-    const w = await browser.extensionWorker(EXT_ID, 2000).catch(() => null);
-    return w && (await w.evaluate('self.beforeCrash === undefined').catch(() => false)) && w;
-  }, 'the new worker', 15_000);
+  await crash(async () => {
+    await setPaused(true); // it counts at once
+    assert.deepEqual([await attached(a), await attached(b)], [false, false]);
+  });
   assert.equal(await sw.evaluate('self.cctether.getSettings().paused'), true);
   await fails('read_page', {}, 'crash-session-1', 'paused');
-  await setPaused(false);
+  // Two clicks before it has even read the settings: the last one counts.
+  await crash(() => Promise.all([setPaused(false), setPaused(true)]));
+  assert.equal(await sw.evaluate('self.cctether.getSettings().paused'), true);
+  await crash(() => Promise.all([setPaused(true), setPaused(false)]));
+  assert.equal(await sw.evaluate('self.cctether.getSettings().paused'), false);
   assert.deepEqual([await kept(1), await kept(3), await kept(4), await kept(101)], ['a', 'a', 'b', 'b']);
 });

@@ -1,11 +1,11 @@
 // Mouse and keyboard tools: click, hover, drag, type, press_key, scroll, select_option.
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
-import { ToolError } from './errors.js';
+import { ToolError, tooLateError } from './errors.js';
 import { q, untrusted, sleep, localNote, PDF_NOTE } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
-import { tabSummary, waitTabComplete, isMac } from './browser.js';
+import { tabSummary, arrivedSummary, waitTabComplete, isMac } from './browser.js';
 import { bringIn, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
@@ -23,12 +23,16 @@ function modifierBits(list) {
   return bits;
 }
 
-async function mouseClick(s, x, y, { button = 'left', clickCount = 1, modifiers = 0, move = true } = {}) {
-  if (move) await s.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers, button: 'none' });
+/** One mouse event, for TabSession.input. */
+const mouse = (type, x, y, more) => ['Input.dispatchMouseEvent', { type, x, y, modifiers: 0, button: 'none', ...more }];
+
+function clickEvents(x, y, { button = 'left', clickCount = 1, modifiers = 0, move = true } = {}) {
+  const events = move ? [mouse('mouseMoved', x, y, { modifiers })] : [];
   for (let i = 1; i <= clickCount; i++) {
-    await s.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, modifiers, button, buttons: BUTTON_BITS[button], clickCount: i });
-    await s.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, modifiers, button, buttons: 0, clickCount: i });
+    events.push(mouse('mousePressed', x, y, { modifiers, button, buttons: BUTTON_BITS[button], clickCount: i }));
+    events.push(mouse('mouseReleased', x, y, { modifiers, button, buttons: 0, clickCount: i }));
   }
+  return events;
 }
 
 /** Check how an element was named: ref alone, or selector and/or text. */
@@ -68,8 +72,8 @@ async function targetPoint(s, tabId, args) {
  * was: hover effects can open a menu over it or move it. Returns {} (press at p, without moving
  * again), or { dialog } if the move opened a JS dialog. Throws if something changed.
  */
-async function moveAndRecheck(s, p, what, modifiers = 0, verb = 'click') {
-  const moved = await s.raceDialog(s.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, modifiers, button: 'none' }));
+async function moveAndRecheck({ s, deadline }, p, what, modifiers = 0, verb = 'click') {
+  const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
   const { why } = await s.lib('pressCheck', [{ ref: p.ref, doc: p.doc, x: p.x, y: p.y, desc: p.desc }]);
   if (why) throw new ToolError('no_element', `Did not ${verb} ${what}: ${why} when the mouse went over it. Take a screenshot and check before trying again.`);
@@ -92,17 +96,25 @@ function watchNewTabs(tabId) {
   return { tabId, created, stop: () => chrome.tabs.onCreated.removeListener(fn) };
 }
 
-/** Tabs this tab opened: matched by CDP Page.windowOpen (Chrome's openerTabId is not reliable). */
+/**
+ * Tabs this tab opened: matched by CDP Page.windowOpen (Chrome's openerTabId is not reliable).
+ * asked: the address the page opened it with, or undefined if that is not clear.
+ */
 async function openedTabs(w, newTabs) {
-  if (!w.st.windowOpens.length && !newTabs.created.some((t) => t.openerTabId === newTabs.tabId)) return [];
-  for (let i = 0; i < 10 && newTabs.created.length < w.st.windowOpens.length; i++) await new Promise((r) => setTimeout(r, 100));
+  const { windowOpens } = w.st;
+  if (!windowOpens.length && !newTabs.created.some((t) => t.openerTabId === newTabs.tabId)) return [];
+  for (let i = 0; i < 10 && newTabs.created.length < windowOpens.length; i++) await new Promise((r) => setTimeout(r, 100));
+  const left = [...windowOpens];
   const out = [];
   for (const c of newTabs.created) {
     let t;
     try { t = await chrome.tabs.get(c.id); } catch { continue; }
-    const url = t.pendingUrl || t.url || '';
-    if (c.openerTabId === newTabs.tabId || w.st.windowOpens.some((u) => u === url || u === c.pendingUrl)) out.push(t);
+    const i = left.findIndex((u) => u === c.pendingUrl || u === (t.pendingUrl || t.url));
+    if (i >= 0 || c.openerTabId === newTabs.tabId) out.push({ tab: t, asked: i >= 0 ? left.splice(i, 1)[0] : undefined });
   }
+  // One that was made without its address, and has gone on from there by now: they come in the same order.
+  const unclear = out.filter((o) => o.asked === undefined);
+  if (unclear.length === left.length) unclear.forEach((o, i) => { o.asked = left[i]; });
   return out;
 }
 
@@ -133,7 +145,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (started) loading = !(await w.until(arrived, end - Date.now()));
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), () => s.released));
-    t = await tabSummary(tabId);
+    t = await arrivedSummary(w, tabId);
     if (!started || loading || arrived(w.st) || s.closed || s.dialog || hops === HOPS_MAX) break;
   }
   if (w.st.committed) s.resetWorld();
@@ -167,9 +179,12 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     }
   }
   if (newTabs) {
-    for (const nt of await openedTabs(w, newTabs)) {
-      const shared = await isShared(nt);
-      notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'})${shared ? ', which is in the cctether group' : '; that tab is not shared with cctether, so to use it, open its URL with open_tab'}.`);
+    for (const { tab: nt, asked } of await openedTabs(w, newTabs)) {
+      if (await isShared(nt)) {
+        notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
+      } else { // where that tab is by now is not for Claude to see, only what this page asked for
+        notes.push(`It opened a new tab ${nt.id}${asked ? ` (${asked})` : ''}; that tab is not shared with cctether, so to use it, ${asked ? 'open its URL with open_tab' : 'ask the user to share it'}.`);
+      }
     }
     newTabs.stop();
   }
@@ -183,7 +198,8 @@ function dialogNote(_tabId, d) {
 
 // ---- click / hover -----------------------------------------------------------------------------
 
-export async function click({ tab, s }, args) {
+export async function click(ctx, args) {
+  const { tab, s, deadline } = ctx;
   const p = await targetPoint(s, tab.id, args);
   // Found by its text, or in a frame (where a point is worked out through the frame), the element
   // must also be what gets the click: refuse rather than click whatever covers it, also after the
@@ -200,10 +216,10 @@ export async function click({ tab, s }, args) {
   try {
     if (strict) {
       // The last check comes after the bookkeeping above: nothing between it and the press.
-      const m = await moveAndRecheck(s, p, p.desc, modifiers);
+      const m = await moveAndRecheck(ctx, p, p.desc, modifiers);
       if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}. ${dialogNote(tab.id, m.dialog)}`)] };
     }
-    const r = await s.raceDialog(mouseClick(s, p.x, p.y, { button, clickCount, modifiers, move: !strict }));
+    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers, move: !strict }));
     const how = [
       clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
     ];
@@ -227,9 +243,9 @@ export async function click({ tab, s }, args) {
   }
 }
 
-export async function hover({ tab, s }, args) {
+export async function hover({ tab, s, deadline }, args) {
   const p = await targetPoint(s, tab.id, args);
-  const r = await s.raceDialog(s.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', modifiers: 0 }));
+  const r = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
   const lines = [p.point ? `Moved the mouse to (${r0(p.x)}, ${r0(p.y)})${p.from}, over ${p.desc}.` : `Moved the mouse over ${p.desc} at (${r0(p.x)}, ${r0(p.y)}).`];
   if (p.covered) lines.push(`Note: ${p.covered} is on top of it at that point.`);
   if (r.dialog) lines.push(dialogNote(s.tabId, r.dialog));
@@ -267,6 +283,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
   const deadline = startedAt + DRAG_BUDGET_MS + (args.hold_ms ?? 0);
   const hard = deadline + DRAG_CLEANUP_MS;
   const left = () => Math.max(1, Math.min(10000, hard - Date.now()));
+  await s.inputRest; // what a dialog may have held up of a click before this one
   const before = (await tabSummary(tab.id)).url;
   const w = s.navWatch();
   const newTabs = watchNewTabs(tab.id);
@@ -573,7 +590,8 @@ export function macHint({ bits, def, modifierOnly }, pressed) {
   return instead ? `This browser is on macOS, where ${pressed} isn't an editing shortcut. Did you mean ${instead}?` : null;
 }
 
-function keyEvent(s, type, def, modifiers, { txt, commands, timeoutMs } = {}) {
+/** One key event, for TabSession.input. */
+function keyEvent(type, def, modifiers, { txt, commands } = {}) {
   const p = {
     type, key: def.key, windowsVirtualKeyCode: def.keyCode, nativeVirtualKeyCode: def.keyCode,
     modifiers, location: def.location ?? 0, autoRepeat: false, isKeypad: false,
@@ -581,35 +599,32 @@ function keyEvent(s, type, def, modifiers, { txt, commands, timeoutMs } = {}) {
   if (def.code) p.code = def.code;
   if (txt) { p.text = txt; p.unmodifiedText = txt; }
   if (commands) p.commands = commands;
-  return s.send('Input.dispatchKeyEvent', p, { timeoutMs });
+  return ['Input.dispatchKeyEvent', p];
 }
 
-/** timeoutMs(): how long the page may take for each event (default: as for any command). */
-export async function pressCombo(s, { bits, def }, mac = isMac(), timeoutMs = () => undefined) {
+/** The events of pressing a key or key combination (as parseKey returns it). */
+export function comboEvents({ bits, def, modifierOnly }, mac = isMac()) {
+  if (modifierOnly) return [keyEvent('rawKeyDown', def, bits | MOD_BITS[modifierOnly]), keyEvent('keyUp', def, bits)];
+  const held = ['Control', 'Alt', 'Meta', 'Shift'].filter((m) => bits & MOD_BITS[m]);
+  const events = [];
   let cur = 0;
-  const held = [];
-  for (const m of ['Control', 'Alt', 'Meta', 'Shift']) {
-    if (bits & MOD_BITS[m]) {
-      cur |= MOD_BITS[m];
-      held.push(m);
-      await keyEvent(s, 'rawKeyDown', MOD_DEFS[m], cur, { timeoutMs: timeoutMs() });
-    }
+  for (const m of held) {
+    cur |= MOD_BITS[m];
+    events.push(keyEvent('rawKeyDown', MOD_DEFS[m], cur));
   }
   // With Control/Alt/Meta held the key produces no character (only Shift changes the text).
   const txt = bits & ~MOD_BITS.Shift ? '' : (def.text ?? '');
-  const commands = mac ? macCommands(bits, def) : undefined;
-  await keyEvent(s, txt ? 'keyDown' : 'rawKeyDown', def, bits, { txt, commands, timeoutMs: timeoutMs() });
-  await keyEvent(s, 'keyUp', def, bits, { timeoutMs: timeoutMs() });
+  events.push(keyEvent(txt ? 'keyDown' : 'rawKeyDown', def, bits, { txt, commands: mac ? macCommands(bits, def) : undefined }));
+  events.push(keyEvent('keyUp', def, bits));
   for (const m of held.reverse()) {
     cur &= ~MOD_BITS[m];
-    await keyEvent(s, 'keyUp', MOD_DEFS[m], cur, { timeoutMs: timeoutMs() });
+    events.push(keyEvent('keyUp', MOD_DEFS[m], cur));
   }
+  return events;
 }
 
 /** No key is pressed again this close to the end of a call's time: what comes after it takes a while too. */
 const KEYS_REST_MS = 3000;
-/** How long a command may take that far into a call, so that its answer still arrives. */
-const leftFor = (deadline, max = 10000) => Math.max(1, Math.min(max, deadline + 1000 - Date.now()));
 /** What settle() is told about the call: the title before, and how long it may take. */
 const settleFrom = (tab, deadline) => ({ beforeTitle: tab.title, deadline, loadMs: Math.max(0, Math.min(10000, Math.floor((deadline - Date.now()) / 100) * 100)) });
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -622,17 +637,13 @@ export async function pressKey(ctx, args) {
 async function pressKeys({ tab, s, deadline }, args) {
   const combo = parseKey(args.key);
   const repeat = args.repeat ?? 1;
-  const timeoutMs = () => leftFor(deadline);
   const before = await tabSummary(tab.id);
   const w = s.navWatch();
   let done = 0;
   try {
     while (done < repeat) {
       if (done && Date.now() > deadline - KEYS_REST_MS) break;
-      const r = await s.raceDialog(combo.modifierOnly
-        ? keyEvent(s, 'rawKeyDown', combo.def, combo.bits | MOD_BITS[combo.modifierOnly], { timeoutMs: timeoutMs() })
-          .then(() => keyEvent(s, 'keyUp', combo.def, combo.bits, { timeoutMs: timeoutMs() }))
-        : pressCombo(s, combo, undefined, timeoutMs));
+      const r = await s.input(deadline, comboEvents(combo));
       done++;
       if (r.dialog) {
         return { content: [text(`Pressed ${args.key}${done > 1 ? ` ${done} times` : ''}. ${dialogNote(tab.id, r.dialog)}`)] };
@@ -653,8 +664,9 @@ async function pressKeys({ tab, s, deadline }, args) {
     if (hint) lines.push(hint);
     return { content: [text(lines.join(' '))] };
   } catch (e) {
-    if (repeat > 1 && done < repeat && (e.detached || e.noAnswer)) {
-      e.account = `${args.key} had been pressed ${done} of ${repeat} times; one more may already have taken effect.`;
+    const unsure = e.detached || e.noAnswer;
+    if (repeat > 1 && done < repeat && (done || unsure)) {
+      e.account = `${args.key} had been pressed ${done} of ${repeat} times${unsure ? '; one more may already have taken effect' : ''}.`;
       e.message += ` (${e.account})`; // kept if tools/index.js words the rest anew
     }
     throw e;
@@ -688,7 +700,7 @@ async function change(s, fn, args) {
 }
 
 export async function type(ctx, args) {
-  const { tab, s } = ctx;
+  const { tab, s, deadline } = ctx;
   if (args.ref != null && args.selector != null) throw bad('Pass `ref` or `selector`, not both.');
   const write = args.clear === true || args.text.length > 0;
   const target = { ref: args.ref, selector: args.selector, write };
@@ -710,9 +722,9 @@ export async function type(ctx, args) {
       // focus() found, by its number: the selector is not looked up again.
       const p = await bringIn(s, tab.id, 'point', { ref: f.target, doc: f.doc });
       if (p.covered) throw new ToolError('no_element', `Did not click ${p.desc} to focus it: ${p.covered} is on top of it at that point, so it would get the click. Close or move what covers it first.`);
-      const m = await moveAndRecheck(s, p, `${p.desc} (to focus it)`);
+      const m = await moveAndRecheck(ctx, p, `${p.desc} (to focus it)`);
       if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc} to focus it. ${dialogNote(tab.id, m.dialog)}`)] };
-      const r = await s.raceDialog(mouseClick(s, p.x, p.y, { move: false }));
+      const r = await s.input(deadline, clickEvents(p.x, p.y, { move: false }));
       if (r.dialog) return { content: [text(`Clicked ${p.desc} to focus it. ${dialogNote(tab.id, r.dialog)}`)] };
       const on = await s.lib('focusedOn', [{ ref: p.ref, doc: p.doc }]);
       if (!on.ok) {
@@ -746,12 +758,14 @@ export async function type(ctx, args) {
   return kind === 'code' || (kind === 'rich' && args.clear) ? whilePainting(s, tab.id, go) : go();
 }
 
-/** Send nothing more to the page once the time for the call is over. `done`: what was done until then. */
-function inTime(deadline, done, next = 'Try again.') {
-  if (Date.now() > deadline) throw new ToolError('timeout', `${done}: the time for this call ran out, as the page answers slowly. ${next}`);
+/** Makes the error for a call whose time is over. `done`: what was done until then. */
+const late = (done, next = 'Try again.') => () => new ToolError('timeout', `${done}: the time for this call ran out, as the page answers slowly. ${next}`);
+/** Send nothing more to the page once the time for the call is over. (TabSession.input checks it itself.) */
+function inTime(deadline, tooLate) {
+  if (Date.now() > deadline) throw tooLate();
 }
 
-const press = ({ s, deadline }, key) => s.raceDialog(pressCombo(s, parseKey(key), undefined, () => leftFor(deadline)));
+const press = ({ s, deadline }, key, tooLate) => s.input(deadline, comboEvents(parseKey(key)), { late: tooLate });
 
 async function typeInto(t, args) {
   const { tab, s, deadline, desc, kind, pin } = t;
@@ -790,8 +804,7 @@ async function typeInto(t, args) {
   try {
     // Right before the key: nothing between this check and Enter.
     await s.lib('checkFocus', [{ pin, when: 'before pressing Enter (the text was typed)' }]);
-    inTime(deadline, 'The text was typed, but Enter was not pressed', 'Look at the page, then press it with press_key.');
-    const r = await press(t, 'Enter');
+    const r = await press(t, 'Enter', late('The text was typed, but Enter was not pressed', 'Look at the page, then press it with press_key.'));
     lines.push('Pressed Enter.');
     if (r.dialog) return answer(r.dialog);
     const note = await settle(s, w, tab.id, before.url, { startMs: 500, ...settleFrom(before, deadline) });
@@ -820,20 +833,19 @@ async function clearFocused(t) {
   }
   const empty = { cleared: 'it was empty already' };
   if (!start.len) return empty;
+  const nothing = late('Nothing was cleared or typed');
   if (kind !== 'field') {
-    inTime(deadline, 'Nothing was cleared or typed');
-    const r = await press(t, isMac() ? 'Meta+A' : 'Control+A');
+    const r = await press(t, isMac() ? 'Meta+A' : 'Control+A', nothing);
     if (r.dialog) return { dialog: r.dialog, did: `Pressed the select-all keys in ${desc} to clear it. Nothing was deleted.` };
     await s.sleep(SELECTION_MS);
   }
   if ((await s.lib('clearReady', [o])).nothing) return empty;
-  inTime(deadline, 'Nothing was cleared or typed');
-  const r = await press(t, 'Backspace');
+  const r = await press(t, 'Backspace', nothing);
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
   const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
   if (kind === 'field') {
     if (!(await left())) return { cleared: 'after clearing it' };
-    inTime(deadline, `Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.');
+    inTime(deadline, late(`Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.'));
     const f = await change(s, 'forceClear', { ...o, when: 'while clearing' });
     if (f.dialog) return { dialog: f.dialog, did: `Emptied ${desc}. Look at it once the dialog is closed: the page may have put something back.` };
     return { cleared: f.value.left ? 'after clearing it, but the page put something back' : 'after clearing it' };
@@ -854,19 +866,18 @@ async function clearFocused(t) {
 async function putText(t, args, cleared) {
   const { s, deadline, desc, kind, pin, size, to } = t;
   const o = { pin, kind, when: cleared ? 'after clearing, before typing' : 'before typing' };
-  const late = `${cleared ? 'It was cleared, but n' : 'N'}othing was typed`;
+  const nothing = late(`${cleared ? 'It was cleared, but n' : 'N'}othing was typed`);
   if (kind === 'terminal') return pressText(t);
   if (kind === 'date' && (args.text || args.clear)) {
-    inTime(deadline, late);
+    inTime(deadline, nothing);
     const r = await change(s, 'setDate', { ...o, text: args.text });
     return { dialog: r.dialog, lines: [args.text ? `Set ${desc} to ${q(args.text)}.` : `Cleared ${desc}.`] };
   }
   if (!args.text) return { lines: [`Typed ${size} into ${to}.`] };
   const manyLines = /[\r\n]/.test(args.text);
-  if (kind === 'code') return putCode(t, args.text, o, late, t.monaco && manyLines);
+  if (kind === 'code') return putCode(t, args.text, o, nothing, t.monaco && manyLines);
   await s.lib('checkReady', [o]);
-  inTime(deadline, late);
-  const r = await insertText(t, args.text);
+  const r = await insertText(t, args.text, nothing);
   if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it holds once the dialog is closed.`] };
   const lines = [`Typed ${size} into ${to}.`];
   if (kind === 'blind') {
@@ -876,14 +887,14 @@ async function putText(t, args, cleared) {
   return { lines };
 }
 
-async function insertText({ s, deadline, desc }, value) {
-  const timeoutMs = leftFor(deadline, 20000);
+async function insertText({ s, deadline, desc }, value, tooLate) {
+  const from = Date.now();
   try {
-    return await s.raceDialog(s.send('Input.insertText', { text: value }, { timeoutMs }));
+    return await s.input(deadline, [['Input.insertText', { text: value }]], { late: tooLate, maxMs: 20000 });
   } catch (e) {
     if (e.noAnswer) {
       e.noAnswer = false; // said here, and better
-      e.message = `The page did not answer within ${Math.round(timeoutMs / 1000)} s while the text went into ${desc}. All of it may still arrive (many lines take long): wait a moment and read the field before you type anything again.`;
+      e.message = `The page did not answer within ${Math.round((Date.now() - from) / 1000)} s while the text went into ${desc}. All of it may still arrive (many lines take long): wait a moment and read the field before you type anything again.`;
     }
     throw e;
   }
@@ -895,10 +906,10 @@ async function insertText({ s, deadline, desc }, value) {
  * text as single key presses, so it indents every line itself and adds closing brackets. It takes
  * a paste as it is.
  */
-async function putCode(t, value, o, late, asPaste) {
+async function putCode(t, value, o, tooLate, asPaste) {
   const { s, deadline, pin, size, to } = t;
   await s.lib('drawn'); // so that what changes from here on is the text's doing
-  inTime(deadline, late);
+  inTime(deadline, tooLate);
   let pasted = false;
   if (asPaste) {
     const r = await change(s, 'pasteInto', { ...o, text: value });
@@ -907,7 +918,7 @@ async function putCode(t, value, o, late, asPaste) {
   }
   if (!pasted) {
     await s.lib('codeBefore', [o]);
-    const r = await insertText(t, value);
+    const r = await insertText(t, value, tooLate);
     if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it shows once the dialog is closed.`] };
   }
   const rows = value.replace(/(\r\n?|\n)$/, '').split(/\r\n?|\n/);
@@ -962,18 +973,16 @@ async function pressText({ s, deadline, desc, kind, pin, chars }) {
   try {
     while (sent < total) {
       await check();
-      inTime(deadline, 'Stopped typing', '');
       const nl = chars.indexOf('\n', sent) + 1 || total;
       const part = chars.slice(sent, Math.min(nl, sent + TERMINAL_BATCH));
-      const timeoutMs = leftFor(deadline);
-      const events = (c) => {
+      const events = part.flatMap((c) => {
         const def = TERMINAL_KEYS[c] ?? { key: c, code: '', keyCode: 0, text: c };
-        return [keyEvent(s, def.text ? 'keyDown' : 'rawKeyDown', def, 0, { txt: def.text, timeoutMs }), keyEvent(s, 'keyUp', def, 0, { timeoutMs })];
-      };
-      const out = !s.closed;
-      const presses = Promise.all(part.flatMap(events));
-      if (out) { batch = part.length; sent += batch; }
-      const r = await s.raceDialog(presses);
+        return [keyEvent(def.text ? 'keyDown' : 'rawKeyDown', def, 0, { txt: def.text }), keyEvent('keyUp', def, 0)];
+      });
+      const before = sent;
+      if (!s.closed && !s.dialog) { batch = part.length; sent += batch; }
+      const tooLate = () => { sent = before; return late('Stopped typing', '')(); }; // (then nothing of this batch goes out)
+      const r = await s.input(deadline, events, { together: true, late: tooLate });
       if (r.dialog) return { dialog: r.dialog, lines: [`Typing into ${desc} stopped: ${soFar()}. Look at the terminal before you send the rest.`] };
     }
     if (total) await check();
@@ -1002,7 +1011,7 @@ function scrollSummary(st) {
 const movedArea = (a, b) => a.chain.find((c, i) => b.chain[i] && (c.top !== b.chain[i].top || c.left !== b.chain[i].left)) ?? null;
 const sameScroll = (a, b) => a.page.x === b.page.x && a.page.y === b.page.y && !movedArea(a, b);
 
-export async function scroll({ tab, s }, args) {
+export async function scroll({ tab, s, deadline }, args) {
   const hasEl = args.ref != null || args.selector != null || args.text != null;
   checkElementArgs(args);
   if (hasEl && (args.x != null || args.y != null || args.screenshot != null)) throw bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x`, `y`), not both.');
@@ -1033,7 +1042,8 @@ export async function scroll({ tab, s }, args) {
   const amount = args.amount ?? Math.max(1, Math.round((vertical ? before.page.vh : before.page.vw) * 0.8));
   const dx = vertical ? 0 : dir === 'left' ? -amount : amount;
   const dy = vertical ? (dir === 'up' ? -amount : amount) : 0;
-  await s.guardDialog(s.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy, modifiers: 0 }));
+  const wheel = await s.input(deadline, [mouse('mouseWheel', x, y, { deltaX: dx, deltaY: dy })]);
+  if (wheel.dialog) throw dialogError(tab.id, wheel.dialog);
   // Wheel scrolling may be animated: wait until the position stops changing.
   let after = before;
   let stableSince = Date.now();
@@ -1046,7 +1056,7 @@ export async function scroll({ tab, s }, args) {
     if (Date.now() - stableSince > (sameScroll(after, before) ? 300 : 150)) break;
   }
   // Nothing moved: scroll with script instead (not if an area is gone: what to move is unclear).
-  if (!after.lost && sameScroll(after, before)) {
+  if (!after.lost && sameScroll(after, before) && Date.now() < deadline) {
     if (await s.lib('scrollByJs', [{ ...again, dx, dy }])) after = await s.lib('scrollState', [again]);
   }
   const lines = [];
@@ -1067,12 +1077,14 @@ export async function scroll({ tab, s }, args) {
 
 // ---- select_option -----------------------------------------------------------------------------
 
-export async function selectOption({ tab, s }, args) {
+export async function selectOption(ctx, args) {
+  const { tab, s, deadline } = ctx;
   if (args.ref != null && args.selector != null) throw bad('Pass `ref` or `selector`, not both.');
   if (args.ref == null && args.selector == null) throw bad('Pass `ref` or `selector` for the dropdown.');
   const values = Array.isArray(args.value) ? args.value : [args.value];
   const t = await s.lib('ddTarget', [{ ref: args.ref, selector: args.selector }]);
-  if (!t.native) return customSelect(tab, s, t, values);
+  if (!t.native) return customSelect(ctx, t, values);
+  inTime(deadline, tooLateError);
   // The select ddTarget found, by its number: the selector is not looked up a second time.
   const did = await change(s, 'selectOption', { ref: t.ref, doc: t.doc, values });
   if (did.dialog) {
@@ -1106,28 +1118,28 @@ function optionList(options, max = 30) {
  * click if needed, find the option in the list it names (aria-controls / aria-owns) or holds, and
  * click that option with a real click. Never guesses which list belongs to it.
  */
-async function customSelect(tab, s, t, values) {
+async function customSelect(ctx, t, values) {
   if (values.length !== 1) throw bad(`${t.desc} is a custom dropdown: pass one value per call.`);
   // A background tab draws no frames, so opening and closing animations would not move on (and
   // input is slow): keep it painting for the whole call.
-  return whilePainting(s, tab.id, () => pickCustom(tab, s, t, values[0]));
+  return whilePainting(ctx.s, ctx.tab.id, () => pickCustom(ctx, t, values[0]));
 }
 
-async function pickCustom(tab, s, t, value) {
+async function pickCustom(ctx, t, value) {
+  const { tab, s, deadline } = ctx;
   let opened = false;
   if (!t.list && !t.expanded) {
     const p = await bringIn(s, tab.id, 'point', { ref: t.ref, doc: t.doc });
     if (p.covered) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
-    const r = await s.raceDialog(mouseClick(s, p.x, p.y));
+    const r = await s.input(deadline, clickEvents(p.x, p.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };
     opened = true;
   }
   // The list may be rendered a moment later, and many widgets name it only once it is open.
   let list;
-  const deadline = Date.now() + (opened ? OPEN_WAIT_MS : 0);
-  for (;;) {
+  for (const until = Date.now() + (opened ? OPEN_WAIT_MS : 0); ;) {
     list = await s.lib('ddOptions', [{ ref: t.ref, doc: t.doc }]);
-    if (list.total || Date.now() >= deadline) break;
+    if (list.total || Date.now() >= until) break;
     await sleep(100);
   }
   const did = opened ? `Opened ${t.desc}` : `${t.desc[0].toUpperCase()}${t.desc.slice(1)} is open`;
@@ -1164,7 +1176,7 @@ async function pickCustom(tab, s, t, value) {
   // that it is the option that is there (hover effects can move or cover things) before pressing.
   const p2 = await s.lib('point', [{ ref: o.ref, doc: t.doc }]);
   if (p2.covered) throw new ToolError('no_element', `Did not click the option ${q(o.label)}: ${p2.covered} is on top of it.`);
-  const m2 = await moveAndRecheck(s, p2, `the option ${q(o.label)}`);
+  const m2 = await moveAndRecheck(ctx, p2, `the option ${q(o.label)}`);
   if (m2.dialog) return { content: [text(`Moved the mouse onto the option ${q(o.label)} of ${t.desc}. ${dialogNote(tab.id, m2.dialog)}`)] };
   const before = (await tabSummary(tab.id)).url; // before the last check: nothing may come between it and the press
   // Last check, in one go right before pressing: the value still picks this same option, it is
@@ -1179,7 +1191,7 @@ async function pickCustom(tab, s, t, value) {
   if (!fin.onTop) throw new ToolError('no_element', `Did not click the option ${q(o.label)}: ${fin.hit} is on top of it now.`);
   const w = s.navWatch();
   try {
-    const r = await s.raceDialog(mouseClick(s, p2.x, p2.y, { move: false }));
+    const r = await s.input(deadline, clickEvents(p2.x, p2.y, { move: false }));
     const head = `${opened ? `Opened ${t.desc} and clicked` : 'Clicked'} its option ${q(o.label)}.`;
     if (r.dialog) return { content: [text(`${head} ${dialogNote(tab.id, r.dialog)}`)] };
     const note = await settle(s, w, tab.id, before, { startMs: 150 });

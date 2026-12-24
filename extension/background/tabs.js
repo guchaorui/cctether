@@ -95,10 +95,13 @@ const CURRENT_KEY = 'currentTabs'; // chrome.storage.session: [[session id, tab 
 const MAX_SESSIONS = 100;
 /**
  * The one used longest ago first. order: that of the call that chose the tab. An entry outlives its
- * tab: the session is told that it is gone, rather than sent to another one.
- * @type {Map<string, { tabId: number, order: number }>}
+ * tab: the session is told that it is gone, rather than sent to another one. tabId null: it closed
+ * its tab itself, so it has none; order is then that of the closing call.
+ * @type {Map<string, { tabId: number | null, order: number }>}
  */
 const current = new Map();
+/** The session whose entry is the last one. */
+let latest = null;
 /** Everything below waits for the entries of an earlier service-worker instance. */
 const currentLoaded = loadCurrent();
 
@@ -107,10 +110,22 @@ async function loadCurrent() {
   try { saved = (await chrome.storage.session.get(CURRENT_KEY))?.[CURRENT_KEY]; } catch { /* start empty */ }
   if (!Array.isArray(saved)) return;
   for (const e of saved) if (typeof e?.[0] === 'string' && Number.isInteger(e[1])) current.set(e[0], { tabId: e[1], order: 0 });
+  latest = [...current.keys()].pop() ?? null;
 }
 
 function saveCurrent() {
-  chrome.storage.session.set({ [CURRENT_KEY]: [...current].map(([id, e]) => [id, e.tabId]) }).catch(() => {});
+  const tabs = [...current].filter(([, e]) => e.tabId !== null).map(([id, e]) => [id, e.tabId]);
+  chrome.storage.session.set({ [CURRENT_KEY]: tabs }).catch(() => {});
+}
+
+/** Write a session's entry as the one used last. Saved if that, or its tab, is news. */
+function putCurrent(id, entry) {
+  const was = current.get(id);
+  current.delete(id);
+  current.set(id, entry);
+  if (current.size > MAX_SESSIONS) current.delete(current.keys().next().value);
+  if (was?.tabId !== entry.tabId || latest !== id) saveCurrent();
+  latest = id;
 }
 
 /** The tab the session's calls use when they don't pass `tab`, or null. It may be gone by now. */
@@ -119,8 +134,7 @@ export async function currentTab(sessionId) {
   const id = sessionId ?? '';
   const e = current.get(id);
   if (!e) return null;
-  current.delete(id); // used last now
-  current.set(id, e);
+  putCurrent(id, e);
   return e.tabId;
 }
 
@@ -131,21 +145,20 @@ export async function currentTab(sessionId) {
 export async function setCurrentTab(tabId, { sessionId = null, order = 0 } = {}) {
   await currentLoaded;
   const id = sessionId ?? '';
-  const e = current.get(id);
-  if (e?.order > order) return false;
-  current.delete(id);
-  current.set(id, { tabId, order });
-  if (current.size > MAX_SESSIONS) current.delete(current.keys().next().value);
-  if (e?.tabId !== tabId) saveCurrent();
+  if (current.get(id)?.order > order) return false;
+  putCurrent(id, { tabId, order });
   return true;
 }
 
-/** The session closed its current tab itself: it has none now (nothing to be told about). */
-export async function clearCurrentTab(tabId, sessionId) {
+/**
+ * The session closed its current tab itself: it has none now (nothing to be told about). A call
+ * that started before the closing one (order) and is still under way must not bring the tab back.
+ */
+export async function clearCurrentTab(tabId, { sessionId = null, order = 0 } = {}) {
   await currentLoaded;
-  if (current.get(sessionId ?? '')?.tabId !== tabId) return;
-  current.delete(sessionId ?? '');
-  saveCurrent();
+  const id = sessionId ?? '';
+  const e = current.get(id);
+  if (e?.tabId === tabId) putCurrent(id, { tabId: null, order: Math.max(e.order, order) });
 }
 
 /**
@@ -204,14 +217,17 @@ function withGroupLock(fn) {
   return p;
 }
 
-async function addToGroup(tab) {
+/** Put a tab into its window's cctether group (created if missing). check(): called between the steps; it throws to stop there. */
+async function addToGroup(tab, check = () => {}) {
   if (tab.pinned) await chrome.tabs.update(tab.id, { pinned: false });
   const [g] = await sharedGroups(tab.windowId);
+  check();
   if (g) {
     await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
     return g.id;
   }
   const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } });
+  check();
   await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR });
   return groupId;
 }
@@ -252,7 +268,8 @@ export async function tabInfo(tabId) {
 /**
  * Open a new tab in the cctether group: in the window that already has the group (preferring
  * the last-focused one), else the last-focused normal window, else a new window. Not for a call
- * the user has paused, or one that waited for others past its deadline.
+ * the user has paused, or one that waited for others past its deadline. If the user pauses while it
+ * is being opened, it stays as it is at that moment: not even closed.
  */
 export async function openSharedTab(url, active, { paused = () => false, deadline = Infinity } = {}) {
   return withGroupLock(async () => {
@@ -272,21 +289,30 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
     } else {
       tab = await chrome.tabs.create({ windowId, url, active: !!active });
     }
-    const takeBack = async (e) => { // rather than leave a blank tab behind
-      await chrome.tabs.remove(tab.id).catch(() => {});
-      throw e;
-    };
-    if (paused()) await takeBack(pausedError());
+    const check = () => { if (paused()) throw pausedError(); };
     try {
+      check();
       if (g) await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
-      else await addToGroup(tab);
+      else await addToGroup(tab, check);
+      check();
     } catch (e) {
-      await takeBack(groupError(e));
+      if (paused()) throw await leftOpen(tab.id, url);
+      await chrome.tabs.remove(tab.id).catch(() => {}); // rather than leave a blank tab behind
+      throw groupError(e);
     }
-    if (paused()) await takeBack(pausedError());
     if (active) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     return chrome.tabs.get(tab.id);
   });
+}
+
+/** openSharedTab was stopped by a pause with the tab already there: what became of it. */
+async function leftOpen(tabId, url) {
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  const shared = await isShared(t);
+  const state = t ? `It was left as it is: it shows ${url} and is ${shared ? 'in the cctether group' : "not shared with cctether, so only the user can use or close it"}.` : 'It is closed by now.';
+  const e = pausedError(`Opened tab ${tabId}, but then the user paused cctether. ${state}`);
+  e.tab = shared ? { id: tabId, title: '', url } : { id: tabId, title: '', url: '' };
+  return e;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -318,14 +344,42 @@ let scopeEvents = 0;
 export const scopeEventCount = () => scopeEvents;
 const scopeChanged = () => { scopeEvents++; changed(); };
 
+// A tab that was taken out of its group and put back at once looks the same as before when cctether
+// gets to look at it. What was running on it is over all the same: the user has taken it away.
+// Only the events tell: it is in a group again and has stayed in its window. (When a whole group
+// moves to another window, each of its tabs leaves it and comes back too, but is detached from the
+// window in between. Then nothing was taken away.)
+const takenOut = new Set();
+const returns = new Map();
+/** How often a tab was taken out of its group and put back, by its id: compare before and after a wait. */
+export const timesReturned = (tabId) => returns.get(tabId) ?? 0;
+let returned = () => {};
+/** cb(tabId) is called when that happens. (There is one listener: debugger.js.) */
+export function onTabReturned(cb) { returned = cb; }
+
 chrome.tabs.onCreated.addListener(changed);
-chrome.tabs.onRemoved.addListener(scopeChanged);
-chrome.tabs.onUpdated.addListener((_id, info) => {
-  if ('groupId' in info) scopeChanged();
-  else if ('url' in info) changed();
+chrome.tabs.onRemoved.addListener((tabId) => {
+  takenOut.delete(tabId);
+  returns.delete(tabId);
+  scopeChanged();
+});
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (!('groupId' in info)) {
+    if ('url' in info) changed();
+    return;
+  }
+  if (info.groupId === NO_GROUP) takenOut.add(tabId);
+  else if (takenOut.delete(tabId)) {
+    returns.set(tabId, timesReturned(tabId) + 1);
+    returned(tabId);
+  }
+  scopeChanged();
 });
 chrome.tabs.onAttached.addListener(scopeChanged);
-chrome.tabs.onDetached.addListener(scopeChanged);
+chrome.tabs.onDetached.addListener((tabId) => {
+  takenOut.delete(tabId);
+  scopeChanged();
+});
 chrome.tabs.onReplaced.addListener((tabId, oldId) => {
   scopeChanged();
   // The same tab under a new id: still the current one of whoever used it.

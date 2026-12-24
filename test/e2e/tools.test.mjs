@@ -2070,7 +2070,7 @@ test('macOS shortcuts: the editing commands behind them work (Mac code path, on 
     ];
     for (const [key, from, expected] of cases) {
       await pageEval(tab, `(() => { const t = document.getElementById('mac'); t.focus(); t.setSelectionRange(${from}, ${from}); return 0; })()`);
-      await input.pressCombo({ send: (m, p) => page.send(m, p) }, input.parseKey(key), true);
+      for (const event of input.comboEvents(input.parseKey(key), true)) await page.send(...event);
       assert.deepEqual(await pageEval(tab, `(() => { const t = document.getElementById('mac'); return [t.selectionStart, t.selectionEnd]; })()`), expected, key);
     }
     for (const name of Object.keys(input.MAC_COMMANDS)) assert.ok(input.MAC_COMMANDS[name].length, name);
@@ -2991,6 +2991,7 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
   let r = await swEval(big());
   assert.ok(r.ok, JSON.stringify(r));
   assert.match(r.text, /^Gave the file "big\.bin" \(15\.0 MB, application\/octet-stream\)/);
+  await until(() => pageEval(tab, 'window.log.length > 0'), 'the page to have read the file');
   assert.equal((await pageEval(tab, 'window.log.splice(0)')).at(-1).files[0].size, 15_000_000);
   await ok('navigate', { tab, url: `${base}/pages/upload.html` });
 

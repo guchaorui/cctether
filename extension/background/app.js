@@ -206,10 +206,10 @@ function pause(reason) {
   return Promise.all([pausing, updateSettings({ paused: true, pausedReason: reason })]);
 }
 
-async function resume() {
-  const before = pauses;
+/** before: how many pauses there had been when the user clicked: a later one stands. */
+async function resume(before) {
   await pausing;
-  if (pauses !== before) return; // paused again since this click
+  if (pauses !== before) return;
   settings = { ...settings, paused: false, pausedReason: null };
   updateActionIcon(status, settings).catch(() => {});
   await updateSettings({ paused: false, pausedReason: null });
@@ -236,13 +236,14 @@ function onMessage(msg, sender, sendResponse) {
     pause('user').then(() => sendResponse({ ok: true }), (e) => sendResponse({ ok: false, error: 'internal', detail: String(e?.message ?? e) }));
     return true;
   }
-  handleUiMessage(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: 'internal', detail: String(e?.message ?? e) }));
+  handleUiMessage(msg, pauses).then(sendResponse, (e) => sendResponse({ ok: false, error: 'internal', detail: String(e?.message ?? e) }));
   return true;
 }
 
 const validTabId = (id) => Number.isInteger(id) && id >= 0;
 
-async function handleUiMessage(msg) {
+/** pausesThen: how many pauses there had been when the message came (the worker may only be starting). */
+async function handleUiMessage(msg, pausesThen) {
   await ready;
   switch (msg?.type) {
     case MSG.pair: {
@@ -261,7 +262,7 @@ async function handleUiMessage(msg) {
       await detachAll('idle').catch(() => {});
       return { ok: true };
     case MSG.setPaused: // paused: true was handled at once (onMessage)
-      await resume();
+      await resume(pausesThen);
       return { ok: true };
     case MSG.setLang:
       if (!['auto', 'zh', 'en'].includes(msg.lang)) return { ok: false, error: 'bad_lang' };

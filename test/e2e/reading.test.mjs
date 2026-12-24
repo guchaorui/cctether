@@ -147,6 +147,19 @@ test('read_page html: what is typed in a password field is only a length', async
   await close(tab);
 });
 
+test('read_page html: what a <template> holds is treated like the rest of the page', async () => {
+  const row = `<input type="password" value="Zq7-secret"><script>const code = 'in a script';</script><style>.in-a-style { color: red }</style><a title="${'long '.repeat(200)}">Row</a>`;
+  const tab = await open(page(`<main><template id="outer"><div>${row}</div><template id="inner">${row}</template></template><p>text</p></main>`));
+  for (const args of [{}, { selector: '#outer' }]) {
+    const html = await ok('read_page', { tab, mode: 'html', ...args });
+    assert.equal(html.match(/value="\[hidden by cctether, 10 characters\]"/g)?.length, 2, html);
+    for (const no of ['Zq7', 'in a script', 'in-a-style', 'long '.repeat(100)]) assert.ok(!html.includes(no), `${no} in\n${html}`);
+    assert.equal(html.match(/>Row</g)?.length, 2, html);
+  }
+  assert.match(await inPage(tab, 'outer.content.querySelector("input").value'), /Zq7-secret/);
+  await close(tab);
+});
+
 test('controls a disabled <fieldset> or option group turns off are called disabled, and refused', async () => {
   const tab = await open(page(`<fieldset disabled><legend>Terms <input id="legend" aria-label="In the legend"></legend>
       <input id="name" aria-label="Name"><textarea id="note" aria-label="Note"></textarea><button id="save">Save</button>
@@ -240,6 +253,17 @@ test('an icon button gets its name from the label of what is in it, never from a
   await inPage(tab, 'window.hits = []; document.addEventListener("click", (e) => hits.push(e.target.closest("[id],[aria-label=Close]")?.outerHTML.slice(0, 30)), true)');
   assert.match(await ok('click', { tab, text: 'Close' }), /button "Close"/, 'the box around it has no name of its own, so nothing is ambiguous');
   assert.match(await ok('click', { tab, text: 'search' }), /button "search"/);
+  await close(tab);
+});
+
+test('a button with a name of its own counts in full, whatever its icon is called', async () => {
+  const icon = '<svg width="16" height="16" aria-label="bin"><title>bin</title><path d="M0 0h16v16H0z"/></svg>';
+  const tab = await open(page(`<button aria-label="Remove">${icon}</button> <button aria-labelledby="n">${icon}</button><span id="n" hidden>Clear</span>
+    <a href="#r">Remove</a> <a href="#c">Clear</a>`));
+  for (const text of ['Remove', 'Clear']) {
+    const e = await fails('click', { tab, text }, 'ambiguous');
+    assert.match(e, new RegExp(`button "${text}"[\\s\\S]*link "${text}"`), 'neither is the likelier one');
+  }
   await close(tab);
 });
 

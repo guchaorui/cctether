@@ -10,10 +10,10 @@
 // (tools/index.js). They are also kept in chrome.storage.session, so that still works after the
 // service worker was recycled.
 
-import { ToolError, pausedError } from './tools/errors.js';
+import { ToolError, pausedError, tooLateError } from './tools/errors.js';
 import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
-import { isShared, restrictedMessage } from './tabs.js';
+import { isShared, restrictedMessage, onTabReturned } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
 import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
@@ -199,6 +199,8 @@ class TabSession {
     this.busy = 0;
     /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
     this.lanes = new Map();
+    /** Settles when the last input action has gone out to its end (input). */
+    this.inputRest = Promise.resolve();
     /** Pending while the tab's sharing is being checked again after a group change (recheckScope). */
     this.scopeCheck = null;
     /** Counts those checks, so a check that started and ended meanwhile is noticed too. */
@@ -289,6 +291,38 @@ class TabSession {
   raceDialog(promise) {
     promise.catch(() => {});
     return Promise.race([promise.then((value) => ({ value })), this.dialogSignal.then((dialog) => ({ dialog }))]);
+  }
+
+  /**
+   * Send one whole input action: a click, a key press, a piece of text. events: [method, params]
+   * each. It isn't begun when the time for the call is over (late(): the error for that) or a
+   * dialog is open. Once begun it goes out to its end, as half a click would leave the button down.
+   * If the page opens a dialog in the middle (it can on mousedown), the call hears of it at once:
+   * { dialog }. The rest follows when that is closed; until then it is no other call's turn (inTurn).
+   * maxMs: how long the page may take for one event. together: send all without waiting for that.
+   */
+  async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false } = {}) {
+    if (this.dialog) throw dialogError(this.tabId, this.dialog);
+    if (Date.now() > deadline) throw late();
+    const all = this.sendInput(deadline, events, maxMs, together);
+    this.inputRest = all.catch(() => {});
+    return this.raceDialog(all);
+  }
+
+  async sendInput(deadline, events, maxMs, together) {
+    const answers = [];
+    let unanswered = null; // then the rest follows without waiting: it is in line behind that event
+    for (const [method, params] of events) {
+      const answer = this.send(method, params, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
+        if (!e.noAnswer) throw e;
+        if (this.dialog) return this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
+        unanswered ??= e;
+      });
+      answers.push(answer);
+      if (!together && !unanswered) await answer;
+    }
+    await Promise.all(answers);
+    if (unanswered) throw unanswered;
   }
 
   on(fn) {
@@ -1020,21 +1054,23 @@ export async function inTurn(s, lane, deadline, fn) {
     if (ahead) {
       let timer;
       let off;
-      const turn = !s.closed && await Promise.race([
+      const turn = !s.closed && !s.dialog && await Promise.race([
         ahead.then(() => true),
         new Promise((resolve) => {
           timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
-          off = s.on((m) => { if (m === 'cctether.detached') resolve(false); });
+          off = s.on((m) => { if (m === 'cctether.detached' || m === 'Page.javascriptDialogOpening') resolve(false); });
         }),
       ]).finally(() => { clearTimeout(timer); off(); });
       if (s.closed) throw detachedError(s.tabId, s.endReason);
+      if (s.dialog) throw dialogError(s.tabId, s.dialog);
       if (!turn || Date.now() >= deadline) {
         throw new ToolError('busy', `Not done: earlier ${LANES[lane]} on tab ${s.tabId} took so long that this call's turn did not come in time. Try again.`);
       }
     }
     return await fn();
   } finally {
-    done();
+    if (lane === 'input') s.inputRest.then(done);
+    else done();
   }
 }
 
@@ -1190,6 +1226,8 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') loadingAt.set(tabId, Date.now());
   if ('groupId' in info && sessions.has(tabId)) recheckScope([tabId]);
 });
+// Taken out and put back before the check could see it: what is running ends (a new session starts with the next call).
+onTabReturned((tabId) => { if (sessions.get(tabId)?.busy) detach(tabId, 'left_group'); });
 chrome.tabs.onAttached.addListener((tabId) => { if (sessions.has(tabId)) recheckScope([tabId]); });
 chrome.tabGroups.onUpdated.addListener(() => { if (sessions.size) recheckScope([...sessions.keys()]); });
 chrome.tabGroups.onRemoved.addListener(() => { if (sessions.size) recheckScope([...sessions.keys()]); });

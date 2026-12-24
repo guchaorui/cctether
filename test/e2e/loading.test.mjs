@@ -39,6 +39,7 @@ const PAGES = {
   // Shows the text at once, then builds itself anew without it.
   '/flash': html('Flash', '<p id="p">early text</p><img src="/never"><script>setTimeout(() => p.remove(), 250)</script>'),
   '/meta': html('Meta', '<meta http-equiv="refresh" content="0;url=/plain?meta"><p>meta page</p>'),
+  '/metalate': html('Meta late', '<meta http-equiv="refresh" content="0;url=/late?ms=400"><p>meta page</p>'),
   '/js': html('Js', '<script>location.replace("/plain?js")</script><p>js page</p>'),
   '/jsslow': html('Js slow', '<script>location.replace("/late?ms=700")</script><p>js page</p>'),
   '/jsload': html('Js load', '<script>onload = () => location.replace("/plain?jsload")</script><p>js page</p>'),
@@ -341,6 +342,41 @@ test('a click says where the page went, and what came of it', async () => {
   assert.equal(await click('nowhere'), `The page went to http://localhost:${closed}/, but that could not be loaded: net::ERR_CONNECTION_REFUSED. `
     + 'localhost is the computer the browser runs on, which may not be the one you run on.');
   assert.match(await click('/alert'), /^The page is navigating to \/alert \(still loading\)\. A JavaScript alert dialog saying "hello there" is open/);
+});
+
+test('a page that sends the browser on, when Chrome knows it before the debugger tells: the page it ends at', async () => {
+  const tab = await newTab('/plain', { active: true });
+  await ok('read_page', { tab });
+  // Once a page has loaded, the debugger's news come 150 ms late; and the tab is looked at only when
+  // Chrome has begun with the next page.
+  await sw.evaluate(`{
+    const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+    const session = Object.getPrototypeOf(self.cctether.existingSession(${tab}));
+    self.realEvent = session.handleEvent;
+    self.realTab = chrome.tabs.get;
+    let gate = Promise.resolve();
+    session.handleEvent = function (method, params) {
+      gate = gate.then(() => self.realEvent.call(this, method, params));
+      if (method === 'Page.loadEventFired') gate = gate.then(() => wait(150));
+    };
+    chrome.tabs.get = async (id) => {
+      for (let i = 0; i < 200; i++) {
+        const t = await self.realTab(id);
+        if (t.pendingUrl || !/metalate/.test(t.url)) return t;
+        await wait(5);
+      }
+      return self.realTab(id);
+    };
+  } true`);
+  try {
+    const at = '/late?ms=400 (HTTP 200): "Late"';
+    assert.equal(await ok('navigate', { tab, url: `${base}/metalate` }), `Loaded ${at}`);
+    assert.match(await ok('open_tab', { url: `${base}/metalate` }), /^Opened tab \d+ in the background .*: "Late" \/late\?ms=400\. It is now the current tab\.$/);
+    await ok('evaluate', { tab, expression: "document.body.innerHTML = '<a href=\"/metalate\">Go</a>'; 1" });
+    assert.match(await ok('click', { tab, text: 'Go' }), new RegExp(`The page navigated to ${at.replace(/[?()]/g, '\\$&')}\\.$`));
+  } finally {
+    await sw.evaluate(`Object.getPrototypeOf(self.cctether.existingSession(${tab})).handleEvent = self.realEvent, chrome.tabs.get = self.realTab, true`);
+  }
 });
 
 test('a click that changes the address before the page: the content may still be the old one', async () => {

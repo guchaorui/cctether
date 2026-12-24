@@ -3,12 +3,20 @@
 
 import { ToolError } from './errors.js';
 import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
-import { CdpError, describeDialog, dialogHint, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
+import { CdpError, detachedError, describeDialog, dialogHint, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
 import { tabSummary, closingTab } from './browser.js';
 import { settle } from './input.js';
 import { safeHeaders, fmtExpiry, readableBody } from '../netinfo.js';
 
 const text = (t) => ({ type: 'text', text: t });
+
+/**
+ * After a wait: the call ends here if the user has paused cctether or taken the tab back meanwhile.
+ * If Chrome let go of the tab (it does when a page crashes), what was recorded is worth having.
+ */
+function stopIfTaken(s) {
+  if (s.closed && s.endReason !== 'chrome') throw detachedError(s.tabId, s.endReason);
+}
 
 function sinceNote(s) {
   return `cctether records a tab's messages and requests only while it is attached to the tab (this time since ${fmtTime(s.attachedAt)})`;
@@ -50,6 +58,7 @@ export async function consoleMessages({ tab, s }, args) {
   const limit = args.limit ?? 50;
   const pat = args.pattern?.toLowerCase();
   await s.settled();
+  stopIfTaken(s);
   let list = s.console;
   if (level === 'error') list = list.filter((e) => e.level === 'error');
   else if (level === 'warning') list = list.filter((e) => e.level === 'error' || e.level === 'warning');
@@ -171,6 +180,7 @@ async function responseBody(s, e) {
   try {
     r = await s.send('Network.getResponseBody', { requestId: e.requestId }, { timeoutMs: 8000 });
   } catch (err) {
+    stopIfTaken(s);
     const why = err instanceof CdpError ? err.cdpMessage : err.message;
     return [`Response body: not available (${clip(why, 200)}). Chrome keeps bodies only for recent requests of the current page; reload and ask again if needed.`];
   }
@@ -199,6 +209,7 @@ async function requestBody(s, e) {
     const r = await s.send('Network.getRequestPostData', { requestId: e.requestId }, { timeoutMs: 5000 });
     b = readableBody(r.postData ?? '', r.base64Encoded, type);
   } catch {
+    stopIfTaken(s);
     if (!b) return ['Request body: present but not available.'];
     b.bytes = e.postDataLength;
   }

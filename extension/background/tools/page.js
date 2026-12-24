@@ -5,13 +5,13 @@
 import { ToolError } from './errors.js';
 import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE } from './util.js';
 import { exceptionToText } from './format.js';
-import { isRestrictedUrl, restrictedMessage } from '../tabs.js';
+import { isRestrictedUrl, restrictedMessage, timesReturned } from '../tabs.js';
 import {
   dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, cameToPageAt,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, waitTabComplete, stillAllowed } from './browser.js';
+import { tabSummary, arrivedSummary, waitTabComplete, stillAllowed } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -37,12 +37,25 @@ function loadedText(t, st, ok, timeoutMs) {
 /** A page that is there but hasn't loaded yet. */
 const stillLoading = (t, st) => `Opened ${t.url}${howText(st)}: ${q(t.title || '(no title)', 100)}. It can be used, but parts of it are still loading.`;
 
+/**
+ * Wait without the debugger until the tab has loaded. There is no session that would end when the
+ * user pauses or takes the tab away: so it is asked here. times: timesReturned before the wait.
+ */
+async function tabLoaded({ tab, paused }, ms, times) {
+  const back = () => timesReturned(tab.id) !== times;
+  const ok = await waitTabComplete(tab.id, ms, () => paused() || back());
+  if (paused()) throw detachedError(tab.id, 'paused');
+  if (back()) throw detachedError(tab.id, 'left_group');
+  return ok;
+}
+
 /** navigate when the current page is restricted (no debugger): plain chrome.tabs calls. */
 async function navigateWithoutDebugger(ctx, args, timeoutMs) {
-  const { tab, paused } = ctx;
+  const { tab } = ctx;
   const started = Date.now();
   const url = args.url != null ? normalizeUrl(args.url) : null;
   if (url != null && await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+  const times = timesReturned(tab.id);
   await stillAllowed(ctx, tab.id);
   if (url != null) {
     await chrome.tabs.update(tab.id, { url });
@@ -54,8 +67,7 @@ async function navigateWithoutDebugger(ctx, args, timeoutMs) {
     await chrome.tabs.reload(tab.id);
   }
   await sleep(100);
-  const ok = await waitTabComplete(tab.id, timeoutMs, paused);
-  if (paused()) throw detachedError(tab.id, 'paused');
+  const ok = await tabLoaded(ctx, timeoutMs, times);
   const loadedAt = Date.now();
   // From the moment it loaded: the tab starting to load again means another page (or perhaps a
   // hash change; then "navigated again" is said wrongly, which is the harmless direction).
@@ -104,7 +116,7 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
 const HOPS_MAX = 5;
 
 export async function navigate(ctx, args) {
-  const { tab, s, paused, deadline = Infinity } = ctx;
+  const { tab, s, deadline = Infinity } = ctx;
   if ((args.url == null) === (args.action == null)) {
     throw new ToolError('bad_args', 'Pass either `url`, or `action` ("back", "forward" or "reload").');
   }
@@ -127,6 +139,7 @@ export async function navigate(ctx, args) {
     }
     entryId = h.entries[idx].id;
   }
+  const times = timesReturned(tab.id);
   const w = s.navWatch();
   // Chrome answers the command once the new document is there or has failed. All else is seen in
   // the events, so nothing waits for that answer.
@@ -153,11 +166,10 @@ export async function navigate(ctx, args) {
         if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
         // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
         // tab still tells when it has loaded.
-        w.st.loaded = await waitTabComplete(tab.id, left(), paused);
-        if (paused()) throw detachedError(tab.id, 'paused');
+        w.st.loaded = await tabLoaded(ctx, left(), times);
         return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), () => false, w.st);
       }
-      t = await tabSummary(tab.id);
+      t = await arrivedSummary(w, tab.id);
       if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
       if (wait?.met || s.dialog || arrived(w.st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
