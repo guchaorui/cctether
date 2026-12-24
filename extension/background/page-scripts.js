@@ -2766,7 +2766,7 @@ export function cctetherPageLib() {
         return { refuse: 'that point is in a frame cctether does not keep track of (it follows at most 20 frames, 5 deep)', instead: 'Use ref or text (from read_page or find) instead' };
       }
       if (transformed(fe) || !plainDoc(fe.ownerDocument)) {
-        return { refuse: 'that point is on a frame that is rotated, scaled or zoomed (CSS)', instead: 'Its elements can be read, but nothing in it can be pressed by position: use evaluate to work with them' };
+        return { refuse: 'that point is on a frame that is rotated, scaled or zoomed (CSS)', instead: 'Its elements can be read: use evaluate to work with them' };
       }
     }
     for (const fe of list) {
