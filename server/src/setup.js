@@ -451,7 +451,10 @@ async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) 
   const needsStart = !active || changed || st?.version !== c.version || !st?.ok || st.pid !== sys.serviceMainPid(runFn);
   if (needsStart) {
     // If Claude Code started a copy of the service, the one systemd starts takes over from it.
-    let r = runFn('systemctl', ['--user', active ? 'restart' : 'start', sys.UNIT_NAME]);
+    // A unit that was there may be trying to start over and over (its files were gone) or have given
+    // up: `start` would leave the first as it is, and be refused for the second.
+    if (existing !== null) runFn('systemctl', ['--user', 'reset-failed', sys.UNIT_NAME]);
+    let r = runFn('systemctl', ['--user', existing !== null ? 'restart' : 'start', sys.UNIT_NAME]);
     let up = r.status === 0 && await waitForManaged(P, cfg, runFn);
     if (!up && sys.serviceExitStatus(runFn) === 226) {
       // 226/NAMESPACE: this system doesn't allow the file-system sandbox for user services.

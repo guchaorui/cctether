@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, symlinkSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sleep } from './helpers.js';
+import { sleep, until } from './helpers.js';
 import { runSetup, runCheck } from '../src/setup.js';
 import { paths } from '../src/config.js';
 import { adminRequest } from '../src/control.js';
@@ -47,6 +47,7 @@ export async function sandbox(t, { claude = true, systemd = true, linger = false
   const P = paths(dir, env);
   let active = false;
   let mainPid = null;
+  let looping = false; // systemd tries to start it again and again
   let sandboxRejected = failSandbox;
   let lastStatus = 0;
   const unitPath = join(env.XDG_CONFIG_HOME, 'systemd', 'user', 'cctether.service');
@@ -71,12 +72,13 @@ export async function sandbox(t, { claude = true, systemd = true, linger = false
       if (!systemd) return { status: 1, stdout: '', stderr: 'Failed to connect to bus' };
       const a = args.slice(1);
       if (a[0] === 'show-environment' || a[0] === 'daemon-reload' || a[0] === 'reset-failed') return ok();
-      if (a[0] === 'is-active') return ok(active ? 'active\n' : 'inactive\n');
+      if (a[0] === 'is-active') return ok(active ? 'active\n' : looping ? 'activating\n' : 'inactive\n');
       if (a[0] === 'show') return ok(a.includes('MainPID') ? `${active ? mainPid : 0}\n` : `${lastStatus}\n`);
       if (a[0] === 'enable') return ok();
-      if (a[0] === 'start') return active ? ok() : startService();
+      if (a[0] === 'start') return active || looping ? ok() : startService();
       if (a[0] === 'restart') {
         if (active) adminRequest(P.socket, { cmd: 'stop' });
+        looping = false;
         return startService();
       }
     }
@@ -115,6 +117,13 @@ export async function sandbox(t, { claude = true, systemd = true, linger = false
     root, dir, env, port, calls, P, unitPath, claudeJson, readClaude,
     get active() { return active; },
     get mainPid() { return mainPid; },
+    /** The service went away, and systemd can't get it to run again. */
+    async crashLoop() {
+      active = false;
+      looping = true;
+      await adminRequest(P.socket, { cmd: 'stop' });
+      await until(async () => !(await adminRequest(P.socket, { cmd: 'status' }, 500))?.ok);
+    },
     async setup(opts = {}, answers = [], extra = {}) {
       const lines = [];
       const prompts = [];

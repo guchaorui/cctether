@@ -726,7 +726,7 @@ test('setup: answers that make no sense to the uploads question count as no, and
   assert.equal(d.code, 0, d.out);
   assert.equal(d.prompts.length, 1);
   assert.match(d.out, /Left as it is/);
-  assert.match(d.out, /cctether1:/);
+  assert.match(d.out, /\(connection code\)/);
 });
 
 test('setup: the input ending (Ctrl+D) at a question stops cleanly, keeping what is done', async (t) => {

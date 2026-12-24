@@ -379,12 +379,16 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   const gone = await sb.check({ version: '99.0.0' });
   assert.equal(gone.code, 1);
   assert.match(gone.out, /✗ The background service starts a file that doesn’t exist any more: \/gone\/v22\/bin\/node/);
-  await adminRequest(sb.P.socket, { cmd: 'stop' });
-  await new Promise((r) => setTimeout(r, 400));
+  await sb.crashLoop();
   const down = await sb.check();
   assert.equal(down.code, 3);
   assert.match(down.out, /isn’t running\.\n[\s\S]*\/gone\/v22\/bin\/node[\s\S]*run: cctether setup/);
   assert.doesNotMatch(down.out, /systemctl/, 'starting it can’t work');
+
+  // That advice, followed, puts it right.
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), unit(CLI));
+  assert.deepEqual(await sb.check().then((r) => [r.code, /[!✗]/.test(r.out)]), [0, false]);
 
   // A unit the user wrote: reported, with what to change. And never changed by setup --yes.
   const mine = `[Service]\nEnvironment="CCTETHER_HOME=${sb.dir}"\nExecStart=${old} daemon\n`;
