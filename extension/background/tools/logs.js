@@ -28,8 +28,8 @@ function newestFitting(lines) {
 }
 
 const olderOnes = (n) => `${n} older one${n === 1 ? '' : 's'}`;
-/** What isn't shown because of the size limit (n > 0), and how to get at it. */
-const leftOut = (n, how) => ` ${olderOnes(n)} ${n === 1 ? 'was' : 'were'} left out, because one answer holds about ${LIST_CHARS.toLocaleString('en-US')} characters: use ${how} to see ${n === 1 ? 'it' : 'them'}.`;
+/** What isn't shown because of the size limit (n > 0), and how to get at it (null: it has just been cleared). */
+const leftOut = (n, how) => ` ${olderOnes(n)} ${n === 1 ? 'was' : 'were'} left out, because one answer holds about ${LIST_CHARS.toLocaleString('en-US')} characters${how ? `: use ${how} to see ${n === 1 ? 'it' : 'them'}` : ''}.`;
 /** What a full buffer dropped before anybody asked (n > 0). */
 const gone = (n, what, max) => ` The ${what} keeps the newest ${max}: ${olderOnes(n)} ${n === 1 ? 'is' : 'are'} gone`;
 /** The same when nothing matched. A reload, the usual advice, would only push it out again. */
@@ -70,7 +70,7 @@ export async function consoleMessages({ tab, s }, args) {
   const asked = list.slice(-limit).map((e) => `${fmtTime(e.t)} ${e.level} ${e.source}: ${e.text.replace(/\n/g, '\n    ')}${e.where ? ` (${shownWhere(e.where)})` : ''}`);
   const lines = newestFitting(asked);
   const head = `${lines.length} of ${list.length} console message${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first.`
-    + `${lines.length < asked.length ? leftOut(list.length - lines.length, 'pattern or level') : ''}${lost ? `${gone(lost, 'buffer', CONSOLE_MAX)}.` : ''} Times are browser-local (${utcOffset()}).`;
+    + `${lines.length < asked.length ? leftOut(asked.length - lines.length, args.clear ? null : 'pattern or level') : ''}${lost ? `${gone(lost, 'buffer', CONSOLE_MAX)}.` : ''} Times are browser-local (${utcOffset()}).`;
   return { content: [text(`${head}\n${untrusted(lines.join('\n'))}${args.clear ? `\n${cleared(all - lines.length, 'buffer', 'messages')}` : ''}`)] };
 }
 
@@ -277,7 +277,7 @@ export async function networkRequests({ tab, s }, args) {
   }
   const asked = list.slice(-limit).map(listLine);
   const lines = newestFitting(asked);
-  const notes = (lines.length < asked.length ? leftOut(list.length - lines.length, 'pattern, type or failed') : '') + (lost ? `${gone(lost, 'list', NETWORK_MAX)}.` : '');
+  const notes = (lines.length < asked.length ? leftOut(asked.length - lines.length, args.clear ? null : 'pattern, type or failed') : '') + (lost ? `${gone(lost, 'list', NETWORK_MAX)}.` : '');
   const head = `${lines.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first${notes ? `.${notes}` : ':'}`;
   return {
     content: [text(`${head}\n${untrusted(lines.join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ` ${cleared(all - lines.length, 'list', 'requests')}` : ''}${ignored}`)],

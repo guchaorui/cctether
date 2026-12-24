@@ -296,13 +296,16 @@ test('console: one answer has a size limit, and says what it left out', async ()
   const kept = [...text.matchAll(/\{"i":(\d+),/g)].map((m) => Number(m[1]));
   assert.deepEqual(kept, Array.from({ length: kept.length }, (_, i) => 60 - kept.length + i), 'the newest, oldest first');
   assert.ok(kept.length >= 6 && kept.length <= 8, `${kept.length} messages`);
-  assert.match(text, new RegExp(`^${kept.length} of 60 console messages in tab \\d+, oldest first\\. ${60 - kept.length} older ones were left out, because one answer holds about 30,000 characters: use pattern or level to see them\\.`));
+  // Of the 50 asked for (the default); the other 10 were never asked for.
+  assert.match(text, new RegExp(`^${kept.length} of 60 console messages in tab \\d+, oldest first\\. ${50 - kept.length} older ones were left out, because one answer holds about 30,000 characters: use pattern or level to see them\\.`));
   // An older one, by its text.
   const one = await ok('console_messages', { tab, pattern: '{"i":3,' });
   assert.match(one, /^1 of 1 console message \(containing /);
   assert.doesNotMatch(one, /left out/);
-  // Clearing takes the ones that were left out too: say so.
-  assert.match(await ok('console_messages', { tab, clear: true }), new RegExp(`\\nThe buffer was cleared, also of the ${60 - kept.length} messages not shown here\\.$`));
+  // Clearing takes the ones that were left out too: say so, and don't say how to see them.
+  const last = await ok('console_messages', { tab, clear: true });
+  assert.match(last, new RegExp(`\\. ${50 - kept.length} older ones were left out, because one answer holds about 30,000 characters\\. Times are `));
+  assert.match(last, new RegExp(`\\nThe buffer was cleared, also of the ${60 - kept.length} messages not shown here\\.$`));
   assert.match(await ok('console_messages', { tab }), /^No console messages in tab/);
   await close(tab);
 });
@@ -351,7 +354,7 @@ test('network: requests pushed out by newer ones are counted; one answer has a s
   routes.set('/many', drain);
   const tab = await open(page(''));
   await ok('network_requests', { tab, clear: true });
-  await inPage(tab, `(async () => { await fetch('/many?first'); for (let k = 0; k < 8; k++) await Promise.all(Array.from({ length: 65 }, (_, i) => fetch('/many?n=' + (k * 65 + i) + '&' + 'p'.repeat(400)))); return 1; })()`);
+  await ok('evaluate', { tab, timeout_ms: 30000, expression: `(async () => { await fetch('/many?first'); for (let k = 0; k < 8; k++) await Promise.all(Array.from({ length: 65 }, (_, i) => fetch('/many?n=' + (k * 65 + i) + '&' + 'p'.repeat(400)))); return 1; })()` });
   const list = await until('network_requests', { tab, limit: 500 }, (t) => /of 500 requests/.test(t) && !/pending/.test(t));
   const lines = content(list).split('\n');
   assert.ok(list.length < 32000, `${list.length} characters`);
@@ -359,7 +362,9 @@ test('network: requests pushed out by newer ones are counted; one answer has a s
   assert.match(await ok('network_requests', { tab, limit: 1 }), /^1 of 500 requests in tab \d+, oldest first\. The list keeps the newest 500: 21 older ones are gone\.\n/);
   const none = await ok('network_requests', { tab, pattern: '?first' });
   assert.match(none, /^No requests match \(URL containing "\?first"\) in tab \d+\. The list keeps the newest 500: 21 older ones are gone, and what you are looking for may have been among them\. To catch it, clear the list \(clear: true\), repeat the step/);
-  assert.match(await ok('network_requests', { tab, limit: 2, clear: true }), /The list was cleared, also of the 498 requests not shown here\.$/);
+  const last = await ok('network_requests', { tab, limit: 499, clear: true });
+  assert.match(last, new RegExp(`^${lines.length} of 500 requests in tab \\d+, oldest first\\. ${499 - lines.length} older ones were left out, because one answer holds about 30,000 characters\\. The list keeps`));
+  assert.match(last, new RegExp(`The list was cleared, also of the ${500 - lines.length} requests not shown here\\.$`));
   assert.match(await ok('network_requests', { tab }), /^No requests recorded in tab \d+\. .*To capture the page's requests from the start, reload it/);
   await close(tab);
 });
