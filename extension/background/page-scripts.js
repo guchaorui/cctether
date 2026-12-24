@@ -52,7 +52,13 @@ export function cctetherPageLib() {
    * Text (optionally within a selector) picks the one visible element with exactly that text or
    * name, and refuses when there is none or more than one (see byText).
    */
-  function resolve(t, { firstMatch = false } = {}) {
+  function resolve(t, opts) {
+    const el = findTarget(t, opts);
+    if (!el.__error) boxOf(el); // so that what is asked about its size next is answered right
+    return el;
+  }
+
+  function findTarget(t, { firstMatch = false } = {}) {
     // Numbers start again at 1 in every document: a caller that got a number from an earlier
     // call passes that document's token, so a navigation in between can't redirect it.
     if (t && t.doc != null && t.doc !== docToken) {
@@ -124,12 +130,27 @@ export function cctetherPageLib() {
   const vw = () => window.innerWidth || document.documentElement.clientWidth;
   const vh = () => window.innerHeight || document.documentElement.clientHeight;
 
+  /**
+   * el's box, asked for again if it seems to have no size. In parts of the page that Chrome has not
+   * laid out (content-visibility: auto; see notLaidOut) the first answer can be wrong: when the
+   * styles in several of them were read, the next question about a size, whatever it is about, lays
+   * out one part and forgets that the others still need it. A second question in such a part is
+   * answered right.
+   */
+  function boxOf(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0 ? r : el.getBoundingClientRect();
+  }
+
   function rendered(el) {
     if (typeof el.checkVisibility === 'function'
         && !el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })) return false;
-    const r = el.getBoundingClientRect();
+    const r = boxOf(el);
     return r.width > 0 || r.height > 0;
   }
+
+  /** Turned off by itself, or by the <fieldset> or option group it is in (aria-disabled is only a claim). */
+  const disabled = (el) => el.matches(':disabled');
 
   // ---- same-origin frames (SPEC §5.2) -----------------------------------------------------------
   // Frames whose document can be reached from here (same origin, srcdoc, about:blank...) are
@@ -321,7 +342,7 @@ export function cctetherPageLib() {
   }
 
   /** el's bounding box in the page's viewport. */
-  const topRect = (el) => shift(el.getBoundingClientRect(), docOffset(el.ownerDocument));
+  const topRect = (el) => shift(boxOf(el), docOffset(el.ownerDocument));
 
   /**
    * The part of the page's viewport where document d can be seen: inside every frame it is in,
@@ -550,6 +571,51 @@ export function cctetherPageLib() {
     return set;
   }
 
+  // The most common elements, not asked when there is only text in them: nobody puts off drawing a few words.
+  const INLINE = new Set(['a', 'b', 'cite', 'code', 'em', 'i', 'label', 'option', 'small', 'span', 'strong', 'sub', 'sup']);
+
+  /**
+   * The elements in and around the parts of el that Chrome has not laid out because they are far
+   * off screen (content-visibility: auto): for those innerText gives nothing, though the user only
+   * has to scroll to see them. (It also has those that earlier questions found elsewhere.)
+   * `out`: these parts and what is in them; `around`: what they are in.
+   */
+  function notLaidOut(el) {
+    const later = cache.later ??= { asked: new Set(), out: new Set(), around: new Set(), has: (n) => later.out.has(n) || later.around.has(n) };
+    const { asked, out, around } = later;
+    for (let p = el; p; p = flatParent(p)) if (asked.has(p)) return later;
+    asked.add(el);
+    const laidOut = (k) => k.checkVisibility({ contentVisibilityAuto: true });
+    // Everything in a box is left out, or nothing: the first element shown in it answers for all.
+    const leavesOut = (box) => {
+      if (OWN_RULES.has(box.localName)) return false;
+      let shown;
+      for (let k = (box.shadowRoot || box).firstElementChild; k; k = k.nextElementSibling) {
+        if (laidOut(k)) return false;
+        if (k.checkVisibility()) return true;
+        if (!(shown ??= box.checkVisibility())) return false;
+      }
+      return !!box.firstChild && !INLINE.has(box.localName) && getComputedStyle(box).contentVisibility === 'auto' && !box.innerText;
+    };
+    const add = (part) => {
+      for (const k of [part, ...allInside(part)]) out.add(k);
+      for (let n = flatParent(part); n && !around.has(n); n = flatParent(n)) around.add(n);
+    };
+    if (!laidOut(el) && el.checkVisibility()) add(el);
+    else for (const box of [el, ...allInside(el)]) if (!out.has(box) && leavesOut(box)) add(box);
+    return later;
+  }
+  /**
+   * Is el, or a frame it is in, in such a part? Then it can still move once it has been scrolled in
+   * and drawn (see bringIn in tools/page.js).
+   */
+  function isLate(el) {
+    for (let e = el; e; e = hostFrame(e.ownerDocument)) if (notLaidOut(e).out.has(e)) return true;
+    return false;
+  }
+  /** innerText, with what is not laid out yet. */
+  const ownText = (el) => (notLaidOut(el).has(el) ? textOf(el) : el.innerText) ?? '';
+
   /** The nodes rendered as node's children. */
   function flatKids(node) {
     if (node.shadowRoot) return node.shadowRoot.childNodes;
@@ -566,6 +632,9 @@ export function cctetherPageLib() {
   // Their children are not rendered, or not as ordinary ones: innerText knows what to do.
   const OWN_RULES = new Set(['select', 'textarea', 'input', 'img', 'canvas', 'video', 'audio', 'object', 'embed', 'iframe', 'frame', 'meter', 'progress']);
 
+  /** Has el an innerText (SVG has none)? Not by asking for its value: that works out all the text in it. */
+  const isHtml = (el) => 'innerText' in el;
+
   /** Is el in the rendered tree (it may be empty, or have no box of its own: display: contents)? */
   function inRendering(el) {
     for (let p = el; p; p = flatParent(p)) {
@@ -574,6 +643,22 @@ export function cctetherPageLib() {
       if (display !== 'contents') return p.checkVisibility();
     }
     return false;
+  }
+
+  /**
+   * Does the user see nothing of el, wherever they scroll: hidden itself, by what is around it, or
+   * with its frame? (Not if it is only empty or see-through, or something in it is shown.)
+   */
+  function isHidden(el) {
+    if (el.localName === 'area') return false; // a place on a picture, never drawn itself
+    if (!inRendering(el.closest('select') || el)) return true; // options aren't drawn while the dropdown is closed
+    for (let d = el.ownerDocument, i = 0; d !== document && i <= MAX_DEPTH; i++) {
+      const fe = hostFrame(d);
+      if (!fe) break;
+      if (!rendered(fe)) return true;
+      d = fe.ownerDocument;
+    }
+    return getComputedStyle(el).visibility !== 'visible' && ![...allInside(el)].some(rendered);
   }
 
   /** 2 if a <p> begins (or, with atEnd, ends) the block, so that a blank line is due there, else 1. */
@@ -602,10 +687,20 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots. */
+  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots or not laid out yet. */
   function textOf(el) {
-    const mixed = patchwork(el.ownerDocument);
-    if (!mixed.has(el)) return el.innerText ?? '';
+    // Not rendered, an element's innerText is all the text in it, scripts too. That is good for a name
+    // taken from something hidden, not for what a page shows that hides its body until it is ready.
+    // (In a hidden frame no body is rendered; it is read only when asked for by name.)
+    if (el === el.ownerDocument.body && !inRendering(el)) {
+      const fe = hostFrame(el.ownerDocument);
+      if (!fe || rendered(fe)) return '';
+    }
+    const shadows = patchwork(el.ownerDocument);
+    const later = notLaidOut(el);
+    const mixed = (n) => shadows.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
+    const native = (n) => (n.localName === 'select' && later.has(n) ? [...n.options].map((o) => o.text).join('\n') : n.innerText);
+    if (!mixed(el)) return native(el) ?? '';
     cache.texts ??= new Map();
     if (cache.texts.has(el)) return cache.texts.get(el);
     const out = [];
@@ -629,7 +724,7 @@ export function cctetherPageLib() {
       if (foreign && t.trim()) { // SVG: a <title> or <defs> has no box
         const r = node.ownerDocument.createRange();
         r.selectNodeContents(node);
-        if (!r.getClientRects().length) return;
+        if (!r.getClientRects().length && !r.getClientRects().length) return; // twice: see boxOf
       }
       const keep = cs.whiteSpaceCollapse;
       if (keep === 'collapse' || keep === 'preserve-breaks') {
@@ -647,36 +742,42 @@ export function cctetherPageLib() {
       if (tail) { space = true; last = ' '; }
     };
     const kids = (node, cs) => {
-      const foreign = node.innerText === undefined;
+      const foreign = !isHtml(node);
+      let style = null; // read once for all texts in node: each read takes a while
       for (const k of flatKids(node)) {
-        if (k.nodeType === 3) putText(k, cs, foreign);
-        else if (k.nodeType === 1) walk(k);
+        if (k.nodeType === 3) {
+          style ??= { visibility: cs.visibility, whiteSpaceCollapse: cs.whiteSpaceCollapse, webkitTextSecurity: cs.webkitTextSecurity, textTransform: cs.textTransform };
+          putText(k, style, foreign);
+        } else if (k.nodeType === 1) walk(k);
       }
     };
     const walk = (node) => {
       const cs = getComputedStyle(node);
+      const display = cs.display;
       // Not rendered (hidden, a <noscript>, inside a canvas...): innerText would give all its text.
-      if (cs.display !== 'contents' && !node.checkVisibility()) return;
+      if (display !== 'contents' && !node.checkVisibility()) return;
       if (node.localName === 'br') { endLine(); put('\n'); return; }
       const own = OWN_RULES.has(node.localName);
-      const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(cs.display);
+      const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(display);
       // Boxes in a line that have lines of their own inside; what comes after one follows a box.
-      const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(cs.display));
+      const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(display));
       // An inline element with elements inside is walked too: on its own, innerText drops the line
       // breaks a block in it makes at its edges.
-      const whole = node.innerText !== undefined && (own || (!mixed.has(node) && (!inline || !node.childElementCount)));
-      const around = node.localName === 'p' ? 2 : inline && node.localName !== 'select' ? 0 : 1;
-      const row = cs.display === 'table-row';
+      const whole = isHtml(node) && (own || (!mixed(node) && (!inline || !node.childElementCount)));
+      // innerText breaks no line around a table's head or body. (In shadow DOM this gives a blank line, as before.)
+      const group = later.has(node) && /^table-(row|header|footer)-group$/.test(display);
+      const around = node.localName === 'p' ? 2 : group || (inline && node.localName !== 'select') ? 0 : 1;
+      const row = display === 'table-row';
       if (around && !row) line(whole ? edge(node, false) : around);
       if (box) {
         if (space) { out.push(' '); space = false; }
         last = '\n';
       }
-      if (whole) put(node.innerText);
+      if (whole) put(native(node));
       else if (cs.contentVisibility !== 'hidden') kids(node, cs);
       if (box) { space = false; last = '\ufffc'; }
       if (row && rowFollows(node)) { endLine(); put('\n'); }
-      if (cs.display === 'table-cell') {
+      if (display === 'table-cell') {
         let next = node.nextElementSibling;
         while (next && getComputedStyle(next).display !== 'table-cell') next = next.nextElementSibling;
         if (next) put('\t');
@@ -691,6 +792,18 @@ export function cctetherPageLib() {
   }
   /** textOf, or for an element without innerText (SVG) all the text in it. */
   const textIn = (el) => textOf(el) || (el.innerText === undefined ? el.textContent || '' : '');
+  const isSvgText = (el) => ['text', 'tspan', 'textPath'].includes(el.localName) && !isHtml(el);
+  /**
+   * The text an SVG element draws: its pieces joined as they are and, if that makes a difference,
+   * with spaces (a label broken into lines). Not a <title>, which has no box, nor what is only
+   * defined in it (<defs>), which has no size.
+   */
+  function drawnText(el) {
+    const parts = [];
+    const texts = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) if (rendered(texts.currentNode.parentElement)) parts.push(texts.currentNode.data);
+    return [...new Set([norm(parts.join('')), norm(parts.join(' '))])].filter(Boolean);
+  }
   /** Does el show exactly this (normalised) text, with or without what is in shadow DOM? */
   const shows = (el, text) => norm(el.innerText || '') === text || norm(textOf(el)) === text;
 
@@ -721,7 +834,13 @@ export function cctetherPageLib() {
     switch (tag) {
       case 'a': case 'area': return el.hasAttribute('href') ? (explicit || 'link') : explicit;
       case 'button': return explicit || 'button';
-      case 'input': return el.type === 'hidden' ? null : inputKind(el.type);
+      case 'input': {
+        if (el.type === 'hidden') return null;
+        const kind = inputKind(el.type);
+        // One to type in that offers choices: declared (select_option can use it), or a <datalist>.
+        const text = kind === 'textbox' || kind === 'searchbox';
+        return text && (declaresList(el) || el.list) ? 'combobox' : kind;
+      }
       case 'select': return 'select';
       case 'textarea': return 'textbox';
       case 'summary': return 'summary';
@@ -753,8 +872,8 @@ export function cctetherPageLib() {
     return norm(t);
   }
 
-  /** The name of el; `own`: the text it shows, which names it if nothing before that does. */
-  function accName(el, own = textOf(el)) {
+  /** The name of el; `own`: the text it shows, which names it if nothing before that does; `inside`: also by labelsInside. */
+  function accName(el, own = textOf(el), inside = true) {
     const lb = el.getAttribute('aria-labelledby');
     if (lb) { const t = textOfIds(el, lb); if (t) return t; }
     const al = el.getAttribute('aria-label');
@@ -780,7 +899,41 @@ export function cctetherPageLib() {
     if (!t) { const img = el.querySelector('img[alt]'); if (img) t = norm(img.alt); }
     if (!t) { const st = el.querySelector('svg title'); if (st) t = norm(st.textContent); }
     if (!t) t = norm(el.getAttribute('title') || '');
+    if (!t && inside && iconOnly(el)) t = labelsInside(el);
     return t;
+  }
+
+  /** The controls ARIA names by what is in them. Not text boxes, dropdowns, or boxes that only take focus or clicks. */
+  const NAMED_BY_CONTENT = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'option', 'treeitem', 'summary']);
+
+  /** Such a control, showing no text but with something labelled in it? (Most have none: a quick look first.) */
+  const iconOnly = (el) => NAMED_BY_CONTENT.has(kindOf(el))
+    && (patchwork(el.ownerDocument).has(el) || !!el.querySelector('[aria-label],[aria-labelledby],[title]')) && !norm(textOf(el));
+
+  /**
+   * The labels of what a control shows: <button><svg aria-label="Search">, or the title of a box
+   * drawn as an arrow. The label of a control inside it is that control's own, and says nothing
+   * about this one.
+   */
+  function labelsInside(el) {
+    const out = [];
+    let n = 0;
+    const look = (node) => {
+      for (const k of flatKids(node)) {
+        if (k.nodeType !== 1 || ++n > 300) continue;
+        if (k.getAttribute('aria-hidden') === 'true' || kindOf(k)) continue;
+        if (getComputedStyle(k).display !== 'contents' && !k.checkVisibility({ visibilityProperty: true })) continue;
+        const own = textOfIds(k, k.getAttribute('aria-labelledby') || '') || norm(k.getAttribute('aria-label'));
+        if (own) { out.push(own); continue; }
+        const had = out.length;
+        look(k);
+        const title = norm(k.getAttribute('title'));
+        if (title && out.length === had) out.push(title);
+      }
+    };
+    look(el);
+    return out.join(' ');
   }
 
   function shortHref(el) {
@@ -800,7 +953,7 @@ export function cctetherPageLib() {
   /** "button "Sign in"" etc. — used in tool results. */
   function label(el) {
     const kind = kindOf(el) || el.localName;
-    const name = clip(accName(el), 60);
+    const name = clip((isSvgText(el) && drawnText(el)[0]) || accName(el), 60);
     return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${clip(el.id, 30)}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
@@ -835,23 +988,37 @@ export function cctetherPageLib() {
     }
     const ph = el.getAttribute('placeholder');
     if (ph) out.push(norm(ph));
-    // Icon-only controls: the name comes from an image's alt, an SVG title, or a title.
-    if (!norm(el.textContent)) out.push(accName(el, ''));
+    // Icon-only controls: the name comes from an image's alt, an SVG title, a title, or a label inside.
+    if (!norm(el.textContent) || iconOnly(el)) out.push(accName(el, ''));
     return out.filter(Boolean);
+  }
+
+  /** Is the text (lower case) in el itself in one piece, not in or across the elements in it? */
+  function holdsText(el, low) {
+    let piece = '';
+    for (const n of [...el.childNodes, null]) {
+      if (n?.nodeType === 3) piece += n.data;
+      else if (!n || n.nodeType === 1) {
+        if (norm(piece).toLowerCase().includes(low)) return true;
+        piece = '';
+      }
+    }
+    return false;
   }
 
   const squash = (s) => String(s).replace(/\s+/g, '').toLowerCase();
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'head']);
 
   /**
-   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot }] (see
-   * tierOf; viaSlot: a control inside a component that matches by the text a slot shows).
+   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot, weak }]
+   * (see tierOf; viaSlot: a control inside a component that matches by the text a slot shows; weak:
+   * only a label in a picture says it).
    * Without a selector: the innermost elements whose visible text holds it, each replaced by the
    * nearest link/button/option around it that has the same text; and interactive elements whose
    * name (aria-label, alt, placeholder...) matches. Goes through the flat tree, so open shadow
    * roots are searched too, and a control inside a component whose text comes through a slot is
    * found (only by its whole text). With a selector: the visible elements matching it whose text
-   * or name matches.
+   * or name matches. SVG: the texts drawn in it.
    */
   function textMatches(text, selector, docs = null) {
     const needle = norm(text);
@@ -875,12 +1042,14 @@ export function cctetherPageLib() {
           add(el, tierOf(norm(el.innerText || ''), needle, low));
           add(el, tierOf(norm(textOf(el)), needle, low));
           add(el, bestTier([accName(el), accName(el, el.innerText || ''), ...attrNames(el)].map((x) => tierOf(x, needle, low))));
+          if (!isHtml(el)) add(el, bestTier(drawnText(el).map((x) => tierOf(x, needle, low))));
         }
       }
     } else {
       // Cheap necessary condition first: rendered text is a rearrangement of the text content
       // (line breaks for <br> and blocks, CSS case changes), so compare without spaces and case.
       const sq = squash(needle);
+      const boxTexts = new Map(); // what the box around an SVG picture shows; for all the texts in it
       // Returns whether el or something inside it was added: 2 if by exactly that text or name, 1
       // if by one containing it, else 0.
       const walk = (el) => {
@@ -897,12 +1066,24 @@ export function cctetherPageLib() {
         // Around shadow DOM, a part that only contains the text (an icon named "Save draft") does
         // not keep the component from being found by exactly its text.
         const mixed = patchwork(el.ownerDocument).has(el);
-        // Only the innermost holder of the text. Big containers are skipped: text spread over
-        // a whole section names nothing in particular (and reading it all is slow).
+        // Only the innermost holder of the text. In big containers only what is right in them
+        // counts (a log, a text file): text spread over a whole section names nothing in
+        // particular (and reading it all is slow).
         if (!inner || (mixed && inner < 2)) {
           const tc = el.textContent || '';
-          if (tc.length <= 3000 && squash(tc).includes(sq) && rendered(el)) {
-            const own = norm(el.innerText || '');
+          if (!isHtml(el)) {
+            if (isSvgText(el) && squash(tc).includes(sq) && rendered(el)) {
+              let box = el;
+              while (box && !isHtml(box)) box = flatParent(box);
+              if (box && !isRootEl(box) && !boxTexts.has(box)) boxTexts.set(box, norm(textOf(box)));
+              for (const own of drawnText(el)) {
+                const t = tierOf(own, needle, low);
+                // A box that shows nothing else is found by its own text.
+                if (t >= 0 && boxTexts.get(box) !== own) { add(el, t); got(t); }
+              }
+            }
+          } else if ((tc.length <= 3000 ? squash(tc).includes(sq) : holdsText(el, low)) && rendered(el)) {
+            const own = norm(ownText(el));
             const t = tierOf(own, needle, low);
             if (t >= 0 && !(inner && t === 2)) {
               const up = lift(el, own);
@@ -926,7 +1107,13 @@ export function cctetherPageLib() {
         if (top) walk(top);
       }
     }
-    return [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el) })).sort((a, b) => a.tier - b.tier);
+    // The weak ones last, labels in a picture and icon buttons named by such a label: what else says
+    // the same is more likely what was meant, also when only they have the same upper and lower case.
+    const byLabelInside = (el) => iconOnly(el) && (!!norm(el.textContent) || !accName(el, '', false));
+    const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
+    const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
+    if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;
+    return out.sort((a, b) => a.tier - b.tier || a.weak - b.weak);
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
@@ -994,8 +1181,12 @@ export function cctetherPageLib() {
 
   /** The single element a tool should act on, for `text` (and an optional selector). */
   function byText(text, selector) {
-    const all = textMatches(text, selector);
+    let all = textMatches(text, selector);
     if (all.__error) return all;
+    const acts = (m) => !!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el));
+    // Weak matches are no rivals to something to click that says the same, in another frame neither
+    // (a menu's entry is often a <div> with a script, to be told only by the mouse pointer).
+    if (all.some((m) => !m.weak && m.tier <= 1 && (acts(m) || getComputedStyle(m.el).cursor === 'pointer'))) all = all.filter((m) => !m.weak);
     const want = JSON.stringify(clip(norm(text), 100));
     const scope = selector != null ? ` among elements matching ${JSON.stringify(selector)}` : '';
     // Exact matches in more than one document (the page and a frame, or two frames): which one is
@@ -1012,8 +1203,8 @@ export function cctetherPageLib() {
     // A page title and a button often say the same ("Create snapshot"): when exactly one of the
     // exact matches is a link, button, option... that is the one meant.
     if (pick.length > 1) {
-      const acting = pick.filter((m) => kindOf(m.el) || (m.el.localName === 'label' && labelled(m.el)));
-      if (acting.length === 1) pick = acting;
+      const acting = pick.filter(acts);
+      if (acting.length === 1 && (!acting[0].weak || pick.every((m) => m.weak))) pick = acting;
     }
     if (pick.length === 1) return pick[0].el;
     if (pick.length > 1) {
@@ -1047,7 +1238,7 @@ export function cctetherPageLib() {
       const shown = norm(textOf(el));
       if (shown && shown !== norm(name)) parts.push(`shows ${JSON.stringify(clip(shown, 80))}`);
     }
-    if (tag === 'input' && kind === 'textbox' && el.type !== 'text') parts.push(`type=${el.type}`);
+    if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(`type=${el.type}`);
     if (kind === 'link' || (tag === 'a' && el.hasAttribute('href'))) {
       const h = shortHref(el);
       if (h) parts.push(`→ ${h}`);
@@ -1066,7 +1257,7 @@ export function cctetherPageLib() {
         parts.push(`value=${JSON.stringify(clip(el.value, 80))}`);
       }
     } else if (kind === 'textbox' && el.isContentEditable) {
-      const v = norm(el.innerText);
+      const v = norm(ownText(el));
       parts.push(v ? `editable value=${JSON.stringify(clip(v, 80))}` : 'editable');
     } else if (kind === 'iframe') {
       // Only frames cctether can't look into are listed (the others are entered).
@@ -1085,7 +1276,7 @@ export function cctetherPageLib() {
     if (tag === 'details' || (tag === 'summary' && el.parentElement?.localName === 'details')) {
       parts.push(el.parentElement?.open ? 'expanded' : 'collapsed');
     }
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
+    if (disabled(el) || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
     if (el.readOnly) parts.push('readonly');
     const w = where(at);
     if (w) parts.push(w);
@@ -1110,7 +1301,7 @@ export function cctetherPageLib() {
       if (f.doc) {
         n++;
         const body = f.doc.body || f.doc.documentElement;
-        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || '(no visible text)'}`);
+        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || (isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)')}`);
       } else {
         blind++;
         const { open } = frameSrc(f.el);
@@ -1118,7 +1309,7 @@ export function cctetherPageLib() {
       }
     }
     if (parts.length) text = [text || '(no visible text in the page itself)', ...parts].join('\n\n');
-    return { title: document.title, url: location.href, text, frames: n, blind, capped: !!cache.capped };
+    return { title: document.title, url: location.href, text, frames: n, blind, capped: !!cache.capped, hidden: isHidden(root) };
   }
 
   /**
@@ -1292,7 +1483,7 @@ export function cctetherPageLib() {
     }
     return {
       title: document.title, url: location.href, lines, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
-      frames: entered, blind: frames().filter((f) => !f.doc && composedContains(root, f.el)).length,
+      frames: entered, blind: frames().filter((f) => !f.doc && composedContains(root, f.el)).length, hidden: !items.length && isHidden(root),
     };
   }
 
@@ -1312,6 +1503,12 @@ export function cctetherPageLib() {
         const n = e.textContent.length;
         e.textContent = `/* ${n} chars removed */`;
         if (e.localName === 'script') scripts++; else styles++;
+      }
+      // React and others copy what is typed into the value attribute, passwords too (also of a
+      // component: <md-outlined-text-field type="password">).
+      if (/^password$/i.test(e.getAttribute('type') || '') && e.getAttribute('value')) {
+        const n = e.getAttribute('value').length;
+        e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
       }
       for (const a of [...(e.attributes || [])]) {
         if (a.value.length > 300) {
@@ -1363,7 +1560,7 @@ export function cctetherPageLib() {
       if ((el.localName === 'input' || el.localName === 'textarea') && v) attrs.push(`value=${JSON.stringify(clip(v, 80))}`);
       if (el.localName === 'select') attrs.push(`value=${JSON.stringify(clip(selectedLabels(el).join(', '), 80))}`);
       if (el.checked) attrs.push('checked');
-      if (el.disabled) attrs.push('disabled');
+      if (disabled(el)) attrs.push('disabled');
       const vis = rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden';
       let text = '';
       if (el.localName !== 'select' && el.localName !== 'input' && el.localName !== 'textarea') {
@@ -1435,16 +1632,17 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /** Scroll the element into view and pick the point a user would click. */
+  /** Scroll the element into view and pick the point a user would click. late: see isLate. */
   function point(o) {
     const el = resolve(o);
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
+    const late = isLate(el);
     // Also scroll it in when a scrolling box around it cuts it off (an option far down a list),
     // even if that part of the box is inside the viewport.
     const r0 = el.getBoundingClientRect();
     if (!fullyVisible(el) || cutOff(clipBy(scrollers(el), r0), r0)) scrollIntoViewCentered(el);
-    return pointOf(el);
+    return { ...pointOf(el), late };
   }
 
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
@@ -1559,6 +1757,7 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const d = el.ownerDocument;
     if (!plainDoc(d)) return transformedError(el);
+    const late = isLate(el);
     if (!fullyVisible(el)) {
       const v = d === document ? viewport() : docClip(d);
       const r0 = el.getBoundingClientRect();
@@ -1580,7 +1779,7 @@ export function cctetherPageLib() {
       cut = m.left > r.left + 0.5 || m.top > r.top + 0.5 || m.right < r.right - 0.5 || m.bottom < r.bottom - 0.5;
       r = { left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top };
     }
-    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut };
+    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, ...(late && { late, ref: ref(el), doc: docToken }) };
   }
 
   function metrics(o) {
@@ -1740,10 +1939,10 @@ export function cctetherPageLib() {
   // ---- typing ----------------------------------------------------------------------------------
   function isEditable(el) {
     if (!el) return false;
-    if (el.localName === 'textarea') return !el.readOnly && !el.disabled;
+    if (el.localName === 'textarea') return !el.readOnly && !disabled(el);
     if (el.localName === 'input') {
       return !['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden'].includes(el.type)
-        && !el.readOnly && !el.disabled;
+        && !el.readOnly && !disabled(el);
     }
     return !!el.isContentEditable;
   }
@@ -1762,7 +1961,7 @@ export function cctetherPageLib() {
     const el = resolve(o);
     if (el.__error) return el;
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
-    if (el.disabled) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
+    if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
       return ERR('no_element', `${labelIn(el)} is a frame cctether can't see into (another site's, or sandboxed), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
     }
@@ -1881,7 +2080,7 @@ export function cctetherPageLib() {
     if (el.localName !== 'select') {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>, not a <select>. For a custom dropdown, click it to open it, then click the option (read_page mode "interactive" lists them).`);
     }
-    if (el.disabled) return ERR('bad_args', `${labelIn(el)} is disabled.`);
+    if (disabled(el)) return ERR('bad_args', `${labelIn(el)} is disabled.`);
     const opts = [...el.options];
     const chosen = [];
     const unmatched = [];
@@ -1890,13 +2089,13 @@ export function cctetherPageLib() {
       const opt = opts.find((x) => x.value === v)
         || opts.find((x) => norm(x.label || x.text) === nv)
         || opts.find((x) => norm(x.label || x.text).toLowerCase() === nv.toLowerCase());
-      if (opt && !opt.disabled) { if (!chosen.includes(opt)) chosen.push(opt); } else unmatched.push(v);
+      if (opt && !disabled(opt)) { if (!chosen.includes(opt)) chosen.push(opt); } else unmatched.push(v);
     }
     if (!chosen.length) {
       return {
         matched: false,
         desc: labelIn(el),
-        options: opts.slice(0, 30).map((x) => ({ value: x.value, label: norm(x.label || x.text), disabled: x.disabled })),
+        options: opts.slice(0, 30).map((x) => ({ value: x.value, label: norm(x.label || x.text), disabled: disabled(x) })),
         total: opts.length,
       };
     }
@@ -2002,10 +2201,16 @@ export function cctetherPageLib() {
     // The native select is named by its number from here on: resolved once (SPEC §5.2).
     if (el.localName === 'select') return { native: true, ref: ref(el), doc: docToken, desc: labelIn(el) };
     const d = dropdownOf(el);
+    if (!d && el.localName === 'input' && el.list) {
+      const all = [...el.list.options];
+      const lines = all.slice(0, 30).map((x) => JSON.stringify(clip(x.value, 100)) + (x.label && x.label !== x.value ? ` (${clip(norm(x.label), 100)})` : ''));
+      if (all.length > 30) lines.push(`… and ${all.length - 30} more`);
+      return ERR('bad_args', `${labelIn(el)} is a text box with suggestions that only the browser shows (<datalist>). Use type with the whole text instead.${all.length ? ' The suggestions:' : ''}`, all.length ? lines : null);
+    }
     if (!d) {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
     }
-    if (d.disabled || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
+    if (disabled(d) || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
     const name = clip(accName(d), 60);
     const kind = kindOf(d) || roleOf(d) || d.localName;
     return {
@@ -2031,7 +2236,7 @@ export function cctetherPageLib() {
 
   const optionInfo = (x) => ({
     ref: ref(x), label: optionLabel(x), value: x.getAttribute('data-value') ?? x.getAttribute('value'),
-    disabled: x.getAttribute('aria-disabled') === 'true' || x.disabled === true, selected: isOn(x),
+    disabled: x.getAttribute('aria-disabled') === 'true' || disabled(x), selected: isOn(x),
   });
 
   /** How many options the dropdown has now, and the first few. */
@@ -2403,9 +2608,10 @@ export function cctetherPageLib() {
   function scrollTo(o) {
     const el = resolve(o);
     if (el.__error) return el;
+    const late = isLate(el);
     scrollIntoViewCentered(el);
     const r = topRect(el);
-    return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), ref: ref(el), doc: docToken, late };
   }
 
   /**
@@ -2455,7 +2661,7 @@ export function cctetherPageLib() {
     const acc = el.getAttribute('accept');
     if (acc) bits.push(`accept=${JSON.stringify(clip(acc, 80))}`);
     if (el.multiple) bits.push('multiple');
-    if (el.disabled) bits.push('disabled');
+    if (disabled(el)) bits.push('disabled');
     if (el.webkitdirectory) bits.push('folders');
     bits.push(rendered(el) ? 'visible' : 'hidden');
     const lab = el.labels && [...el.labels].map((l) => norm(textOf(l))).find(Boolean);
@@ -2478,7 +2684,7 @@ export function cctetherPageLib() {
 
   /** Why a file input can't take `count` files, or null. */
   function inputRefusal(el, count) {
-    if (el.disabled) return `${labelIn(el)} is disabled`;
+    if (disabled(el)) return `${labelIn(el)} is disabled`;
     if (el.webkitdirectory) return `${labelIn(el)} is for choosing a folder, which upload_file doesn't do`;
     if (count > 1 && !el.multiple) return `${labelIn(el)} takes one file (it has no "multiple"), and ${count} were given`;
     return null;

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   redactHeaders, redactSetCookieLine, redactAuthorization, redactCookieHeader, safeHeaders,
-  cookieLists, fmtExpiry, ExtraInfoMatcher, COOKIES_KEPT, cookieDate,
+  cookieLists, fmtExpiry, ExtraInfoMatcher, COOKIES_KEPT, cookieDate, shortUrl, readableBody,
 } from '../../extension/background/netinfo.js';
 
 const SECRETS = ['SECRET1', 'S3CR3T', 'hunter2', 'tok_live_42', 'XSRFVAL', 'abc123def'];
@@ -114,12 +114,94 @@ test('token headers are hidden; other headers kept, one line each, control chara
   assert.equal(Object.keys(redactHeaders(undefined)).length, 0);
 });
 
+const isHidden = (name) => {
+  const v = redactHeaders({ [name]: 'tok_live_42' })[name];
+  if (v === '[hidden by cctether, 11 characters]') return true;
+  assert.equal(v, 'tok_live_42', name);
+  return false;
+};
+
+test('headers named like a secret are hidden', () => {
+  for (const name of [
+    // Seen in the API documentation of real services.
+    'apikey', 'X-ApiKey', 'X-Shopify-Access-Token', 'Private-Token', 'Ocp-Apim-Subscription-Key', 'X-RapidAPI-Key',
+    'x-hasura-admin-secret', 'x-session-token', 'RequestVerificationToken', 'X-Auth', 'Token', 'Access-Token',
+    'x-functions-key', 'X-Client-Secret', 'Cf-Access-Jwt-Assertion', 'X-Vault-Token', 'X-Figma-Token',
+    'X-Parse-Session-Token', 'X-Algolia-API-Key', 'X-JWT', 'X-Password', 'X-Passwd', 'X-CSRF', 'x-xsrf', 'X-Api-Key-Id',
+    'x_api_key', 'API_KEY', 'x-amz-server-side-encryption-customer-key', 'x-goog-iam-authorization-token', 'Key',
+    // Near the exceptions, but not them: those are full names, and a rate limit's own words.
+    'x-surrogate-key', 'my-cache-key', 'sec-websocket-key2-key', 'x-ratelimit-token', 'x-ratelimit-api-key', 'ratelimited-token-limit', 'my-ratelimit-token-limit',
+  ]) assert.ok(isHidden(name), name);
+  // Several values: each hidden.
+  const h = redactHeaders({ 'X-Vault-Token': 'S3CR3T\nhunter2' });
+  assert.equal(h['X-Vault-Token'], '[hidden by cctether, 6 characters]\n[hidden by cctether, 7 characters]');
+  noSecrets(h);
+});
+
+test('ordinary headers stay visible, also those with "key", "auth" or a rate limit in their name', () => {
+  for (const name of [
+    // Seen on public pages of 22 sites: news, shops, forums, documentation, code hosting.
+    ':authority', 'accept', 'origin', 'referer', 'user-agent', 'sec-fetch-site', 'priority', 'content-type', 'content-length',
+    'content-encoding', 'cache-control', 'vary', 'etag', 'if-none-match', 'last-modified', 'age', 'via', 'location', 'link',
+    'server-timing', 'strict-transport-security', 'content-security-policy', 'access-control-allow-headers', 'access-control-max-age',
+    'cross-origin-opener-policy', 'report-to', 'cf-ray', 'cf-cache-status', 'x-cache', 'x-cache-hits', 'x-served-by', 'x-request-id',
+    'x-github-request-id', 'x-github-api-version-selected', 'x-amz-cf-id', 'x-amz-server-side-encryption', 'x-amzn-trace-id',
+    'x-goog-hash', 'x-vercel-id', 'x-nextjs-stale-time', 'x-shopid', 'cache-tag', 'x-consumer-name', 'x-correlation-id',
+    'ratelimit-limit', 'ratelimit-remaining', 'x-ratelimit-limit', 'x-ratelimit-used', 'x-ratelimit-reset', 'x-ratelimit-resource',
+    // Words that only look alike.
+    'www-authenticate', 'authentication-info', 'x-author', 'x-keyboard', 'x-monkey', 'x-secretary', 'x-api-version', 'x-passwordless', 'sec-websocket-accept',
+    // The exceptions, by their full names.
+    'Sec-WebSocket-Key', 'Surrogate-Key', 'Cache-Key', 'X-Cache-Key', 'Idempotency-Key', 'X-Idempotency-Key',
+    'RateLimit-Policy', 'X-RateLimit-Token-Remaining', 'x-ratelimit-tokens-limit', 'ratelimit-tokens-reset', 'X_RateLimit_Token_Used',
+  ]) assert.ok(!isHidden(name), name);
+});
+
 test('safeHeaders redacts anything that was not redacted yet, and only once', () => {
   const raw = { Cookie: 'sid=SECRET1', Authorization: 'Bearer S3CR3T' };
   noSecrets(safeHeaders(raw));
   const once = redactHeaders({ 'set-cookie': 'a=SECRET1' });
   assert.equal(safeHeaders(once), once);
   assert.equal(safeHeaders(null) && Object.keys(safeHeaders(null)).length, 0);
+});
+
+test('data: addresses are kept as their start and length, others whole', () => {
+  const long = `data:image/png;base64,${'A'.repeat(1000)}`;
+  assert.equal(shortUrl(long), `${long.slice(0, 200)}… (1022 characters)`);
+  assert.equal(shortUrl(shortUrl(long)), shortUrl(long));
+  for (const u of ['data:,short', `https://example.com/?${'q'.repeat(5000)}`, 'blob:https://example.com/x']) assert.equal(shortUrl(u), u);
+});
+
+test('request bodies: text stays, multipart keeps its layout with binary parts named', () => {
+  const b64 = (...parts) => Buffer.concat(parts.map((p) => Buffer.from(p))).toString('base64');
+  const png = Uint8Array.from({ length: 1000 }, (_, i) => i % 256);
+  const type = 'multipart/form-data; boundary=XyZ';
+  const part = (head, ...body) => [`--XyZ\r\nContent-Disposition: form-data; ${head}\r\n\r\n`, ...body, '\r\n'];
+  // Text, however it comes.
+  assert.deepEqual(readableBody('{"a":"é"}', false), { text: '{"a":"é"}', bytes: 10, binary: 0, files: 0 });
+  assert.equal(readableBody(b64('ünd 你好'), true).text, 'ünd 你好');
+  assert.equal(readableBody('', false).text, '');
+  for (const t of ['{"type":6}\u001e', '{"type":6}\u001e'.repeat(9)]) assert.equal(readableBody(t, false).text, t, 'a few control characters do not make it binary');
+  // Not text.
+  assert.deepEqual(readableBody(b64(png), true, 'image/png'), { text: null, bytes: 1000, binary: 0, files: 0 });
+  assert.equal(readableBody('PK\u0003\u0004\0\0', false).text, null);
+  assert.equal(readableBody('\n\u0005hello\u0010\u0001', false).text, null, 'a small protobuf message');
+  assert.equal(readableBody(b64([0xb1, 0xb1, 0xbe, 0xa9]), true).text, null, 'another encoding than UTF-8');
+  // Multipart with a file, as base64 and as text.
+  let r = readableBody(b64(...part('name="who"', 'Ann 你好'), ...part('name="pic"; filename="p.png"', png), ...part('name="n"; filename="n.txt"', 'text é'), '--XyZ--\r\n'), true, type);
+  assert.equal(r.text, [...part('name="who"', 'Ann 你好'), ...part('name="pic"; filename="p.png"', '[binary, 1000 bytes]'), ...part('name="n"; filename="n.txt"', 'text é'), '--XyZ--\r\n'].join(''));
+  assert.deepEqual([r.binary, r.files, r.bytes], [1, 0, 1000 + Buffer.byteLength(r.text) - '[binary, 1000 bytes]'.length]);
+  r = readableBody([...part('name="z"; filename="z"', '\0'.repeat(50)), ...part('name="last"', 'end'), '--XyZ--'].join(''), false, 'Multipart/Related; type="a/b"; boundary="XyZ"');
+  assert.equal(r.text, [...part('name="z"; filename="z"', '[binary, 50 bytes]'), ...part('name="last"', 'end'), '--XyZ--'].join(''));
+  // Only text: byte for byte the same, also without the header.
+  const plain = [...part('name="a"', 'x\r\n\r\ny'), ...part('name="empty"', ''), ...part('name="none"; filename=""', ''), '--XyZ--\r\n'].join('');
+  for (const t of [type, undefined, 'text/plain']) assert.deepEqual(readableBody(plain, false, t), { text: plain, bytes: plain.length, binary: 0, files: 0 });
+  // A file Chrome left out looks empty: say so.
+  r = readableBody([...part('name="doc"; filename="cv.pdf"\r\nContent-Type: application/pdf', ''), '--XyZ--'].join(''), false, type);
+  assert.match(r.text, /application\/pdf\r\n\r\n\[empty here: Chrome doesn't report the contents of files from the disk\]\r\n--XyZ--$/);
+  assert.equal(r.files, 1);
+  // Cut short, or nothing like it: no error.
+  assert.equal(readableBody('--XyZ\r\nContent-Disposition: form-data; name="a"', false, type).text, '--XyZ\r\nContent-Disposition: form-data; name="a"');
+  assert.equal(readableBody('nothing like it', false, type).text, 'nothing like it');
 });
 
 test('cookie lists from associatedCookies: metadata only, sent and not sent, capped, shared', () => {

@@ -3,15 +3,44 @@
 
 import { ToolError } from './errors.js';
 import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
-import { CdpError, describeDialog, dialogHint } from '../debugger.js';
+import { CdpError, describeDialog, dialogHint, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
 import { tabSummary, closingTab } from './browser.js';
 import { settle } from './input.js';
-import { safeHeaders, fmtExpiry } from '../netinfo.js';
+import { safeHeaders, fmtExpiry, readableBody } from '../netinfo.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
 function sinceNote(s) {
   return `cctether records a tab's messages and requests only while it is attached to the tab (this time since ${fmtTime(s.attachedAt)})`;
+}
+
+/** About how much one list may hold: more would crowd out everything else Claude is working with. */
+const LIST_CHARS = 30000;
+
+/** The newest of these lines (oldest first) that fit into one answer, at least one. */
+function newestFitting(lines) {
+  let from = lines.length;
+  for (let room = LIST_CHARS; from > 0; from--) {
+    room -= lines[from - 1].length + 1;
+    if (room < 0 && from < lines.length) break;
+  }
+  return lines.slice(from);
+}
+
+const olderOnes = (n) => `${n} older one${n === 1 ? '' : 's'}`;
+/** What isn't shown because of the size limit (n > 0), and how to get at it (null: it has just been cleared). */
+const leftOut = (n, how) => ` ${olderOnes(n)} ${n === 1 ? 'was' : 'were'} left out, because one answer holds about ${LIST_CHARS.toLocaleString('en-US')} characters${how ? `: use ${how} to see ${n === 1 ? 'it' : 'them'}` : ''}.`;
+/** What a full buffer dropped before anybody asked (n > 0). */
+const gone = (n, what, max) => ` The ${what} keeps the newest ${max}: ${olderOnes(n)} ${n === 1 ? 'is' : 'are'} gone`;
+/** The same when nothing matched. A reload, the usual advice, would only push it out again. */
+const maybeGone = (n, what, max, items) => `${gone(n, what, max)}, and what you are looking for may have been among them. To catch it, clear the ${what} (clear: true), repeat the step, and look again before ${max} more ${items} come in.`;
+/** The sentence after a clear; n: how many went that are not in this answer. */
+const cleared = (n, what, items) => `The ${what} was cleared${n > 0 ? `, also of the ${n === 1 ? `one ${items.slice(0, -1)}` : `${n} ${items}`} not shown here` : ''}.`;
+
+/** An address (maybe with ":line") as shown: a long one is cut, the line number stays. */
+function shownWhere(where) {
+  const line = /:\d+$/.exec(where)?.[0] ?? '';
+  return clip(where.slice(0, where.length - line.length), 300) + line;
 }
 
 // ---- console_messages --------------------------------------------------------------------------
@@ -25,20 +54,24 @@ export async function consoleMessages({ tab, s }, args) {
   if (level === 'error') list = list.filter((e) => e.level === 'error');
   else if (level === 'warning') list = list.filter((e) => e.level === 'error' || e.level === 'warning');
   if (pat) list = list.filter((e) => `${e.source}: ${e.text} ${e.where}`.toLowerCase().includes(pat));
-  const shown = list.slice(-limit);
-  if (args.clear) s.console = [];
-  const filters = [level !== 'all' && `level ${level}`, pat && `containing ${q(args.pattern, 100)}`].filter(Boolean).join(', ');
-  if (!shown.length) {
-    const why = s.console.length || list !== s.console
-      ? `No console messages${filters ? ` match (${filters})` : ''} in tab ${tab.id}.`
-      : `No console messages in tab ${tab.id}.`;
-    return {
-      content: [text(`${why} ${sinceNote(s)}; earlier messages of the current page are included when Chrome still has them. To capture everything from the start, reload the page (navigate with action: "reload").${args.clear ? ' The buffer was cleared.' : ''}`)],
-    };
+  const all = s.console.length;
+  const lost = s.consoleDropped;
+  if (args.clear) {
+    s.console = [];
+    s.consoleDropped = 0;
   }
-  const lines = shown.map((e) => `${fmtTime(e.t)} ${e.level} ${e.source}: ${e.text.replace(/\n/g, '\n    ')}${e.where ? ` (${e.where})` : ''}`);
-  const head = `${shown.length} of ${list.length} console message${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first. Times are browser-local (${utcOffset()}).`;
-  return { content: [text(`${head}\n${untrusted(lines.join('\n'))}${args.clear ? '\nThe buffer was cleared.' : ''}`)] };
+  const filters = [level !== 'all' && `level ${level}`, pat && `containing ${q(args.pattern, 100)}`].filter(Boolean).join(', ');
+  if (!list.length) {
+    const why = `No console messages${filters ? ` match (${filters})` : ''} in tab ${tab.id}.`;
+    const next = lost ? maybeGone(lost, 'buffer', CONSOLE_MAX, 'messages')
+      : ` ${sinceNote(s)}; earlier messages of the current page are included when Chrome still has them. To capture everything from the start, reload the page (navigate with action: "reload").`;
+    return { content: [text(`${why}${next}${args.clear ? ` ${cleared(all, 'buffer', 'messages')}` : ''}`)] };
+  }
+  const asked = list.slice(-limit).map((e) => `${fmtTime(e.t)} ${e.level} ${e.source}: ${e.text.replace(/\n/g, '\n    ')}${e.where ? ` (${shownWhere(e.where)})` : ''}`);
+  const lines = newestFitting(asked);
+  const head = `${lines.length} of ${list.length} console message${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first.`
+    + `${lines.length < asked.length ? leftOut(asked.length - lines.length, args.clear ? null : 'pattern or level') : ''}${lost ? `${gone(lost, 'buffer', CONSOLE_MAX)}.` : ''} Times are browser-local (${utcOffset()}).`;
+  return { content: [text(`${head}\n${untrusted(lines.join('\n'))}${args.clear ? `\n${cleared(all - lines.length, 'buffer', 'messages')}` : ''}`)] };
 }
 
 // ---- network_requests --------------------------------------------------------------------------
@@ -49,7 +82,7 @@ const COOKIES_SHOWN = 50;
 function statusOf(e) {
   if (e.failed) return `FAILED ${e.errorText || ''}`.trim();
   if (e.status != null) return String(e.status);
-  return 'pending';
+  return e.worker ? 'not reported (worker script)' : 'pending';
 }
 
 function durationOf(e) {
@@ -64,6 +97,7 @@ function listLine(e) {
   if (d) extra.push(d);
   if (e.fromCache) extra.push('cache');
   if (e.redirectedTo) extra.push('redirect');
+  if (e.worker && e.status != null) extra.push('worker script');
   return `${bits.join(' ')}${extra.length ? ` (${extra.join(', ')})` : ''}`;
 }
 
@@ -78,6 +112,7 @@ function headerLines(h) {
 function provisionalWhy(e, dir) {
   if (e.extraLost) return 'cctether couldn\'t match Chrome\'s report to this request (it saw only part of it, e.g. it started recording in the middle)';
   if (e.fromServiceWorker) return 'a service worker answered it';
+  if (e.worker) return "this is a worker's own script, which Chrome reports to the worker";
   if (e.extraNone) return e.fromCache ? 'it came from the browser cache, so nothing went over the network' : 'Chrome says this hop didn\'t go to the network (e.g. an internal redirect)';
   if (!e.finished) return `Chrome hasn't reported what was ${dir} yet`;
   return `Chrome didn't report what was actually ${dir}`;
@@ -112,14 +147,16 @@ function decodeBase64Utf8(b64) {
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-function bodyText(label, body) {
-  if (body.length <= BODY_MAX) return [`${label} (${body.length} characters):`, body];
-  return [`${label} (showing the first ${BODY_MAX} of ${body.length} characters):`, `${body.slice(0, BODY_MAX)}…`];
+/** total: how long the body is, if this is only the start of it. */
+function bodyText(label, body, total = body.length) {
+  if (total <= BODY_MAX) return [`${label} (${total} characters):`, body];
+  return [`${label} (showing the first ${BODY_MAX} of ${total} characters):`, `${body.slice(0, BODY_MAX)}…`];
 }
 
 /** Why there is no response body to show, or null. */
 function noResponseBody(e) {
   if (e.type === 'websocket') return 'Response body: not available for WebSockets (frames are not recorded).';
+  if (e.worker) return "Response body: not available: Chrome gives a worker's own script to the worker, not to the page.";
   if (!e.finished) return 'Response body: the request is still in progress.';
   if (e.failed) return 'Response body: none (the request failed).';
   if (e.redirectedTo) return `Response body: none (redirect to ${clip(e.redirectedTo, 300)}).`;
@@ -152,14 +189,28 @@ async function responseBody(s, e) {
 }
 
 async function requestBody(s, e) {
-  if (e.postData != null) return bodyText('Request body', e.postData);
-  if (!e.hasPostData) return [];
+  if (e.postData == null && !e.hasPostData) return [];
+  // Kept when it was sent, if it is short enough and has no files. If not all of it is text, ask
+  // Chrome for the bytes: what it reported then is a guess at how to read them.
+  let b = e.postData == null ? null : readableBody(e.postData, false);
+  if (b?.text != null && !b.binary) return bodyText('Request body', e.postData, e.postDataLength);
   try {
+    const type = Object.entries(e.requestHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
     const r = await s.send('Network.getRequestPostData', { requestId: e.requestId }, { timeoutMs: 5000 });
-    return bodyText('Request body', r.postData ?? '');
+    b = readableBody(r.postData ?? '', r.base64Encoded, type);
   } catch {
-    return ['Request body: present but not available.'];
+    if (!b) return ['Request body: present but not available.'];
+    b.bytes = e.postDataLength;
   }
+  if (b.text == null) return [`Request body: binary (${b.bytes} bytes), not shown.`];
+  if (!b.binary && !b.files) return bodyText('Request body', b.text);
+  const cut = b.text.length > BODY_MAX;
+  const about = [
+    b.files ? "without the contents of files, which Chrome doesn't report" : `${b.bytes} bytes`,
+    b.binary && 'parts that are not text are only named',
+    cut && `showing the first ${BODY_MAX} characters`,
+  ].filter(Boolean).join('; ');
+  return [`Request body (${about}):`, cut ? `${b.text.slice(0, BODY_MAX)}…` : b.text];
 }
 
 async function networkDetail(tab, s, id, withBodies) {
@@ -167,8 +218,10 @@ async function networkDetail(tab, s, id, withBodies) {
   if (!e) {
     throw new ToolError('not_found', `There is no request #${id} in tab ${tab.id}'s list. The list keeps the newest 500 requests and starts over when cctether re-attaches to the tab. Call network_requests to see the current numbers.`);
   }
-  const wire = e.wireStatus != null && e.wireStatus !== e.status ? ` (the server answered ${e.wireStatus})` : '';
-  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText ? ` ${e.statusText}` : ''}${wire}`];
+  // A request can fail after its status came; then the status is what the server said, not how it went.
+  const answered = e.wireStatus ?? (e.failed ? e.status : null);
+  const wire = answered != null && (e.failed || answered !== e.status) ? ` (the server answered ${answered})` : '';
+  const info = [`Type: ${e.type}`, `Status: ${statusOf(e)}${e.statusText && !e.failed ? ` ${e.statusText}` : ''}${wire}`];
   if (e.mimeType) info.push(`MIME: ${e.mimeType}`);
   if (e.size != null) info.push(`Transferred: ${fmtBytes(e.size)}`);
   const d = durationOf(e);
@@ -177,8 +230,9 @@ async function networkDetail(tab, s, id, withBodies) {
   const net = [];
   if (e.remote) net.push(`Remote: ${e.remote}`);
   if (e.protocol) net.push(`Protocol: ${e.protocol}`);
-  net.push(`From cache: ${e.fromCache ? 'yes' : 'no'}${e.fromServiceWorker ? ' (service worker)' : ''}`);
-  const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · '), net.join(' · ')];
+  if (!e.worker || e.status != null) net.push(`From cache: ${e.fromCache ? 'yes' : 'no'}${e.fromServiceWorker ? ' (service worker)' : ''}`);
+  const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · ')];
+  if (net.length) lines.push(net.join(' · '));
   if (e.redirectedTo) lines.push(`Redirected to: ${e.redirectedTo}`);
   const reqHead = e.wireRequest || e.type === 'websocket' ? 'Request headers:' : `Request headers (provisional: as the page asked for them; Chrome adds cookies and other headers when sending, but ${provisionalWhy(e, 'sent')}):`;
   lines.push('', reqHead, ...headerLines(e.requestHeaders), ...cookieSection(e, Date.now()));
@@ -188,7 +242,7 @@ async function networkDetail(tab, s, id, withBodies) {
   } else if (e.postData != null || e.hasPostData) lines.push('Request body: left out (body: false).');
   let respHead = 'Response headers:';
   if (e.responseHeaders && !e.wireResponse) respHead = `Response headers (as the page saw them, without Set-Cookie and some others: ${provisionalWhy(e, 'received')}):`;
-  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : ['  (no response yet)']));
+  lines.push('', respHead, ...(e.responseHeaders ? headerLines(e.responseHeaders) : [e.worker ? '  (not reported)' : e.finished ? '  (none)' : '  (no response yet)']));
   lines.push(...(withBodies ? await responseBody(s, e) : [noResponseBody(e) ?? 'Response body: left out (body: false).']));
   return {
     content: [text(`${untrusted(lines.join('\n'))}\n${PRIVACY_NOTE}`)],
@@ -206,22 +260,27 @@ export async function networkRequests({ tab, s }, args) {
   if (pat) list = list.filter((e) => e.url.toLowerCase().includes(pat));
   if (args.type) list = list.filter((e) => e.type === args.type);
   if (args.failed) list = list.filter((e) => e.failed || (e.status ?? 0) >= 400);
-  const shown = list.slice(-limit);
+  const all = s.network.length;
+  const lost = s.networkDropped;
   if (args.clear) {
     s.network = [];
+    s.networkDropped = 0;
     s.byRequestId = new Map();
     s.extra.clear();
   }
   const filters = [pat && `URL containing ${q(args.pattern, 100)}`, args.type && `type ${args.type}`, args.failed && 'failed only'].filter(Boolean).join(', ');
-  if (!shown.length) {
-    const why = s.network.length || list !== s.network ? `No requests${filters ? ` match (${filters})` : ''}` : 'No requests recorded';
-    return {
-      content: [text(`${why} in tab ${tab.id}. ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
-    };
+  if (!list.length) {
+    const why = `No requests ${filters ? `match (${filters})` : 'recorded'} in tab ${tab.id}.`;
+    const next = lost ? maybeGone(lost, 'list', NETWORK_MAX, 'requests')
+      : ` ${sinceNote(s)}; earlier requests are not available. To capture the page's requests from the start, reload it (navigate with action: "reload") and call network_requests again.`;
+    return { content: [text(`${why}${next}${args.clear ? ` ${cleared(all, 'list', 'requests')}` : ''}${ignored}`)] };
   }
-  const head = `${shown.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first:`;
+  const asked = list.slice(-limit).map(listLine);
+  const lines = newestFitting(asked);
+  const notes = (lines.length < asked.length ? leftOut(asked.length - lines.length, args.clear ? null : 'pattern, type or failed') : '') + (lost ? `${gone(lost, 'list', NETWORK_MAX)}.` : '');
+  const head = `${lines.length} of ${list.length} request${list.length === 1 ? '' : 's'}${filters ? ` (${filters})` : ''} in tab ${tab.id}, oldest first${notes ? `.${notes}` : ':'}`;
   return {
-    content: [text(`${head}\n${untrusted(shown.map(listLine).join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ' The list was cleared.' : ''}${ignored}`)],
+    content: [text(`${head}\n${untrusted(lines.join('\n'))}\nCall network_requests with id for headers, cookies and bodies.${args.clear ? ` ${cleared(all - lines.length, 'list', 'requests')}` : ''}${ignored}`)],
   };
 }
 

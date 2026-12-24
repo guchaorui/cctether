@@ -2,8 +2,8 @@
 //
 // Secrets are dropped the moment an event arrives, so they never sit in memory or reach a tool
 // result: cookie values (Cookie, Set-Cookie, Chrome's cookie lists), the credentials in
-// Authorization / Proxy-Authorization and the values of a few common token headers. Cookie
-// names, validated attributes and expiry are kept. Anything that can't be parsed with
+// Authorization / Proxy-Authorization and the values of headers named like a token or key.
+// Cookie names, validated attributes and expiry are kept. Anything that can't be parsed with
 // confidence is hidden whole.
 //
 // Also matches Chrome's *ExtraInfo events (the headers actually sent and received, and the
@@ -32,6 +32,21 @@ const TOKEN_HEADERS = new Set([
   'x-xsrf-token', 'x-csrf-token', 'x-csrftoken', 'csrf-token', 'xsrf-token', 'x-api-key', 'api-key',
   'x-auth-token', 'x-access-token', 'x-amz-security-token', 'x-goog-api-key', 'set-cookie2',
 ]);
+/** Shown although they end in "key": not credentials, and wanted when looking at caching. Full names only. */
+const PLAIN_KEYS = new Set(['sec-websocket-key', 'surrogate-key', 'cache-key', 'x-cache-key', 'idempotency-key', 'x-idempotency-key']);
+/** Shown too: how much of a rate limit is left ("x-ratelimit-token-remaining"). */
+const RATE_LIMIT = /^(x[-_])?ratelimit[-_](.*[-_])?(limit|remaining|reset|used|policy)$/;
+const SECRET_WORDS = new Set(['secret', 'apikey', 'jwt', 'password', 'passwd', 'csrf', 'xsrf']);
+
+/** Is a header's value a secret, going by its name (in lower case)? The rule is in SPEC §5.2. */
+function secretHeader(name) {
+  if (TOKEN_HEADERS.has(name)) return true;
+  if (PLAIN_KEYS.has(name) || RATE_LIMIT.test(name)) return false;
+  const words = name.split(/[-_]/);
+  const last = words[words.length - 1];
+  return name.includes('token') || last === 'key' || last === 'auth'
+    || words.some((w, i) => SECRET_WORDS.has(w) || (w === 'api' && words[i + 1] === 'key'));
+}
 /** Authorization schemes shown by name (canonical spelling); anything else is hidden whole. */
 const AUTH_SCHEMES = new Map([
   'Basic', 'Bearer', 'Digest', 'Negotiate', 'NTLM', 'DPoP', 'Token', 'OAuth', 'HOBA', 'Mutual',
@@ -194,7 +209,7 @@ export function redactHeaders(headers, { blocked, exempted } = {}) {
         return redactSetCookieLine(l);
       }).join('\n');
     } else if (name === 'authorization' || name === 'proxy-authorization') out[key] = values.map(redactAuthorization).join('\n');
-    else if (TOKEN_HEADERS.has(name)) out[key] = values.map(hidden).join('\n');
+    else if (secretHeader(name)) out[key] = values.map(hidden).join('\n');
     else out[key] = values.map((l) => tidy(l, HEADER_MAX)).join('\n');
   }
   const rest = [];
@@ -207,6 +222,59 @@ export function redactHeaders(headers, { blocked, exempted } = {}) {
 
 /** Headers safe to show: already redacted, or redacted now (a safety net for any path that forgot). */
 export const safeHeaders = (h) => (h?.[REDACTED] ? h : redactHeaders(h));
+
+// ---- addresses and request bodies -------------------------------------------------------------
+
+/** The same text as a string of its own: a piece cut from a long string keeps all of that in memory. */
+export const ownCopy = (t) => JSON.parse(JSON.stringify(t));
+
+/** An address as kept: a long data: one, which is its whole content, as its start and its length. */
+export const shortUrl = (url) => (/^data:/i.test(url) && url.length > 300 ? ownCopy(`${url.slice(0, 200)}… (${url.length} characters)`) : url);
+
+/** A NUL, or many control characters: not text. (Some text has a few: SignalR ends its messages with one.) */
+const looksBinary = (t) => t.includes('\0') || (t.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0) > 1 + t.length / 10;
+
+/**
+ * A request body as Chrome gives it (Network.getRequestPostData), made readable: { text, bytes,
+ * binary, files }. text is null when the body isn't text. A multipart body keeps its layout, with
+ * "[binary, N bytes]" for the parts that are not text (binary: how many), and a remark in the
+ * files whose contents Chrome leaves out (files: how many).
+ */
+export function readableBody(postData, base64Encoded, contentType = '') {
+  const raw = base64Encoded ? atob(postData) : postData; // one character per byte if it was base64
+  const size = (s) => (base64Encoded ? s.length : new TextEncoder().encode(s).length);
+  const asText = (s) => {
+    let t = s;
+    if (base64Encoded) {
+      try { t = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(s, (c) => c.charCodeAt(0))); } catch { return null; }
+    }
+    return looksBinary(t) ? null : t;
+  };
+  const out = { text: null, bytes: size(raw), binary: 0, files: 0 };
+  const said = /^\s*multipart\/.*\bboundary=(?:"([^"]+)"|([^\s;]+))/i.exec(contentType);
+  const boundary = said ? said[1] ?? said[2] : /^--([^\r\n]{1,70})\r\nContent-Disposition:/i.exec(raw)?.[1];
+  if (!boundary) {
+    out.text = asText(raw);
+    return out;
+  }
+  out.text = raw.split(`--${boundary}`).map((part) => {
+    const at = part.indexOf('\r\n\r\n');
+    if (at < 0) return asText(part) ?? `[binary, ${size(part)} bytes]`; // around the parts
+    const head = asText(part.slice(0, at + 4)) ?? part.slice(0, at + 4);
+    const end = part.endsWith('\r\n') ? part.length - 2 : part.length;
+    const content = part.slice(at + 4, end);
+    let shown = asText(content);
+    if (shown == null) {
+      out.binary++;
+      shown = `[binary, ${size(content)} bytes]`;
+    } else if (!content && /\bfilename\*?="?[^"\s]/i.test(head)) {
+      out.files++;
+      shown = "[empty here: Chrome doesn't report the contents of files from the disk]";
+    }
+    return head + shown + part.slice(end);
+  }).join(`--${boundary}`);
+  return out;
+}
 
 // ---- cookie lists ---------------------------------------------------------------------------
 

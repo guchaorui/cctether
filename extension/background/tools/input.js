@@ -6,7 +6,7 @@ import { q, untrusted, sleep } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy } from '../debugger.js';
 import { tabSummary, waitTabComplete, isMac } from './browser.js';
-import { shotPoint, whilePainting } from './page.js';
+import { bringIn, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
 const bad = (m) => new ToolError('bad_args', m);
@@ -59,7 +59,7 @@ async function targetPoint(s, tabId, args) {
     return { x: p.x, y: p.y, desc: r.desc, point: true, covered: null, from: p.from };
   }
   if (!hasEl) throw bad('Pass `ref`, `selector` or `text` (or `x` and `y`) to say where.');
-  return s.lib('point', [{ ref: args.ref, selector: args.selector, text: args.text }]);
+  return bringIn(s, tabId, 'point', { ref: args.ref, selector: args.selector, text: args.text });
 }
 
 /**
@@ -279,8 +279,8 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
   try {
     // Elements first, as they may scroll into view; then points, which refuse if the page scrolled
     // since their screenshot. `to` is measured again, without scrolling, once `from` is in place.
-    const toEl = isEl(to) ? await s.lib('point', [elTarget(to)]) : null;
-    const a = isEl(from) ? await s.lib('point', [elTarget(from)]) : await dragPoint(s, tab.id, from, args.screenshot);
+    const toEl = isEl(to) ? await bringIn(s, tab.id, 'point', elTarget(to)) : null;
+    const a = isEl(from) ? await bringIn(s, tab.id, 'point', elTarget(from)) : await dragPoint(s, tab.id, from, args.screenshot);
     // Pressing starts something on whatever is there: never on something covering the element.
     if (a.covered) {
       throw new ToolError('no_element', `Did not drag: ${a.covered} is on top of ${a.desc} at that point, so it would get the press. Close or move what covers it first.`);
@@ -635,7 +635,7 @@ export async function type({ tab, s }, args) {
       // Not focusable by script (e.g. a wrapper element): click it like a user would, but only
       // if it is what gets the click, and only accept the focus if it went to it. The element
       // focus() found, by its number: the selector is not looked up again.
-      const p = await s.lib('point', [{ ref: f.target, doc: f.doc }]);
+      const p = await bringIn(s, tab.id, 'point', { ref: f.target, doc: f.doc });
       if (p.covered) throw new ToolError('no_element', `Did not click ${p.desc} to focus it: ${p.covered} is on top of it at that point, so it would get the click. Close or move what covers it first.`);
       const m = await moveAndRecheck(s, p, `${p.desc} (to focus it)`);
       if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc} to focus it. ${dialogNote(tab.id, m.dialog)}`)] };
@@ -722,7 +722,7 @@ export async function scroll({ tab, s }, args) {
   checkElementArgs(args);
   if (hasEl && (args.x != null || args.y != null || args.screenshot != null)) throw bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x`, `y`), not both.');
   if (hasEl && args.direction == null) {
-    const r = await s.lib('scrollTo', [{ ref: args.ref, selector: args.selector, text: args.text }]);
+    const r = await bringIn(s, tab.id, 'scrollTo', { ref: args.ref, selector: args.selector, text: args.text });
     const st = await s.lib('scrollState', [{}]);
     return { content: [text(`Scrolled ${r.desc} into view; its centre is now at (${r.x}, ${r.y}). ${scrollSummary(st)}`)] };
   }
@@ -730,7 +730,7 @@ export async function scroll({ tab, s }, args) {
   let x;
   let y;
   if (hasEl) {
-    const p = await s.lib('point', [{ ref: args.ref, selector: args.selector, text: args.text }]);
+    const p = await bringIn(s, tab.id, 'point', { ref: args.ref, selector: args.selector, text: args.text });
     ({ x, y } = p);
   } else if (args.x != null || args.y != null || args.screenshot != null) {
     ({ x, y } = await pointArg(s, tab.id, args));
@@ -827,7 +827,7 @@ async function customSelect(tab, s, t, values) {
 async function pickCustom(tab, s, t, value) {
   let opened = false;
   if (!t.list && !t.expanded) {
-    const p = await s.lib('point', [{ ref: t.ref, doc: t.doc }]);
+    const p = await bringIn(s, tab.id, 'point', { ref: t.ref, doc: t.doc });
     if (p.covered) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
     const r = await s.raceDialog(mouseClick(s, p.x, p.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };

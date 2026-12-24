@@ -11,20 +11,24 @@
 // service worker was recycled.
 
 import { ToolError, pausedError } from './tools/errors.js';
-import { withTimeout, sleep, q, untrusted } from './tools/util.js';
+import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, restrictedMessage } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
-import { redactHeaders, cookieLists, ExtraInfoMatcher } from './netinfo.js';
+import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
 const PROTOCOL = '1.3';
 export const WORLD_NAME = 'cctether';
 const IDLE_MS = 5 * 60 * 1000;
-const CONSOLE_MAX = 500;
-const NETWORK_MAX = 500;
+export const CONSOLE_MAX = 500;
+export const NETWORK_MAX = 500;
+/** Characters kept of one console message, and shown of one value inside an object (as Chrome's own previews do). */
+const CONSOLE_TEXT_MAX = 4000;
+const PREVIEW_VALUE_MAX = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const ENABLE_TIMEOUT_MS = 5000;
-const POST_DATA_KEEP = 10000;
+/** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
+const POST_DATA_KEEP = 20000;
 
 /** @type {Map<number, TabSession>} */
 const sessions = new Map();
@@ -145,11 +149,11 @@ function propsToPreview(o, props) {
     const v = p.value;
     if (!v) return { name: p.name, type: 'accessor', value: '(...)' };
     if (v.type === 'object' && v.subtype !== 'null') {
-      return { name: p.name, type: 'object', subtype: v.subtype, value: v.description ?? 'Object' };
+      return { name: p.name, type: 'object', subtype: v.subtype, value: clip(v.description ?? 'Object', PREVIEW_VALUE_MAX) };
     }
     return {
       name: p.name, type: v.type, subtype: v.subtype,
-      value: v.type === 'string' ? v.value : (v.unserializableValue ?? (v.type === 'undefined' ? 'undefined' : String(v.value ?? v.description))),
+      value: clip(v.type === 'string' ? v.value : (v.unserializableValue ?? (v.type === 'undefined' ? 'undefined' : String(v.value ?? v.description))), PREVIEW_VALUE_MAX),
     };
   });
   return { type: 'object', subtype: o.subtype, description: o.description, overflow: own.length > max, properties };
@@ -162,6 +166,8 @@ function consoleText(type, args) {
   if (type === 'trace') return `${text ? `${text} ` : ''}(console.trace)`;
   return text;
 }
+
+const capText = (t) => ownCopy(t.length > CONSOLE_TEXT_MAX ? `${t.slice(0, CONSOLE_TEXT_MAX)}… (${t.length} chars)` : t);
 
 export function isContextGone(e) {
   return e instanceof CdpError && /Cannot find context|context was destroyed|Execution context|Inspected target navigated|No frame/i.test(e.cdpMessage);
@@ -190,6 +196,9 @@ class TabSession {
     /** @type {Array<{t:number, level:string, source:string, text:string, where:string}>} */
     this.console = [];
     this.network = [];
+    /** How many each has dropped at its limit, since cctether attached or the last clear. */
+    this.consoleDropped = 0;
+    this.networkDropped = 0;
     this.byRequestId = new Map();
     /** Matches the headers actually sent and received, and the cookies, to request hops. */
     this.extra = new ExtraInfoMatcher({ applyRequest: applyRequestInfo, applyResponse: applyResponseInfo });
@@ -461,12 +470,14 @@ class TabSession {
         const entry = { t: p.timestamp, level: consoleLevel(p.type), source: this.sourceLabel(p.executionContextId), text: consoleText(p.type, p.args), where: location('', null, p.stackTrace) };
         this.addConsole(entry);
         // Messages replayed by Runtime.enable carry objects without previews: describe them.
-        if (p.args?.some(needsPreview)) this.track(this.enrichConsole(entry, p.type, p.args));
+        if (p.args?.some(needsPreview)) this.track(this.withPreviews(p.args).then((args) => { entry.text = capText(consoleText(p.type, args)); }));
         break;
       }
       case 'Runtime.exceptionThrown': {
         const d = p.exceptionDetails;
-        this.addConsole({ t: p.timestamp, level: 'error', source: this.sourceLabel(d.executionContextId), text: exceptionToText(d), where: location(d.url, d.lineNumber, d.stackTrace) });
+        const entry = { t: p.timestamp, level: 'error', source: this.sourceLabel(d.executionContextId), text: exceptionToText(d), where: location(d.url, d.lineNumber, d.stackTrace) };
+        this.addConsole(entry);
+        if (needsPreview(d.exception)) this.track(this.withPreviews([d.exception]).then(([exception]) => { entry.text = capText(exceptionToText({ ...d, exception })); }));
         break;
       }
       case 'Log.entryAdded': {
@@ -545,9 +556,16 @@ class TabSession {
         }
         return;
       }
+      // Without a status it never opened, and this is why. Once it was open it keeps its status.
+      case 'Network.webSocketFrameError':
       case 'Network.webSocketClosed': {
         const e = this.byRequestId.get(p.requestId);
-        if (e) e.finished = true;
+        if (!e) break;
+        if (method === 'Network.webSocketClosed' || e.status == null) e.finished = true;
+        if (e.status == null && !e.failed) {
+          e.failed = true;
+          e.errorText = p.errorMessage || 'closed before the connection was established';
+        }
         break;
       }
       default:
@@ -570,7 +588,8 @@ class TabSession {
     await Promise.race([Promise.allSettled([...this.pending]), sleep(ms)]);
   }
 
-  async enrichConsole(entry, type, args) {
+  /** The same values, with a preview for the objects that came without one. */
+  async withPreviews(args) {
     const out = [];
     for (const a of args) {
       if (!needsPreview(a)) { out.push(a); continue; }
@@ -582,7 +601,7 @@ class TabSession {
         out.push(a);
       }
     }
-    entry.text = consoleText(type, out);
+    return out;
   }
 
   sourceLabel(ctxId) {
@@ -594,9 +613,9 @@ class TabSession {
   }
 
   addConsole(entry) {
-    if (entry.text.length > 4000) entry.text = `${entry.text.slice(0, 4000)}… (${entry.text.length} chars)`;
+    entry.text = capText(entry.text);
     this.console.push(entry);
-    if (this.console.length > CONSOLE_MAX) this.console.splice(0, this.console.length - CONSOLE_MAX);
+    if (this.console.length > CONSOLE_MAX) this.consoleDropped += this.console.splice(0, this.console.length - CONSOLE_MAX).length;
   }
 
   netAdd(e) {
@@ -609,6 +628,7 @@ class TabSession {
     this.byRequestId.set(entry.requestId, entry);
     if (this.network.length > NETWORK_MAX) {
       const old = this.network.shift();
+      this.networkDropped++;
       if (this.byRequestId.get(old.requestId) === old) this.byRequestId.delete(old.requestId);
       this.extra.forget(old.requestId, old);
     }
@@ -623,23 +643,28 @@ class TabSession {
       applyResponse(prev, p.redirectResponse);
       prev.finished = true;
       prev.endTs = p.timestamp;
-      prev.redirectedTo = p.request.url;
+      prev.redirectedTo = shortUrl(p.request.url);
     }
     const pd = p.request.postData;
     const entry = this.netAdd({
       requestId: p.requestId,
-      url: p.request.url,
+      url: shortUrl(p.request.url),
       method: p.request.method,
       type: netType(p.type),
       requestHeaders: redactHeaders(p.request.headers),
-      postData: pd ? (pd.length > POST_DATA_KEEP ? `${pd.slice(0, POST_DATA_KEEP)}… (${pd.length} chars)` : pd) : null,
+      postData: pd ? ownCopy(pd.slice(0, POST_DATA_KEEP)) : null,
+      postDataLength: pd ? pd.length : 0,
       hasPostData: !!p.request.hasPostData,
       wallTime: p.wallTime ? p.wallTime * 1000 : Date.now(),
       startTs: p.timestamp,
       frameId: p.frameId,
       loaderId: p.loaderId,
+      // A worker's own script: what comes after this event goes to the worker, not to the page.
+      worker: p.type === 'Script' && !p.loaderId && p.documentURL === p.request.url,
     });
     this.extra.request(p.requestId, entry, p.redirectResponse ? { hasExtraInfo: p.redirectHasExtraInfo } : null);
+    // All but the headers and the status on the wire: take those when they come (applyResponseInfo).
+    if (entry.worker) this.extra.ended(p.requestId);
   }
 
   netResponse(p) {
@@ -708,6 +733,7 @@ function applyResponseInfo(e, info) {
   e.responseHeaders = info.headers;
   e.wireResponse = true;
   if (info.status != null) e.wireStatus = info.status;
+  if (e.worker) e.status = info.status;
 }
 
 // ---- attach / detach -------------------------------------------------------------------------

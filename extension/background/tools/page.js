@@ -155,6 +155,7 @@ export async function navigate(ctx, args) {
 // ---- read_page ---------------------------------------------------------------------------------
 
 const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
+const BODY_HIDDEN = 'the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot';
 
 export async function readPage({ s }, args) {
   const mode = args.mode ?? 'text';
@@ -166,9 +167,9 @@ export async function readPage({ s }, args) {
   let after = '';
   if (mode === 'text') {
     const r = await s.lib('readText', [{ selector: sel }]);
-    header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}` : ''}`;
+    header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
     if (r.frames || r.blind) header += `\n${frameNote(r)}`;
-    body = r.text || NO_TEXT;
+    body = r.text || (!r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
@@ -176,7 +177,7 @@ export async function readPage({ s }, args) {
       + `${r.grouped ? ' Grouped: open dialogs first, then the main content, then the rest of the page, navigation last.' : ''}`
       + `${r.frames ? ' Elements inside frames (iframes) are listed where the frame is, after a "── in frame … ──" line; they work like the others.' : ''}`
       + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`;
-    body = r.lines.join('\n') || '(no interactive elements found)';
+    body = r.lines.join('\n') || `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
     after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates or reloads.';
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
@@ -417,7 +418,7 @@ export async function screenshot(ctx, args) {
   let cut = '';
   let m;
   if (args.ref != null || args.selector != null) {
-    const r = await s.lib('elementRect', [{ ref: args.ref, selector: args.selector }]);
+    const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });
     m = await s.lib('metrics', [{ shot: true }]);
     const x = Math.max(0, r.x + m.scrollX);
     const y = Math.max(0, r.y + m.scrollY);
@@ -875,6 +876,26 @@ export async function whilePainting(s, tabId, fn) {
     if (hidden) s.painting--;
     stopScreencastIfUnused(s);
   }
+}
+
+/**
+ * Scroll an element ({ ref } or { selector, text }) into view with the library's `point`, `scrollTo`
+ * or `elementRect`, which say where it is then. Chrome may have put off drawing what was far off
+ * screen (content-visibility: auto). It and what is around it get their real size only with the
+ * next frame, and that can push it away: look again until it stays where it is.
+ */
+export async function bringIn(s, tabId, fn, target) {
+  let p = await s.lib(fn, [target]);
+  if (!p.late) return p;
+  return whilePainting(s, tabId, async () => {
+    for (let i = 0; i < 10; i++) {
+      const was = p;
+      await sleep(50);
+      p = await s.lib(fn, [{ ref: was.ref, doc: was.doc }]);
+      if (!p.late && Math.abs(p.x - was.x) <= 1 && Math.abs(p.y - was.y) <= 1) break;
+    }
+    return p;
+  });
 }
 
 // ---- set_color_scheme --------------------------------------------------------------------------
