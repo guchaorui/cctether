@@ -2085,7 +2085,7 @@ export function cctetherPageLib() {
   /**
    * What the pinned element is (typingKind), asked once it has the focus, as getting it can change
    * that: a text box turns into a date field, one that was read-only can be written. Refuses what
-   * can't be written if o.write.
+   * can't be written if o.write. desc: itself, not the box around it that may have been the target.
    */
   function pinnedKind(o) {
     const el = pinned(o);
@@ -2093,7 +2093,7 @@ export function cctetherPageLib() {
     const { kind, code, why } = typingKind(el);
     if (o.write && kind === 'locked') return lockedError(el, why);
     holdsPassword(el); // remembered for valueOf
-    return { kind, monaco: code?.name === 'Monaco', what: kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '' };
+    return { kind, monaco: code?.name === 'Monaco', desc: labelIn(el) + (kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '') };
   }
 
   const checkFocus = (o) => {
@@ -2132,6 +2132,38 @@ export function cctetherPageLib() {
     return { first: [first, first.data.search(SEEN_RE)], last: [last, last.data.search(LAST_SEEN_RE) + 1] };
   }
 
+  /** The selection in the document or shadow root that el is in. */
+  function selectionAt(el) {
+    const root = el.getRootNode();
+    return (root.getSelection ? root : el.ownerDocument).getSelection();
+  }
+
+  /**
+   * Is el only there to take the keys, with nothing of it to be seen: beside the page, hardly
+   * there or see-through (also by what is around it, or its frame)? Then the page draws what it
+   * shows somewhere else (Google Docs, spreadsheets), and the text in el is not that.
+   */
+  function outOfSight(el) {
+    let right;
+    let bottom;
+    for (let n = el; n; n = parentX(n)) {
+      const { opacity, display } = getComputedStyle(n);
+      if (opacity === '0') return true;
+      if (n === el || isFrameEl(n)) {
+        const r = n.getBoundingClientRect();
+        // (An empty inline element has no box, and gets one with its first character.)
+        if (n === el ? display !== 'inline' && r.width <= 2 && r.height <= 2 : r.width <= 2 || r.height <= 2) return true;
+        ({ right, bottom } = r);
+        continue;
+      }
+      right += n.scrollLeft; // only scrolled away, by whatever is around it?
+      bottom += n.scrollTop;
+      if (n !== n.ownerDocument.documentElement) continue;
+      if (bottom <= 0 || (right <= 0 && getComputedStyle(n).direction === 'ltr')) return true; // (else it can go on to the left)
+    }
+    return false;
+  }
+
   const SOMETHING = 'img, svg, picture, video, audio, canvas, iframe, object, table, hr, input, button, [contenteditable=false]';
 
   /** The lines a code editor shows now (only those in view exist), or null if it can't be read. */
@@ -2145,52 +2177,70 @@ export function cctetherPageLib() {
   }
 
   /**
-   * Before clearing: { len: 0 } if there is nothing to clear, { unread: true } for an editor that
-   * can't be read. A field's text is selected here; everywhere else real keys do it (its own
-   * script knows what "everything" is, also what isn't drawn).
+   * Before clearing: { len: 0 } if there is nothing to clear, { unread: true } for an editor whose
+   * text can't be read, unseen: whether that goes for what a field holds, too. A field's text is
+   * selected here; everywhere else real keys do it (its own script knows what "everything" is,
+   * also what isn't drawn). So nothing may be selected before them: a sheet can keep the text of
+   * its helper selected, and take the keys for all its cells (clearReady). selected: it was.
    */
   function clearStart(o) {
     const t = ready(o);
     if (t.__error) return t;
     if (t.kind === 'field') {
       try { t.el.select(); } catch { /* some input types can't be selected */ }
-      return { len: t.el.value.length };
+      return { len: fieldLeft(t.el), unseen: outOfSight(t.el) };
     }
     if (t.kind === 'code') {
       const lines = shownLines(t.code);
       // One that draws its lines may show empty ones only because of where it is scrolled to.
       return lines ? { len: t.code.line ? 1 : lines.join('').length } : { unread: true };
     }
-    return { len: SEEN_RE.test(t.host.innerText ?? '') || /\n./s.test(t.host.innerText ?? '') || t.host.querySelector(SOMETHING) ? 1 : 0 };
+    if (outOfSight(t.host)) return { unread: true };
+    const sel = selectionAt(t.host);
+    const selected = !!sel?.rangeCount && !sel.isCollapsed;
+    if (selected) sel.collapseToStart();
+    const shown = t.host.innerText ?? '';
+    return { selected, len: /[^\n\u200b-\u200d\u2060\ufeff]/.test(shown) || /\n./s.test(shown) || t.host.querySelector(SOMETHING) ? 1 : 0 };
   }
+
+  /** How much a field holds. Half a number or date in it counts, too: its value is empty then, but it shows that. */
+  const fieldLeft = (el) => el.value.length || (el.validity.badInput ? 1 : 0);
 
   /**
    * Right before Backspace: may it be pressed? In an editable area only if all of its text is
    * selected and nothing outside it: a page can take the select-all keys for something else, for
-   * all its cells or cards, and Backspace would delete those. { nothing: true }: it has no text.
+   * all its cells or cards, and Backspace would delete those. The same for the text an unknown
+   * editor keeps in its EditContext, if it does. { nothing: true }: it has no text.
    */
   function clearReady(o) {
     const t = ready(o);
     if (t.__error) return t;
+    // (Backspace in an empty box can go on to what is before it, such as the last tag.)
+    if (t.kind === 'field' && !fieldLeft(t.el)) return { nothing: true };
+    const missed = () => ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+    if (t.kind === 'code' && !t.code.line) {
+      const { text, selectionStart: a, selectionEnd: b } = t.el.editContext;
+      return SEEN_RE.test(text.slice(0, Math.min(a, b)) + text.slice(Math.max(a, b))) ? missed() : { ok: true };
+    }
     if (t.kind !== 'rich') return { ok: true };
     const { host } = t;
-    const root = host.getRootNode();
-    const sel = (root.getSelection ? root : host.ownerDocument).getSelection();
+    const sel = selectionAt(host);
     const ends = textEnds(host);
     if (!ends && (!sel?.rangeCount || sel.isCollapsed)) return { nothing: true };
     const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
     const all = range && !range.collapsed && host.contains(range.startContainer) && host.contains(range.endContainer)
       && (!ends || (range.comparePoint(...ends.first) === 0 && range.comparePoint(...ends.last) === 0));
-    return all ? { ok: true } : ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+    return all ? { ok: true } : missed();
   }
 
   /** After Backspace: how much text is left (1: some). */
   function clearLeft(o) {
     const t = ready(o);
     if (t.__error) return t;
-    if (t.kind === 'field') return { left: t.el.value.length };
+    if (t.kind === 'field') return { left: fieldLeft(t.el) };
     if (t.kind === 'rich') return { left: textEnds(t.host) ? 1 : 0 };
-    const lines = shownLines(t.code);
+    // (One without lines was read before, from its EditContext or what it shows: nothing there now is an answer, too.)
+    const lines = shownLines(t.code) ?? (t.code.line ? null : ['']);
     return { left: lines && lines.length === 1 && !SEEN_RE.test(lines[0].replace(/[¶¤·]/g, '')) ? 0 : 1 };
   }
 
@@ -2208,7 +2258,7 @@ export function cctetherPageLib() {
     const t = ready(o);
     if (t.__error) return t;
     setValue(t.el, '', 'deleteContentBackward');
-    return { left: t.el.value.length };
+    return { left: fieldLeft(t.el) };
   }
 
   /** Set a date or time field. The browser drops a value in another format: try it on a spare one first. */

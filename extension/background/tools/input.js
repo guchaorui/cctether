@@ -692,7 +692,7 @@ async function pressKeys({ tab, s, deadline }, args) {
 // What has the focus decides how text goes in and what `clear` may do. typingKind in the page
 // library says what it is, for every way of getting here, and is asked again before each step.
 
-/** Some editors (Slate) take over a selection only a moment later. */
+/** Some editors (Slate, CKEditor) take over a selection only a moment later. */
 const SELECTION_MS = 150;
 /** How long an editor may take to show that it was cleared, or that text went in. */
 const SHOWN_MS = 1200;
@@ -751,8 +751,7 @@ export async function type(ctx, args) {
     if (a.none) throw new ToolError('no_element', 'No element is focused. Pass `ref` or `selector` to say where to type.');
   }
   const pin = { ref: a.ref, doc: a.doc };
-  const { kind, monaco, what } = await s.lib('pinnedKind', [{ pin, write, when: 'before typing' }]);
-  const desc = a.desc + what;
+  const { kind, monaco, desc } = await s.lib('pinnedKind', [{ pin, write, when: 'before typing' }]);
   if (kind === 'blind' && (args.clear || args.submit)) {
     throw new ToolError('no_element', `The focus is in ${desc}, a frame cctether can't see into (another site's, or sandboxed), so it can't check what clear or submit would act on. Type without clear and submit (press_key can press Enter).`);
   }
@@ -841,12 +840,14 @@ async function clearFocused(t) {
     await s.sleep(50); // an editor that hasn't drawn its lines yet
   }
   if (start.unread) {
-    throw new ToolError('no_element', `cctether can't read what ${desc} shows, so it could not check that clear works there. Nothing was cleared or typed. Use press_key (Control+A, or Meta+A if the browser is on macOS, then Backspace), look at a screenshot, then type without clear.`);
+    throw new ToolError('no_element', `cctether can't read what ${desc} shows, so it could not check that clear works there. Nothing was cleared or typed. Use press_key: Control+A (Meta+A if the browser is on macOS), look at a screenshot to see what is selected, then Backspace, then type without clear.`);
   }
-  const empty = { cleared: 'it was empty already' };
+  const unseen = start.unseen ? "; this field can't be seen itself, so take a screenshot of what the page shows" : '';
+  const empty = { cleared: `it was empty already${unseen}` };
   if (!start.len) return empty;
   const nothing = late('Nothing was cleared or typed');
   if (kind !== 'field') {
+    if (start.selected) await s.sleep(SELECTION_MS);
     const r = await press(t, isMac() ? 'Meta+A' : 'Control+A', nothing);
     if (r.dialog) return { dialog: r.dialog, did: `${r.cut ? 'Began to press' : 'Pressed'} the select-all keys in ${desc} to clear it. Nothing was deleted.` };
     await s.sleep(SELECTION_MS);
@@ -856,15 +857,18 @@ async function clearFocused(t) {
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
   const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
   if (kind === 'field') {
-    if (!(await left())) return { cleared: 'after clearing it' };
+    if (!(await left())) return { cleared: `after clearing it${unseen}` };
     inTime(deadline, late(`Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.'));
     const f = await change(s, 'forceClear', { ...o, when: 'while clearing' });
     if (f.dialog) return { dialog: f.dialog, did: `Emptied ${desc}. Look at it once the dialog is closed: the page may have put something back.` };
-    return { cleared: f.value.left ? 'after clearing it, but the page put something back' : 'after clearing it' };
+    return { cleared: `after clearing it${f.value.left ? ', but the page put something back' : ''}${unseen}` };
   }
   for (const until = Date.now() + SHOWN_MS; ;) {
     if (!(await left())) return { cleared: 'after clearing it' };
     if (Date.now() > until) {
+      if (kind === 'code' && !(await isDrawn(t))) {
+        throw new ToolError('no_element', `Pressed the select-all keys and Backspace in ${desc}, but the page is not being drawn, so cctether can't see whether it is empty now. Nothing was typed. Take a screenshot.`);
+      }
       throw new ToolError('no_element', `Could not clear ${desc}: it still shows text after select-all and Backspace, so it may be read-only. Nothing was typed. Take a screenshot to see what it holds now.`);
     }
     await s.sleep(50);
@@ -894,10 +898,13 @@ async function putText(t, args, cleared) {
   const lines = [`Typed ${size} into ${to}.`];
   if (kind === 'blind') {
     lines.push("It is inside a frame cctether can't see into, so it can't check where the text went or what the field shows now; take a screenshot.");
-    if (manyLines) lines.push('If it is a code editor, it may have indented the lines itself or added brackets.');
+    if (manyLines) lines.push('If it is a code editor, it may have indented the lines itself or added brackets. If it is a terminal, the line breaks may be missing: send it line by line there, and press Enter with press_key.');
   } else if (kind === 'other') lines.push('Note: it is not a text field, so the text may not have gone anywhere; check with read_page.');
   return { lines };
 }
+
+/** Is the page drawn at all? If not (a covered window, a busy computer), that nothing changed in it says nothing. */
+const isDrawn = async ({ s, deadline }) => Date.now() < deadline && s.lib('drawn').catch((e) => { if (e.detached) throw e; return false; });
 
 async function insertText({ s, deadline, desc }, value, tooLate) {
   const from = Date.now();
@@ -942,6 +949,7 @@ async function putCode(t, value, o, tooLate, asPaste) {
     if ((now.changed && (now.last || !last)) || now.unread || Date.now() > until) break;
     await s.sleep(30);
   }
+  if (!now.changed && !now.unread && !(await isDrawn(t))) now = { unread: true };
   const note = asPaste && !pasted ? ' It did not take a paste, so this went in like typing: it may have indented the lines itself or added brackets.' : '';
   if (now.unread) return { lines: [`Sent ${size} to ${to}.${note} cctether can't read what it shows now: take a screenshot.`] };
   if (now.changed) {
@@ -1009,7 +1017,7 @@ async function pressText({ s, deadline, desc, kind, pin, chars }) {
   }
   const count = (c) => chars.filter((x) => x === c).length;
   const keys = [[count('\n'), 'line break', 'Enter'], [count('\t'), 'tab', 'the Tab key']].filter(([n]) => n).map(([n, name, key]) => `${plural(n, name)} as ${key}`);
-  return { lines: total ? [`Sent ${plural(total, 'character')} to ${desc} as key presses${keys.length ? ` (${keys.join(', ')})` : ''}. cctether can't see what the program in the terminal did with them: take a screenshot.`] : [] };
+  return { lines: [total ? `Sent ${plural(total, 'character')} to ${desc} as key presses${keys.length ? ` (${keys.join(', ')})` : ''}. cctether can't see what the program in the terminal did with them: take a screenshot.` : `Typed 0 characters into ${desc}.`] };
 }
 
 // ---- scroll ------------------------------------------------------------------------------------

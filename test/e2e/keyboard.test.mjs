@@ -50,6 +50,7 @@ const PAGES = {
     <div id="stubborn" contenteditable aria-label="Stubborn">stays</div>
     <div id="takes" contenteditable aria-label="Takes">cell text</div>
     <div id="moves" contenteditable aria-label="Moves">first</div>
+    <div id="box" style="height:100px;overflow:auto;position:relative"><div style="height:9000px;position:absolute;width:1px"></div><iframe id="frame" srcdoc="<div contenteditable aria-label=Framed>old</div>"></iframe></div>
     <div id="pic" contenteditable aria-label="Pic"><img alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
     <script>
       const node = hint.firstChild;
@@ -60,8 +61,19 @@ const PAGES = {
       takes.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') { e.preventDefault(); takes.dataset.all = 1; } if (e.key === 'Backspace') { e.preventDefault(); cells = takes.dataset.all ? 0 : cells - 1; } });
       moves.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') getSelection().selectAllChildren(plain); if ((e.ctrlKey || e.metaKey) && e.key === 'a') e.preventDefault(); });
     </script>`),
+  '/numbers': page('Numbers', `<input id="n" type="number" aria-label="N"> <input id="tags" aria-label="Tags" value="half">
+    <script>let gone = 0; tags.addEventListener('selectionchange', () => { if (tags.selectionEnd > tags.selectionStart) tags.value = ''; }); tags.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !tags.value) gone++; });</script>`),
   '/framed': page('Framed', `<iframe id="f" title="Mail" src="/mail" style="width:400px;height:120px"></iframe>`),
   '/mail': '<!doctype html><title>Mail</title><body contenteditable>Dear all</body>',
+  // Two that keep their EditContext up to date: a text drawn on a canvas, and a sheet, where select-all is about the cells.
+  '/context-kept': page('Kept', `
+    <canvas id="note" tabindex="0" role="textbox" aria-label="Note" width="90" height="60"></canvas> <canvas id="cells" tabindex="0" role="textbox" aria-label="Cells" width="90" height="60"></canvas>
+    <script>
+    const sheet = { cells: ['Ford', 'Volvo'], all: false };
+    const note = document.getElementById('note'); const cells = document.getElementById('cells');
+    for (const [el, text] of [[note, 'old note'], [cells, 'Ford']]) { el.editContext = new EditContext({ text, selectionStart: text.length, selectionEnd: text.length }); }
+    note.addEventListener('keydown', (e) => { const c = note.editContext; if ((e.ctrlKey || e.metaKey) && e.key === 'a') c.updateSelection(0, c.text.length); if (e.key === 'Backspace') { c.updateText(c.selectionStart, c.selectionEnd, ''); c.updateSelection(c.selectionStart, c.selectionStart); } });
+    cells.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') sheet.all = true; if (e.key === 'Backspace') { sheet.cells = sheet.cells.map((c, i) => (sheet.all || !i ? '' : c)); cells.editContext.updateText(0, 9, ''); } });</script>`),
   // What has the focus but is no text field: keys do things to the cells and rows.
   '/cells': page('Cells', `
     <table id="grid" role="grid" tabindex="0" aria-label="Sheet"><tr><td>Ford</td><td>Volvo</td></tr><tr><td>10</td><td>11</td></tr></table>
@@ -71,6 +83,28 @@ const PAGES = {
       if ((e.ctrlKey || e.metaKey) && e.key === 'a') { all[box.id] = true; e.preventDefault(); }
       if (e.key === 'Backspace') for (const x of all[box.id] ? items : items.slice(0, 1)) x.textContent = '';
     });</script>`),
+  // Sheets that keep the focus on a helper: it holds what the cell says, selected, so that copying works.
+  // One is beside the page, one can be seen. Select-all is about the cells there.
+  '/sheet': page('Sheet', `
+    <table id="t"><tr><td>Ford</td><td>Volvo</td></tr></table>
+    <div id="off" contenteditable aria-label="Off" style="position:absolute;left:-9999px;width:50px;height:20px">Ford</div>
+    <div id="seen" contenteditable aria-label="Seen">Ford</div>
+    <textarea id="copy" aria-label="Copy" style="position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0">Ford</textarea>
+    <script>const keys = []; const cells = [...t.querySelectorAll('td')]; let all = false;
+      for (const el of [off, seen, copy]) {
+        el.addEventListener('focus', () => { if (el === copy) el.select(); else getSelection().selectAllChildren(el); });
+        el.addEventListener('keydown', (e) => {
+          keys.push(e.key);
+          if ((e.ctrlKey || e.metaKey) && e.key === 'a') { all = true; e.preventDefault(); }
+          if (e.key === 'Backspace') { for (const c of all ? cells : [cells[0]]) c.textContent = ''; if (el !== copy) e.preventDefault(); }
+        });
+      }</script>`),
+  // As Google Docs does it: the text is drawn on a canvas, and the keys go to an empty editable area in a frame beside the page.
+  '/docs': page('Docs', `<canvas id="c" width="400" height="100" style="border:1px solid"></canvas>
+    <iframe id="f" title="Keys" style="position:absolute;left:-10000px;top:0;width:1px;height:1px;border:0"></iframe>
+    <script>let doc = 'old text'; const d = f.contentDocument; d.body.innerHTML = '<div contenteditable role="textbox" aria-label="Document"></div>';
+      const e = d.body.firstChild; c.addEventListener('mousedown', (x) => { x.preventDefault(); e.focus(); });
+      e.addEventListener('beforeinput', (x) => { x.preventDefault(); doc += x.data ?? ''; });</script>`),
   // Editors of their own make, on the browser's EditContext: one draws its text into the page, one on a canvas.
   '/context': page('Context', `
     <div id="dom" tabindex="0" role="textbox" aria-label="Own">old text</div>
@@ -194,7 +228,7 @@ test('what can\'t be written is refused before anything is touched, however it g
   assert.equal(await inPage('late.textContent'), 'old');
   // What the focus makes of it counts: one that is read-only until then, one that turns into a date field.
   assert.match(await ok('type', { selector: '#until', text: 'me' }), /Its value is now "me"\.$/);
-  assert.match(await ok('type', { selector: '#turns', text: '2026-02-03', clear: true }), /^Set textbox "Turns" to "2026-02-03"\. Its value is now "2026-02-03"\.$/);
+  assert.match(await ok('type', { selector: '#turns', text: '2026-02-03', clear: true }), /^Set date "Turns" to "2026-02-03"\. Its value is now "2026-02-03"\.$/);
   // Nothing to write, only Enter: that works on a button as before.
   assert.match(await ok('type', { selector: '#btn', text: '', submit: true }), /Pressed Enter\./);
   assert.ok((await inPage('log')).includes('pressed'));
@@ -270,6 +304,61 @@ test('clear leaves alone what is no text field: cells, a list', async () => {
   assert.match(await ok('type', { selector: '#list', text: 'x' }), /Note: it is not a text field/);
 });
 
+test('clear never takes the cells of a sheet for the text of the helper that has the focus', async () => {
+  await open('/sheet');
+  // Its text was selected before the select-all keys were pressed: that they selected it is not what that says.
+  assert.match(await fails('type', { selector: '#seen', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Seen": the select-all keys did not select its text .* Nothing was deleted or typed\./);
+  assert.deepEqual((await inPage('keys.splice(0)')).filter((k) => k.length > 1 && !/Control|Meta/.test(k)), [], 'no Backspace');
+  // One that can't be seen: what the page shows is not its text. Not one key.
+  for (const args of [{ selector: '#off' }, {}]) {
+    assert.match(await fails('type', { ...args, text: 'x', clear: true }, 'no_element'), /^cctether can't read what textbox "Off" shows, .* Nothing was cleared or typed\. Use press_key: Control\+A \(.*\), look at a screenshot to see what is selected, then Backspace, then type without clear\.$/);
+  }
+  assert.deepEqual(await inPage('[keys, t.innerText, off.textContent]'), [[], 'Ford\tVolvo', 'Ford']);
+  // A field is emptied as before, but the answer says that this is all it says.
+  assert.equal(await ok('type', { selector: '#copy', text: 'x', clear: true }), 'Typed 1 character into textbox "Copy" (after clearing it; this field can\'t be seen itself, so take a screenshot of what the page shows). Its value is now "x".');
+  await ok('close_tab', { tab });
+
+  await open('/docs');
+  await ok('click', { selector: '#c' });
+  assert.match(await fails('type', { text: 'new', clear: true }, 'no_element'), /^cctether can't read what textbox "Document" in frame "Keys" shows/);
+  assert.equal(await inPage('doc'), 'old text', 'not mixed with the new one');
+  assert.match(await ok('type', { text: ' and more' }), /^Typed 9 characters into textbox "Document"/);
+  assert.equal(await inPage('doc'), 'old text and more');
+});
+
+test('a target that has several fields in it: the answer names the one that was cleared and typed into', async () => {
+  await open('/password');
+  await inPage("document.body.id = 'all', document.querySelector('label').insertAdjacentHTML('beforebegin', '<div id=box><input aria-label=One value=1><input id=two aria-label=Two value=2></div>'), two.focus(), 1");
+  assert.equal(await ok('type', { selector: '#box', text: 'x', clear: true }), 'Typed 1 character into textbox "Two" (after clearing it). Its value is now "x".');
+});
+
+test('clear when the text is selected already, and what a field shows but does not tell', async () => {
+  await open('/rich');
+  await inPage('plain.focus(), getSelection().selectAllChildren(plain), 1');
+  assert.equal(await ok('type', { text: 'new', clear: true }), 'Typed 3 characters into textbox "Plain" (after clearing it). Its value is now "new".');
+  await inPage('plain.innerHTML = "&nbsp;&nbsp;", 1');
+  assert.match(await ok('type', { selector: '#plain', text: 'x', clear: true }), /\(after clearing it\)\. Its value is now "x"\./);
+  // Scrolled away, in the page or in a box or a frame in it: it is still what the page shows.
+  for (const away of ['document.body.style.height = "9000px", scrollTo(0, 5000)', 'box.append(plain), plain.focus(), box.scrollTop = 5000', 'frame.contentDocument.body.firstChild.focus(), box.scrollTop = 5000']) {
+    await inPage(`plain.textContent = 'old', plain.focus(), ${away}, 1`);
+    assert.match(await ok('type', { text: 'x', clear: true }), /^Typed 1 character into textbox "(Plain|Framed)".* \(after clearing it\)\. Its value is now "x"\./, away);
+  }
+  // Empty ones that have hardly a box of their own until there is text in them.
+  for (const style of ['', 'display:inline-block', 'display:flex;width:0']) {
+    await inPage(`document.querySelector('h1')?.remove(), plain.insertAdjacentHTML('beforebegin', '<h1><span id=title contenteditable aria-label=Title style="${style}"></span></h1>'), 1`);
+    assert.equal(await ok('type', { selector: '#title', text: 'Mine', clear: true }), 'Typed 4 characters into textbox "Title" (it was empty already). Its value is now "Mine".', style);
+  }
+  // A number field with half a number in it says that it is empty.
+  await open('/numbers');
+  await ok('type', { selector: '#n', text: '12e' });
+  assert.deepEqual(await inPage('[n.value, n.validity.badInput]'), ['', true]);
+  assert.equal(await ok('type', { selector: '#n', text: '', clear: true }), 'Typed 0 characters into spinbutton "N" (after clearing it). Its value is now "".');
+  assert.equal(await inPage('n.validity.badInput'), false);
+  // One that empties itself when its text is selected: Backspace would go on to what is before it.
+  assert.match(await ok('type', { selector: '#tags', text: 'x', clear: true }), /^Typed 1 character into textbox "Tags" \(it was empty already\)\./);
+  assert.equal(await inPage('gone'), 0);
+});
+
 // ---- code editors -----------------------------------------------------------------------------------
 
 test('a code editor is really emptied, whichever hidden input it has and however that got the focus', async () => {
@@ -279,7 +368,7 @@ test('a code editor is really emptied, whichever hidden input it has and however
     assert.equal(await ok('type', { selector: '.inputarea, .native-edit-context', text: 'const a = 1;', clear: true }), `Typed 12 characters into textbox ${label} (after clearing it).`, kind);
     assert.equal(await inPage('doc'), 'const a = 1;');
     // Through the box around it, which needs a click.
-    assert.match(await ok('type', { selector: '#ed', text: 'two', clear: true }), /^Typed 3 characters into div "const a = 1;" \(Monaco code editor\) \(after clearing it\)\.$/);
+    assert.equal(await ok('type', { selector: '#ed', text: 'two', clear: true }), `Typed 3 characters into textbox ${label} (after clearing it).`);
     assert.equal(await inPage('doc'), 'two');
     // Whatever has the focus.
     assert.equal(await ok('type', { text: 'x' }), `Typed 1 character into textbox ${label}.`);
@@ -330,6 +419,17 @@ test('several lines go into Monaco as one paste, with nothing added', async () =
   }
 });
 
+test('a code editor in a tab that is not drawn: no word about read-only, and no error for what may have gone in', async () => {
+  await open('/code-editor.html?ec&still');
+  await ok('click', { selector: '#ed' });
+  // Chrome draws no frame of it (its window is covered, or the computer is busy).
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const { lib } = s; s.lib = (fn, ...a) => (fn === 'drawn' ? Promise.resolve(false) : lib.call(s, fn, ...a)); })()`);
+  assert.equal(await ok('type', { text: '\n// a\n// b' }), `Sent 10 characters to textbox "Editor content" (Monaco code editor). cctether can't read what it shows now: take a screenshot.`);
+  assert.equal(await ok('type', { text: '!' }), `Sent 1 character to textbox "Editor content" (Monaco code editor). cctether can't read what it shows now: take a screenshot.`);
+  assert.equal(await inPage('doc'), 'function f() {\n  one();\n}\n// a\n// b!');
+  assert.match(await fails('type', { text: 'x', clear: true }, 'no_element'), /^Pressed the select-all keys and Backspace in textbox "Editor content" .*, but the page is not being drawn, so cctether can't see whether it is empty now\. Nothing was typed\. Take a screenshot\.$/);
+});
+
 test('an editor of its own make with an EditContext: cleared if what it shows can be read, else refused', async () => {
   await open('/context');
   assert.equal(await ok('type', { selector: '#dom', text: 'new', clear: true }), 'Typed 3 characters into textbox "Own" (after clearing it).');
@@ -339,6 +439,14 @@ test('an editor of its own make with an EditContext: cleared if what it shows ca
   assert.deepEqual(await inPage('[keys, texts.can]'), [[], 'secret plan']);
   assert.match(await ok('type', { selector: '#can', text: '!' }), /^Sent 1 character to textbox "Drawn"\. cctether can't read what it shows now: take a screenshot\.$/);
   assert.equal(await inPage('texts.can'), 'secret plan!');
+  await ok('close_tab', { tab });
+
+  // What the EditContext holds and has selected counts, if the editor keeps it up to date.
+  await open('/context-kept');
+  assert.equal(await ok('type', { selector: '#note', text: 'new', clear: true }), 'Sent 3 characters to textbox "Note" (after clearing it). cctether can\'t read what it shows now: take a screenshot.');
+  assert.equal(await inPage('note.editContext.text'), 'new');
+  assert.match(await fails('type', { selector: '#cells', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Cells": the select-all keys did not select its text .* Nothing was deleted or typed\./);
+  assert.deepEqual(await inPage('sheet.cells'), ['Ford', 'Volvo']);
 });
 
 // ---- terminals ---------------------------------------------------------------------------------------
@@ -359,6 +467,7 @@ test('a terminal gets key presses, in both its modes: everything arrives, line b
     await ok('type', { text: 'a\r\nb\u0003\u001b[A\u007f' });
     assert.equal(await inPage('got'), 'a\rb\u0003\u001b[A\u007f');
     await inPage('got = "", 1');
+    assert.match(await ok('type', { text: '' }), /^Typed 0 characters into textbox "Terminal input" \(terminal\)\.$/);
     // What can't be pressed, or takes too long, or makes no sense there: not one key.
     assert.match(await fails('type', { text: 'ok 😀' }, 'bad_args'), /^Nothing was typed\. .* can't carry emoji/);
     assert.match(await fails('type', { text: 'x'.repeat(2001) }, 'bad_args'), /at most 2000 characters per call \(this has 2001\)/);
@@ -409,10 +518,10 @@ test('typing into a terminal stops when the focus moves, the page changes, a dia
 
 // ---- frames cctether can't see into ---------------------------------------------------------------------
 
-test('several lines into a frame of another site: a warning about code editors', async () => {
+test('several lines into a frame of another site: a warning about code editors and terminals', async () => {
   await open('/other-site?p=code-editor.html');
   await ok('click', { x: 200, y: 100 });
-  assert.match(await ok('type', { text: 'a\nb' }), /can't check where the text went .* take a screenshot\. If it is a code editor, it may have indented the lines itself or added brackets\.$/);
+  assert.match(await ok('type', { text: 'a\nb' }), /can't check where the text went .* take a screenshot\. If it is a code editor, it may have indented the lines itself or added brackets\. If it is a terminal, the line breaks may be missing: .* press_key\.$/);
   assert.match(await ok('type', { text: 'one line' }), /take a screenshot\.$/);
 });
 
