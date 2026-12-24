@@ -656,7 +656,8 @@ export async function screenshot(ctx, args) {
     fromSurface: true,
   };
   if (format === 'jpeg') params.quality = quality;
-  const hidden = await isHiddenTab(tab.id);
+  // (On a Mac, a tab whose window is covered by others counts as hidden for Chrome too.)
+  const hidden = m.hidden || await isHiddenTab(tab.id);
   const want = { width: Math.round(clip.width * fit), height: Math.round(clip.height * fit) };
   let r = await capture(ctx, params, hidden);
   let size = imageSize(r.data) ?? want;

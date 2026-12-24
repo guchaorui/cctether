@@ -632,7 +632,12 @@ test('a screenshot that would bring the tab to the front, stopped at any moment'
   await setPaused(false);
   // And afterwards.
   await shorterWaits((ms) => (ms === 8000 ? 50 : ms));
-  const moments = await stopEverywhere('screenshot', 'blink', { args: { tab }, acts: /^tabs\.update$/, skip: /^debugger/, looks: true });
+  const other = await newTab('/form?other');
+  const args = async () => { // in the background each time
+    await ui.evaluate(`chrome.tabs.update(${other}, { active: true }).then(() => 1)`);
+    return { tab };
+  };
+  const moments = await stopEverywhere('screenshot', 'blink', { args, acts: /^tabs\.update$/, skip: /^debugger/, looks: true });
   assert.ok(moments.includes('tabs.update'), moments.join(', '));
   await sw.evaluate('chrome.debugger.sendCommand = self.realSend, true');
 });

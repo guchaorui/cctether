@@ -1810,6 +1810,7 @@ export function cctetherPageLib() {
       dpr: window.devicePixelRatio || 1,
       vw: vw(), vh: vh(),
       cw: se.clientWidth, ch: se.clientHeight, // without the scrollbars
+      hidden: document.hidden,
       scrollX: window.scrollX, scrollY: window.scrollY,
       docW: Math.max(se.scrollWidth, document.documentElement.clientWidth),
       docH: Math.max(se.scrollHeight, document.documentElement.clientHeight),
@@ -1879,6 +1880,7 @@ export function cctetherPageLib() {
   };
   const sameRect = (a, b) => Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2 && Math.abs(a.w - b.w) <= 2 && Math.abs(a.h - b.h) <= 2;
 
+  /** As big as the window, or nearly so? */
   const pageWide = (r) => r.w * r.h >= vw() * vh() * 0.9;
 
   /**

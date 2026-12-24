@@ -162,12 +162,12 @@ const isActive = (tab) => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.act
 /** Whether cctether is attached to a tab (not the test, see pageOf). */
 const attached = (tab) => spy(`attached.has(${tab})`);
 /** The test's own connection to a page, beside cctether's. */
-async function pageOf(tab) {
+async function pageOf(tab, { still = false } = {}) {
   const { url, active } = await ui.evaluate(`chrome.tabs.get(${tab})`);
   const { targetInfos } = await browser.cdp.send('Target.getTargets');
   const page = await browser.cdp.attach(targetInfos.find((t) => t.type === 'page' && t.url === url).targetId);
-  // Without this Chrome draws nothing in the background, and drawn() would wait for ever.
-  if (!active) await page.send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 400, maxHeight: 400 });
+  // Without this Chrome draws nothing in the background, and drawn() would wait for ever. (still: no drawn())
+  if (!active && !still) await page.send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 400, maxHeight: 400 });
   return page;
 }
 
@@ -533,12 +533,16 @@ test('a tab in the background: a very flat element too is drawn at once, without
   const tab = await newTab('/blocks', { active: false });
   await ok('find', { tab, selector: '#a' });
   await spy('calls = []');
-  const { image, text } = await ok('screenshot', { tab, selector: '#flat', format: 'png' });
-  assert.deepEqual(pngSize(image.data), [1520, 20]);
-  assert.ok((await pixels(image.data, [[5, 10], [1500, 10]])).every((p) => like(p, [0, 255, 255])));
-  assert.ok(!(await spy('calls')).includes('tabs.update'));
-  assert.equal(await isActive(tab), false);
-  assert.doesNotMatch(text, /to the front/);
+  const page = await pageOf(tab, { still: true });
+  for (let i = 0; i < 6; i++) { // (each time something new to draw)
+    await page.evaluate(`document.querySelector('#flat').style.background = 'rgb(${i * 40}, 0, 90)'`);
+    const { image, text } = await ok('screenshot', { tab, selector: '#flat', format: 'png' });
+    assert.deepEqual(pngSize(image.data), [1520, 20]);
+    assert.ok((await pixels(image.data, [[5, 10], [1500, 10]])).every((p) => like(p, [i * 40, 0, 90])));
+    assert.ok(!(await spy('calls')).includes('tabs.update'), `picture ${i + 1}`);
+    assert.equal(await isActive(tab), false);
+    assert.doesNotMatch(text, /to the front/);
+  }
   // Chrome draws nothing until the tab is in front: that is done after a while, once, and said.
   await sw.evaluate('Object.assign(self.spy, { deaf: true, calls: [], pictures: [] }), true');
   await shorterWaits('(ms) => (ms === 8000 ? 300 : ms)');
@@ -546,7 +550,7 @@ test('a tab in the background: a very flat element too is drawn at once, without
   assert.match(r.text, / Chrome drew nothing for the tab in the background, so cctether brought it to the front\.$/);
   assert.equal(await isActive(tab), true);
   assert.equal(await spy('pictures.length'), 1, 'asked for once');
-  await looksRight(tab, await pageOf(tab), 'in front now');
+  await looksRight(tab, page, 'in front now');
   await closeTabs(tab, front);
 });
 
