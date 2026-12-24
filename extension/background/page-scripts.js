@@ -1623,7 +1623,7 @@ export function cctetherPageLib() {
 
   /**
    * Scroll the element into view and pick the point a user would click. late: the part of the
-   * page it is in was not drawn before, so it can still move (see bringIn in tools/input.js).
+   * page it is in was not drawn before, so it can still move (see bringIn in tools/page.js).
    */
   function point(o) {
     const el = resolve(o);
@@ -1749,6 +1749,7 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const d = el.ownerDocument;
     if (!plainDoc(d)) return transformedError(el);
+    const late = notLaidOut(el).out.has(el); // as in point()
     if (!fullyVisible(el)) {
       const v = d === document ? viewport() : docClip(d);
       const r0 = el.getBoundingClientRect();
@@ -1770,7 +1771,7 @@ export function cctetherPageLib() {
       cut = m.left > r.left + 0.5 || m.top > r.top + 0.5 || m.right < r.right - 0.5 || m.bottom < r.bottom - 0.5;
       r = { left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top };
     }
-    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut };
+    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, ...(late && { late, ref: ref(el), doc: docToken }) };
   }
 
   function metrics(o) {

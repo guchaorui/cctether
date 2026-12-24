@@ -606,6 +606,31 @@ test('right after undrawn parts were read, what is in them is not taken for hidd
   await close(tab);
 });
 
+test('screenshot and scroll get the thing they were told in a part that is drawn only when it is scrolled in', async () => {
+  const colors = ['rgb(200,0,0)', 'rgb(0,150,0)', 'rgb(0,0,200)'];
+  const parts = Array.from({ length: 40 }, (_, i) => `<section><h2>Part ${i}</h2><div id="box${i}"><p>Words</p></div><button id="b${i}" style="background: ${colors[i % 3]}">Open ${i}</button></section>`).join('');
+  // Without scroll anchoring all that grows above it pushes it away.
+  const url = page(`<style>html { overflow-anchor: none } section { content-visibility: auto; contain-intrinsic-size: auto 60px } section div { height: 300px; overflow: auto } p { height: 900px }
+    button { border: 0; width: 200px; height: 60px; color: transparent }</style>${parts}`);
+  for (const n of [20, 25, 35]) {
+    const tab = await open(url);
+    const shot = await call('screenshot', { tab, selector: `#b${n}`, format: 'png' });
+    assert.ok(shot.ok, shot.message);
+    const image = shot.r.content.find((c) => c.type === 'image');
+    const middle = content(await inPage(tab, `(async () => {
+      const b = await createImageBitmap(await (await fetch('data:image/png;base64,${image.data}')).blob());
+      const g = new OffscreenCanvas(b.width, b.height).getContext('2d');
+      g.drawImage(b, 0, 0);
+      return [0.05, 0.5, 0.95].map((y) => 'rgb(' + [...g.getImageData(b.width / 2, Math.floor(b.height * y), 1, 1).data].slice(0, 3) + ')');
+    })()`));
+    assert.deepEqual(JSON.parse(middle), Array(3).fill(colors[n % 3]), `button ${n}`);
+    await close(tab);
+  }
+  const tab = await open(url);
+  assert.match(await ok('scroll', { tab, selector: '#box25', direction: 'down', amount: 100 }), /^Scrolled down inside div#box25: its scroll position is now top=100,/);
+  await close(tab);
+});
+
 // ---- finding by text ---------------------------------------------------------------------------
 
 test('text in a long block is found; text spread over a long section still is not', async () => {

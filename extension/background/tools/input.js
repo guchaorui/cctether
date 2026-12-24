@@ -6,7 +6,7 @@ import { q, untrusted, sleep } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint } from '../debugger.js';
 import { tabSummary, isMac } from './browser.js';
-import { shotPoint, whilePainting } from './page.js';
+import { bringIn, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
 const bad = (m) => new ToolError('bad_args', m);
@@ -45,26 +45,6 @@ async function pointArg(s, tabId, args) {
   if (args.screenshot == null) return { x: args.x, y: args.y, from: '' };
   const p = await shotPoint(s, tabId, args.screenshot, args.x, args.y);
   return { x: p.x, y: p.y, from: ` (point (${r0(args.x)}, ${r0(args.y)}) of screenshot ${args.screenshot}${p.note})` };
-}
-
-/**
- * Scroll an element ({ ref } or { selector, text }) into view with the library's `point` or
- * `scrollTo`, which say where it is then. Chrome may have put off drawing what was far off screen
- * (content-visibility: auto). It and what is around it get their real size only with the next
- * frame, and that can push it away: look again until it stays where it is.
- */
-async function bringIn(s, tabId, fn, target) {
-  let p = await s.lib(fn, [target]);
-  if (!p.late) return p;
-  return whilePainting(s, tabId, async () => {
-    for (let i = 0; i < 10; i++) {
-      const was = p;
-      await sleep(50);
-      p = await s.lib(fn, [{ ref: was.ref, doc: was.doc }]);
-      if (!p.late && Math.abs(p.x - was.x) <= 1 && Math.abs(p.y - was.y) <= 1) break;
-    }
-    return p;
-  });
 }
 
 /** Resolve ref / selector / text / (x, y) to a viewport point. */
@@ -737,7 +717,7 @@ export async function scroll({ tab, s }, args) {
   let x;
   let y;
   if (hasEl) {
-    const p = await s.lib('point', [{ ref: args.ref, selector: args.selector, text: args.text }]);
+    const p = await bringIn(s, tab.id, 'point', { ref: args.ref, selector: args.selector, text: args.text });
     ({ x, y } = p);
   } else if (args.x != null || args.y != null || args.screenshot != null) {
     ({ x, y } = await pointArg(s, tab.id, args));

@@ -401,7 +401,7 @@ export async function screenshot({ tab, s }, args) {
   let cut = '';
   let m;
   if (args.ref != null || args.selector != null) {
-    const r = await s.lib('elementRect', [{ ref: args.ref, selector: args.selector }]);
+    const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });
     m = await s.lib('metrics', [{ shot: true }]);
     const x = Math.max(0, r.x + m.scrollX);
     const y = Math.max(0, r.y + m.scrollY);
@@ -858,6 +858,26 @@ export async function whilePainting(s, tabId, fn) {
     if (hidden) s.painting--;
     stopScreencastIfUnused(s);
   }
+}
+
+/**
+ * Scroll an element ({ ref } or { selector, text }) into view with the library's `point`, `scrollTo`
+ * or `elementRect`, which say where it is then. Chrome may have put off drawing what was far off
+ * screen (content-visibility: auto). It and what is around it get their real size only with the
+ * next frame, and that can push it away: look again until it stays where it is.
+ */
+export async function bringIn(s, tabId, fn, target) {
+  let p = await s.lib(fn, [target]);
+  if (!p.late) return p;
+  return whilePainting(s, tabId, async () => {
+    for (let i = 0; i < 10; i++) {
+      const was = p;
+      await sleep(50);
+      p = await s.lib(fn, [{ ref: was.ref, doc: was.doc }]);
+      if (!p.late && Math.abs(p.x - was.x) <= 1 && Math.abs(p.y - was.y) <= 1) break;
+    }
+    return p;
+  });
 }
 
 // ---- set_color_scheme --------------------------------------------------------------------------
