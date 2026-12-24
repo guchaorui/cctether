@@ -569,6 +569,17 @@ test('systemdBringsBack: asks only about a unit that serves this folder, and nev
     systemctl(`echo ${state}\n${state === 'active' ? '' : 'exit 3'}`);
     assert.equal(await systemdBringsBack(dir, env), expected, state);
   }
+  // A change made with `systemctl --user edit` can give it other settings.
+  systemctl('echo active');
+  const edits = join(units, 'cctether.service.d');
+  mkdirSync(edits);
+  writeFileSync(join(edits, 'override.conf'), '[Service]\nEnvironment=CCTETHER_HOME=/other\n');
+  assert.equal(await systemdBringsBack(dir, env), false, 'an edit names another folder');
+  unit('/other');
+  writeFileSync(join(edits, 'override.conf'), `[Service]\nEnvironment=CCTETHER_HOME=${dir}\n`);
+  assert.equal(await systemdBringsBack(dir, env), true, 'an edit names this folder');
+  rmSync(edits, { recursive: true });
+  unit(dir);
   await systemdBringsBack(dir, { ...env, XDG_RUNTIME_DIR: '/run/other' });
   // A client that passes on only a few variables: systemd is where it usually is.
   const asked = readFileSync(calls, 'utf8').trim().split('\n');

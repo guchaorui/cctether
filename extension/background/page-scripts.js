@@ -2461,7 +2461,6 @@ export function cctetherPageLib() {
   let sizeKeptFor = 0;
   function keepSize(on) {
     clearTimeout(sizeKeptFor);
-    keepBars(on);
     const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
     if (on) {
       const se = document.scrollingElement || document.documentElement;
@@ -2474,40 +2473,45 @@ export function cctetherPageLib() {
       sizeKeptFor = setTimeout(keepSize, 30_000, false); // (longer than a picture may take: PICTURE_MS)
     }
     document.adoptedStyleSheets = others;
+    if (on) noteBars();
   }
 
   /**
    * There are no scrollbars while Chrome takes such a picture, and those that take up room in a box
    * don't come back by themselves if the box was laid out anew meanwhile (with keepSize every one
-   * with position: absolute or fixed is). So a box with one at its side keeps the room for it: then
-   * the picture shows what is in it as the page does, and the bar is there again once that ends. One
-   * with a bar below only is laid out once more afterwards, if that has gone.
+   * with position: absolute or fixed is). keepSize notes which boxes have some; barsBack, once the
+   * page has its size again, lays out those anew that have lost one.
    */
-  let barsKept = []; // [element, animation or null]
-  function keepBars(on) {
-    const hold = (el, frame) => {
-      const a = el.animate(frame, 1e6);
-      a.pause();
-      return a;
-    };
-    const before = barsKept;
-    barsKept = [];
-    for (const [, a] of before) a?.cancel();
-    for (const [el, a] of before) {
-      if (a || !el.isConnected || barsOf(el)[1]) continue;
-      const again = hold(el, { paddingBottom: `${(parseFloat(getComputedStyle(el).paddingBottom) || 0) + 1}px` });
-      void el.offsetHeight;
-      again.cancel();
-    }
-    if (!on) return;
+  let hadBars = []; // [element, bars (barsOf), scrollLeft, scrollTop]
+  function noteBars() {
+    hadBars = [];
     const end = performance.now() + 200;
-    const found = []; // (all of them first: holding one changes the styles)
-    for (const el of allInside(document)) {
-      const [side, below] = barsOf(el);
-      if (side || below) found.push([el, side && getComputedStyle(el).scrollbarGutter === 'auto']);
+    for (const el of allInside(document.documentElement)) {
+      const bars = barsOf(el);
+      if (bars.some(Boolean)) hadBars.push([el, bars, el.scrollLeft, el.scrollTop]);
       if (performance.now() > end) break;
     }
-    barsKept = found.map(([el, side]) => [el, side ? hold(el, { scrollbarGutter: ['stable', 'stable'] }) : null]);
+  }
+  async function barsBack() {
+    let lost = hadBars;
+    hadBars = [];
+    // Chrome says that the picture is over a moment before it shows scrollbars again.
+    for (let tries = 0; tries < 20; tries++) {
+      lost = lost.filter(([el, bars]) => el.isConnected && barsOf(el).some((bar, i) => !bar && bars[i]));
+      if (!lost.length) return;
+      if (tries) await new Promise((r) => { setTimeout(r, 25); });
+      for (const [el, , left, top] of lost) {
+        // (Not by its style: the page would see that.)
+        const more = `${(parseFloat(getComputedStyle(el).paddingBottom) || 0) + 1}px`;
+        const a = el.animate({ paddingBottom: [more, more] }, 1e6);
+        a.pause();
+        void el.offsetHeight;
+        a.cancel();
+        void el.offsetHeight;
+        // Without the bar it may have been scrolled by the width of it. (By more: that was someone else.)
+        if (Math.abs(el.scrollLeft - left) <= 20 && Math.abs(el.scrollTop - top) <= 20) el.scrollTo({ left, top, behavior: 'instant' });
+      }
+    }
   }
 
   /** Has el a scrollbar that takes up room, [at its side, below]? (Not the page itself: roomBesideBars.) */
@@ -4444,7 +4448,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

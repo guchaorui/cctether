@@ -3,7 +3,7 @@
 // are reported and skipped, the key is never replaced (that's `cctether rotate`), and a service unit
 // or Claude Code entry that setup didn't write is only replaced when the user says so.
 
-import { mkdirSync, readFileSync, writeFileSync, existsSync, constants as fsc } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, constants as fsc } from 'node:fs';
 import { open, statfs } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -415,8 +415,12 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
   return installed;
 }
 
+/** null: there is no such file. Throws if there is one that can't be read. */
 function readText(path) {
-  try { return readFileSync(path, 'utf8'); } catch { return null; }
+  try { return readFileSync(path, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
 }
 
 /** Did setup write this unit, and for these settings? Only then may it be replaced without asking. */
@@ -436,7 +440,17 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
     out.line(t('service.failed', { detail: e.message }));
     return { ok: false, managed: false };
   }
-  const existing = readText(unitPath);
+  let existing;
+  try { existing = readText(unitPath); } catch (e) {
+    out.line(t('service.unread', { path: unitPath, detail: e.message }));
+    return { ok: false, managed: false };
+  }
+  // Then what is in the unit itself doesn't count, and a restart would be one of the service for the other settings.
+  const elsewhere = sys.editElsewhere(c.dir, env);
+  if (elsewhere) {
+    out.line(t('service.edited', { path: elsewhere, current: c.dir }));
+    return { ok: false, managed: false };
+  }
   const st = await adminRequest(P.socket, { cmd: 'status' });
   const runs = sys.serviceActive(runFn) && !!st?.ok && st.version === c.version && st.pid === sys.serviceMainPid(runFn);
   // One without the sandbox was made below, where the system doesn't allow it. A service that runs
@@ -508,7 +522,7 @@ async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, cust
     out.line(t('claude.same'));
     return true;
   }
-  const old = current.command === undefined ? String(current.raw.url ?? '?') : shellJoin(words);
+  const old = shownEntry(current, !!env.CLAUDECODE);
   // The files of an entry that setup itself made, and nobody changed since.
   const own = sys.setupsOwn(current.raw, wantEnv);
   const gone = sys.checkCommand([current.command ?? null, ...current.args], { cliPath: self.cliPath, version: null })?.gone;
@@ -528,7 +542,8 @@ async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, cust
   }
   const r = await replaceRegistration({ runFn, env, addArgs, old: current.raw, dir });
   if (r.ok) out.line(oldForm ? t('claude.withNode') : own && gone ? t('claude.wasGone', { path: gone }) : t('claude.added'));
-  else if (r.saved) out.line(t('claude.lost', { detail: r.detail, path: r.saved, cmd: `claude mcp add-json -s user cctether "$(cat ${shellJoin([r.saved])})"` }));
+  else if (r.changed) out.line(t('claude.changed'));
+  else if (r.saved) out.line(t(r.other ? 'claude.lostOther' : 'claude.lost', { detail: r.detail, path: r.saved, cmd: `claude mcp add-json -s user cctether "$(cat ${shellJoin([r.saved])})"` }));
   else out.line(t('claude.notReplaced', { detail: r.detail, old }));
   if (r.signal) process.kill(process.pid, r.signal);
   return r.ok;
@@ -540,11 +555,40 @@ const END_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const firstLine = (r) => (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0];
 
 /**
+ * A registration as setup shows it. An address or arguments that aren't setup's own can hold a password or a
+ * token: what can be one in an address is left out, and what Claude Code would see (inClaude) is only what it starts.
+ */
+function shownEntry({ command, args, env, raw }, inClaude) {
+  if (command === undefined) {
+    let url;
+    try { url = new URL(raw.url); } catch { return '?'; }
+    return `${url.protocol}//${url.host}${inClaude ? (url.pathname === '/' ? '/' : '/…') : `${url.pathname}${url.search || url.hash ? '?…' : ''}`}`;
+  }
+  return inClaude && args.length && !sys.setupsOwn(raw, env) ? `${shellJoin([command])} …` : shellJoin([command, ...args]);
+}
+
+/** Write the old registration to a file of its own in `dir` (it can hold a token) and return its path. */
+function setAside(old, dir) {
+  for (let n = 1; ; n++) {
+    const path = join(dir, `claude-code-entry${n > 1 ? `-${n}` : ''}.json`);
+    try {
+      writeFileSync(path, JSON.stringify(old) + '\n', { mode: 0o600, flag: 'wx' });
+      return path;
+    } catch (e) {
+      if (e.code !== 'EEXIST' || n === 100) throw e; // (one that an earlier setup had to leave there stays)
+    }
+  }
+}
+
+/**
  * Put a new registration in the place of the old one. `claude mcp add` doesn't overwrite, so the old
- * one has to go first; if the new one can't be added then, the old one is put back.
+ * one has to go first; if the new one can't be added then, the old one is put back. Until one of them
+ * is there, a file has the old one: setup can be killed, or the disk be full.
  * @param {object} old  the old registration as it stands in Claude Code's file
- * @returns {Promise<{ ok: boolean, detail?: string, saved?: string, signal?: string }>}  saved: it could
- *   not be put back; this file has it. signal: one that came meanwhile and is still to be obeyed
+ * @returns {Promise<{ ok: boolean, detail?: string, changed?: boolean, saved?: string, other?: boolean, signal?: string }>}
+ *   changed: it is no longer the one that setup looked at, so nothing was done. saved: it could not be put
+ *   back; this file has it. other: because there is another one by now. signal: one that came meanwhile and is
+ *   still to be obeyed
  */
 async function replaceRegistration({ runFn, env, addArgs, old, dir }) {
   // Nothing may end setup between taking away and putting back. (Ctrl-C and a closed terminal also
@@ -552,20 +596,26 @@ async function replaceRegistration({ runFn, env, addArgs, old, dir }) {
   let signal;
   const hold = (s) => { signal ??= s; };
   for (const s of END_SIGNALS) process.on(s, hold);
+  const isOld = () => isDeepStrictEqual(sys.claudeRegistration(env)?.raw, old);
   const replace = async () => {
+    let saved;
+    try { saved = setAside(old, dir); } catch (e) { return { ok: false, detail: e.message }; }
+    const done = (result) => {
+      rmSync(saved, { force: true });
+      return result;
+    };
+    if (!isOld()) return done({ ok: false, changed: true });
     runFn('claude', ['mcp', 'remove', '-s', 'user', 'cctether']);
     const r = runFn('claude', addArgs);
-    if (r.status === 0) return { ok: true };
+    if (r.status === 0) return done({ ok: true });
     const detail = firstLine(r);
     const back = ['mcp', 'add-json', '-s', 'user', 'cctether', JSON.stringify(old)];
     for (let i = 0; i < 3 && !sys.claudeRegistration(env); i++) {
       if (i) await sleep(500); // another Claude Code may have had the file
       runFn('claude', back);
     }
-    if (sys.claudeRegistration(env)) return { ok: false, detail };
-    const saved = join(dir, 'claude-code-entry.json');
-    writeFileSync(saved, JSON.stringify(old) + '\n', { mode: 0o600 });
-    return { ok: false, detail, saved };
+    if (isOld()) return done({ ok: false, detail });
+    return { ok: false, detail, saved, other: !!sys.claudeRegistration(env) };
   };
   try {
     const result = await replace();
@@ -691,8 +741,9 @@ async function portTaken(P, port) {
  * with --no-service, and with --yes it only touches a unit that setup made for these settings.
  */
 async function step4MayHelp({ P, env, runFn, opts }) {
-  const unit = readText(sys.unitFile(env));
-  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir))) return false;
+  let unit;
+  try { unit = readText(sys.unitFile(env)); } catch { return false; }
+  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir)) || sys.editElsewhere(P.dir, env)) return false;
   if (!sys.serviceActive(runFn)) return false;
   return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
 }

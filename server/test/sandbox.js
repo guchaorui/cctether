@@ -130,7 +130,7 @@ export async function sandbox(t, { claude = true, systemd = true, linger = false
       const code = await runSetup({
         dir, version: VERSION, cliPath: CLI, opts: { port, ...opts }, env, platform: 'linux', runFn,
         write: (l) => lines.push(l), interactive: true, showCode: true,
-        ask: async (p) => { prompts.push(p); if (!answers.length) throw new Error(`unexpected question: ${p}`); return answers.shift(); },
+        ask: async (p) => { prompts.push(p); if (!answers.length) throw new Error(`unexpected question: ${p}`); const a = answers.shift(); return typeof a === 'function' ? a() : a; },
         self: { kind: 'installed', binPath, cliPath: CLI, onPath: true },
         ...extra,
       });

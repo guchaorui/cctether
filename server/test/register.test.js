@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { until } from './helpers.js';
@@ -422,6 +422,14 @@ test('an entry is never lost: whatever step of replacing it fails, it is back af
   }
   assert.equal(process.listenerCount('SIGINT'), 0);
 
+  // The file from then is still there: the next one goes beside it.
+  w.set({ ...old, timeout: 6000 });
+  failing.set('add', 9).set('add-json', 9);
+  const second = await w.run({}, ['y']);
+  assert.match(second.out, /saved in \S+claude-code-entry-2\.json/);
+  assert.equal(JSON.parse(readFileSync(join(w.sb.dir, 'claude-code-entry-2.json'), 'utf8')).timeout, 6000);
+  assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dir, 'claude-code-entry.json'), 'utf8')), old);
+
   // The same when setup replaces its own entry without asking.
   failing.clear();
   failing.set('add', 9);
@@ -430,6 +438,81 @@ test('an entry is never lost: whatever step of replacing it fails, it is back af
   const r = await w.run({ yes: true });
   assert.equal(r.code, 1, r.out);
   assert.deepEqual(w.entry(), mine);
+});
+
+test('an entry is only taken away when it is safe in a file, and still the one that setup has asked about', async (t) => {
+  const seen = []; // what the files beside the settings hold when `claude mcp` is called
+  let meanwhile = null;
+  const w = await withPair(t, {
+    claudeFails: ([step]) => {
+      seen.push([step, ...readdirSync(w.sb.dir).filter((f) => /^claude-code-entry/.test(f)).map((f) => JSON.parse(readFileSync(join(w.sb.dir, f), 'utf8')))]);
+      return !!meanwhile?.(step);
+    },
+  });
+  const old = { type: 'stdio', command: 'npx', args: ['cctether', 'mcp'], env: { ...w.own } };
+  const other = { type: 'http', url: 'https://other.example/mcp' };
+  const left = () => readdirSync(w.sb.dir).filter((f) => /^claude-code-entry/.test(f));
+  w.set(old);
+  const r = await w.run({}, ['y']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(seen, [['remove', old], ['add', old]]);
+  assert.deepEqual(left(), []);
+
+  // Something else changes it while setup asks.
+  w.set(old);
+  seen.length = 0;
+  const changed = await w.run({}, [() => { w.set(other); return 'y'; }]);
+  assert.equal(changed.code, 1, changed.out);
+  assert.match(changed.out, /! The “cctether” server in Claude Code was changed while setup was running, so setup left it alone\./);
+  assert.deepEqual([w.entry(), seen, left()], [other, [], []]);
+
+  // Or puts one there while setup has it away.
+  w.set(old);
+  meanwhile = (step) => { if (step !== 'add') return false; w.set(other); return true; };
+  const both = await w.run({}, ['y']);
+  assert.equal(both.code, 1, both.out);
+  assert.match(both.out, /something else has added another one meanwhile\. The one from before is saved in \S+claude-code-entry\.json/);
+  assert.deepEqual([w.entry(), JSON.parse(readFileSync(join(w.sb.dir, 'claude-code-entry.json'), 'utf8'))], [other, old]);
+  meanwhile = null;
+});
+
+test('no file can be written for the old entry: then it stays', async (t) => {
+  const w = await withPair(t);
+  const old = { type: 'stdio', command: 'npx', args: ['cctether', 'mcp'], env: { ...w.own } };
+  w.set(old);
+  // (A folder that can't be written to would stop setup before.)
+  mkdirSync(w.sb.dir);
+  for (let n = 1; n <= 100; n++) writeFileSync(join(w.sb.dir, `claude-code-entry${n > 1 ? `-${n}` : ''}.json`), 'kept');
+  const r = await w.run({}, ['y']);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ Claude Code didn’t take the new “cctether” server: EEXIST/);
+  assert.deepEqual(w.entry(), old);
+  assert.ok(!w.sb.calls.some((c) => /mcp remove/.test(c)), w.sb.calls.join('\n'));
+});
+
+test('an entry that isn’t setup’s is shown without what may be a password, and to Claude Code only what it starts', async (t) => {
+  const w = await withPair(t);
+  const out = async (entry, inClaude) => {
+    w.set(entry);
+    if (inClaude) w.sb.env.CLAUDECODE = '1'; else delete w.sb.env.CLAUDECODE;
+    const r = await w.run({ yes: true });
+    assert.match(r.out, /Claude Code (already )?has a different “cctether” server/);
+    assert.deepEqual(w.entry(), entry);
+    return r.out;
+  };
+  const url = { type: 'http', url: 'https://me:hunter2@mcp.example/s/path-token/mcp?key=query-token#frag-token' };
+  const mine = await out(url, false);
+  assert.match(mine, /^ +https:\/\/mcp\.example\/s\/path-token\/mcp\?…$/m);
+  assert.doesNotMatch(mine, /hunter2|query-token|frag-token/);
+  const claudes = await out(url, true);
+  assert.match(claudes, /^ +https:\/\/mcp\.example\/…$/m);
+  assert.doesNotMatch(claudes, /-token|hunter2/);
+  const args = { type: 'stdio', command: process.execPath, args: ['/x/wrapper.js', '--token', 'arg-token'], env: {} };
+  assert.match(await out(args, false), /\/x\/wrapper\.js --token arg-token/);
+  const hidden = await out(args, true);
+  assert.ok(hidden.includes(`    ${process.execPath} …\n`), hidden);
+  assert.doesNotMatch(hidden, /arg-token/);
+  delete w.sb.env.CLAUDECODE;
 });
 
 test('Ctrl-C, or a terminal that is closed, while an entry is replaced: it ends setup, but only when the entry is safe', async (t) => {
@@ -566,6 +649,53 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   assert.doesNotMatch((await sb.check()).out, /background service starts/);
   broke(`Environment=CCTETHER_HOME=${sb.dir}`);
   assert.match((await sb.check()).out, /background service starts/);
+  // Also if it is `systemctl --user edit` that says so: here it takes the unit away from these settings, here it gives it to them.
+  writeFileSync(edited, '[Service]\nEnvironment=CCTETHER_HOME=/other/settings\n');
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
+  broke('Environment=CCTETHER_HOME=/other/settings');
+  writeFileSync(edited, `[Service]\nEnvironment=\nEnvironment=CCTETHER_HOME=${sb.dir}\n`);
+  assert.match((await sb.check()).out, /background service starts/);
+});
+
+test('a service that uses other settings by a change of the user’s is left alone, and so is a unit that can’t be read', async (t) => {
+  const sb = await sandbox(t, { linger: true });
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  const edited = join(`${sb.unitPath}.d`, 'override.conf');
+  mkdirSync(dirname(edited));
+  const was = readFileSync(sb.unitPath, 'utf8');
+  const started = () => sb.calls.filter((c) => / (start|restart|enable) cctether$/.test(c)).length;
+  const before = started();
+  const old = was.replace(CLI, '/gone/cctether.js'); // setup's own, so that it would write it anew
+  for (const [opts, change] of [[{ yes: true }, 'Environment=CCTETHER_HOME=/other/settings'], [{ yes: true }, 'Environment=CCTETHER_HOME=%t/x'], [{ yes: true }, 'Environment=']]) {
+    writeFileSync(sb.unitPath, old);
+    writeFileSync(join(`${sb.unitPath}.d`, '10-first.conf'), '[Service]\nNice=5\n');
+    writeFileSync(edited, `[Service]\n${change}\n`);
+    const r = await sb.setup({ mode: 'ssh', ...opts });
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes(`✗ The background service was left alone: by ${edited} it doesn’t use the settings in ${sb.dir}`), r.out);
+    assert.equal(readFileSync(sb.unitPath, 'utf8'), old);
+  }
+  // The port is not taken for one that step 4 will put right.
+  await adminRequest(sb.P.socket, { cmd: 'status' }).then((s) => assert.ok(s.ok));
+  rmSync(sb.P.socket);
+  const stuck = await sb.setup({ yes: true, mode: 'ssh' });
+  assert.equal(stuck.code, 1, stuck.out);
+  assert.equal(started(), before);
+  // A change that names the same settings, or none, is no reason.
+  for (const change of [`Environment=CCTETHER_HOME=${sb.dir}`, 'Nice=5']) {
+    writeFileSync(edited, `[Service]\n${change}\n`);
+    const r = await sb.setup({ yes: true, mode: 'ssh' });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(readFileSync(sb.unitPath, 'utf8'), was);
+  }
+
+  if (process.getuid?.() === 0) return; // root can read everything
+  writeFileSync(sb.unitPath, '[Service]\nExecStart=/my/own\n');
+  chmodSync(sb.unitPath, 0o200);
+  const r = await sb.setup({ yes: true, mode: 'ssh' }).finally(() => chmodSync(sb.unitPath, 0o600));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ There is a \S+cctether\.service, but it can’t be read \(EACCES[^\n]*\)\. setup left it alone\./);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), '[Service]\nExecStart=/my/own\n');
 });
 
 test('check knows a unit that names no folder, like the one in deploy/, for the default one', async (t) => {
@@ -674,6 +804,7 @@ test('checkCommand, setupsOwn and setupCommand: when in doubt, nothing is said a
   assert.deepEqual(e('/a/cctether', ['mcp']), { node: undefined, cctether: '/a/cctether' });
   assert.deepEqual(e('/a/node', ['/b/cctether.js', 'mcp']), { node: '/a/node', cctether: '/b/cctether.js' });
   for (const no of [
+    e('/a/cctether.js', ['mcp']),
     e('cctether', ['mcp']), e('/a/cctether', []), e('/a/cctether', ['daemon']), e('/a/bun', ['/a/cctether', 'mcp']), e('/a/node', ['--inspect', '/a/cctether', 'mcp']),
     e('/a/node', ['/a/node', '/a/cctether', 'mcp']), e('/a/node', ['mcp']), e('/a/cctether', ['mcp'], { A: '1' }), e('/a/cctether', ['mcp'], {}, { timeout: 1 }), e('/a/cctether', ['mcp'], {}, { type: 'sse' }),
     e(undefined, ['mcp']), e('/a/cctether', 'mcp'),

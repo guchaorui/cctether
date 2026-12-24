@@ -29,7 +29,7 @@ import { createMcpSession, lineSplitter, MAX_LINE } from './mcp.js';
 import { createListWatch, completeList, NOTE_GRACE_MS } from './listwatch.js';
 import { MAX_FROM_EXTENSION } from './protocol.js';
 import { retryAdvice } from './retry.js';
-import { UNIT_NAME, unitFile, unitServes } from './system.js';
+import { UNIT_NAME, unitServes, unitText } from './system.js';
 
 const LOG_MAX = 1024 * 1024;
 const CHECK_TIMEOUT_MS = 5000;
@@ -89,7 +89,7 @@ const COMING = new Set(['active', 'activating', 'deactivating', 'reloading']);
 /** Will systemd bring back the service that uses this configuration folder? Asked only if it has one. */
 export async function systemdBringsBack(dir, env = process.env) {
   let unit;
-  try { unit = readFileSync(unitFile(env), 'utf8'); } catch { return false; }
+  try { unit = unitText(env); } catch { return false; }
   if (!unitServes(unit, dir, env)) return false;
   // Without this variable systemctl can't reach the user's systemd, and some MCP clients pass on only a few.
   const withRuntimeDir = { XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`, ...env };

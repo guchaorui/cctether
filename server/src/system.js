@@ -301,6 +301,7 @@ export function setupsOwn(raw, ownEnv) {
   if (!words.every((w) => typeof w === 'string') || words.pop() !== 'mcp' || !words.every((w) => isAbsolute(w))) return null;
   const [cctether, node] = words.reverse();
   if (words.length > 2 || !cctether || !isCctether(cctether) || (node && basename(node) !== 'node')) return null;
+  if (!node && basename(cctether) !== 'cctether') return null; // (its .js alone is nothing that setup registers)
   return { node, cctether };
 }
 
@@ -433,6 +434,35 @@ export function unitCommand(text, env = process.env) {
 }
 
 /**
+ * The changes made to the unit with `systemctl --user edit`: files next to it that systemd reads after it, by
+ * name. What they set counts more, and an empty value takes back what came before.
+ * @returns {{ path: string, text: string }[]}
+ */
+function unitEdits(env) {
+  const folder = `${unitFile(env)}.d`;
+  let names;
+  try { names = readdirSync(folder).filter((f) => f.endsWith('.conf')).sort(); } catch { return []; }
+  return names.map((f) => join(folder, f)).flatMap((path) => {
+    try { return [{ path, text: readFileSync(path, 'utf8') }]; } catch { return []; }
+  });
+}
+
+/** The unit file with those changes, for unitServes and unitConfigDir. Throws if there is none, or it can't be read. */
+export function unitText(env = process.env) {
+  return [readFileSync(unitFile(env), 'utf8'), ...unitEdits(env).map((e) => e.text)].join('\n');
+}
+
+/** The file with such a change by which the service would use other settings than those in `dir`, whatever the unit itself says; or null. */
+export function editElsewhere(dir, env = process.env) {
+  const edits = unitEdits(env);
+  if (!edits.length) return null;
+  const texts = [`Environment=${sdQuote(`CCTETHER_HOME=${dir}`)}`, ...edits.map((e) => e.text)];
+  const own = (n) => resolve(unitConfigDir(texts.slice(0, n + 1).join('\n'), env) ?? defaultDir(env)) === resolve(dir);
+  if (own(edits.length)) return null;
+  return edits[edits.findLastIndex((_, i) => own(i) && !own(i + 1))].path;
+}
+
+/**
  * The service unit that uses the settings in `dir`, or null.
  * @returns {{ path: string, ours: boolean, command: (string|null)[] } | null}  path: the file with its
  *   command; ours: that is written by setup
@@ -441,16 +471,12 @@ export function readUnit(dir, env = process.env) {
   const path = unitFile(env);
   let text;
   try { text = readFileSync(path, 'utf8'); } catch { return null; }
-  if (!unitServes(text, dir, env)) return null;
+  if (!unitServes(unitText(env), dir, env)) return null;
   const unit = { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
-  // Changes made with `systemctl --user edit` are in files next to it, and the last ExecStart counts.
-  try {
-    for (const f of readdirSync(`${path}.d`).sort()) {
-      const changes = join(`${path}.d`, f);
-      const command = f.endsWith('.conf') ? unitCommand(readFileSync(changes, 'utf8'), env) : [];
-      if (command.length) Object.assign(unit, { path: changes, ours: false, command });
-    }
-  } catch {}
+  for (const edit of unitEdits(env)) { // (the last ExecStart counts)
+    const command = unitCommand(edit.text, env);
+    if (command.length) Object.assign(unit, { path: edit.path, ours: false, command });
+  }
   return unit;
 }
 
@@ -463,13 +489,16 @@ export function unitConfigDir(text, env = process.env) {
   return set.findLast((w) => w?.startsWith(name))?.slice(name.length) || null; // (set to nothing is as not set)
 }
 
+/** The settings that a service has whose unit names none. */
+const defaultDir = (env) => configDir({ XDG_CONFIG_HOME: env.XDG_CONFIG_HOME });
+
 /**
  * Does the service of this unit file use the settings in `dir`? If it names no folder, it has the
  * default one of its systemd. That reads the units in unitFile(env) only if it has the same
  * XDG_CONFIG_HOME, and passes it on.
  */
 export const unitServes = (text, dir, env = process.env) => (
-  resolve(unitConfigDir(text, env) ?? configDir({ XDG_CONFIG_HOME: env.XDG_CONFIG_HOME })) === resolve(dir));
+  resolve(unitConfigDir(text, env) ?? defaultDir(env)) === resolve(dir));
 
 /**
  * The service unit. `sandbox` adds systemd's file-system protection: everything read-only except

@@ -572,6 +572,7 @@ function takePicture(ctx, params, timeoutMs) {
     ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
     if (gone || resized) await fitTab(s, tabId, Date.now() + 10_000);
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
+    if (kept) await s.lib('barsBack', [], { timeoutMs: 2000, retry: false });
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
 }
