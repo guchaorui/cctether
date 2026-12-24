@@ -33,17 +33,27 @@ async function main() {
     if (keys.has('status')) await refreshTab();
     render();
   });
+  // The page may still be loading, or Claude opens another one in the tab.
+  chrome.tabs.onUpdated.addListener(async (id) => {
+    await shown;
+    if (id !== tab?.id) return;
+    await refreshTab();
+    render();
+  });
   await shown;
   setInterval(tick, 500);
 }
 
 async function firstRender() {
   state = await loadState();
-  await Promise.all([refreshTab(), readZoom()]);
+  const asked = refreshTab();
+  // Not for ever: without a picture there is no Pause either.
+  await Promise.all([Promise.race([asked, new Promise((r) => { setTimeout(r, 1000); })]), readZoom()]);
   // Asking about the tab has started the service worker if it wasn't running (the browser has just
   // been opened): only now is there a status.
   state = await loadState();
   render();
+  if (!tabInfo) asked.then(render);
 }
 
 async function readZoom() {
@@ -51,15 +61,15 @@ async function readZoom() {
 }
 
 async function refreshTab() {
+  let now = null;
   try {
-    tab = forcedTabId
+    now = forcedTabId
       ? await chrome.tabs.get(forcedTabId)
       : (await chrome.tabs.query({ active: true, currentWindow: true }))[0] ?? null;
-  } catch {
-    tab = null;
-  }
-  if (!tab || !state?.pairing) { tabInfo = null; return; }
-  const r = await send(MSG.tabInfo, { tabId: tab.id });
+  } catch { /* it is gone */ }
+  if (!tabInfo) tab = now; // else both together, below: the address and what is allowed on it
+  const r = now && state.pairing ? await send(MSG.tabInfo, { tabId: now.id }) : {};
+  tab = now;
   tabInfo = r.ok ? { shared: !!r.shared, restricted: !!r.restricted } : null;
 }
 
@@ -183,6 +193,7 @@ function renderTab(t) {
   const shared = !!tabInfo?.shared && !restricted;
   const host = hostOf(tab.url);
   const title = tab.title || host || t('tabs.untitled');
+  const file = tab.url?.startsWith('file:') && pathOf(tab.url);
 
   const button = restricted
     ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: true }, t('tabs.share'))
@@ -197,7 +208,7 @@ function renderTab(t) {
       h('div', { class: 'tab-sub' },
         shared
           ? h('span', { class: 'shared-flag' }, icon('check', { size: 12 }), t('tabs.shared'))
-          : h('span', { class: 'tab-host', title: tab.url ?? '' }, host || tab.url || ''),
+          : h('span', { class: 'tab-host', title: tab.url ?? '' }, file || host || tab.url || ''),
       ),
     ),
     button,
@@ -243,6 +254,15 @@ function hostOf(url) {
   try {
     const u = new URL(url);
     return u.protocol === 'http:' || u.protocol === 'https:' ? u.host.replace(/^www\./, '') : (u.protocol === 'file:' ? 'file' : u.protocol.replace(':', '') + '://' + u.host);
+  } catch {
+    return '';
+  }
+}
+
+/** "/home/me/report.html" for the address of a local file. */
+function pathOf(url) {
+  try {
+    return decodeURIComponent(new URL(url).pathname).replace(/^\/(?=[A-Za-z]:)/, '');
   } catch {
     return '';
   }
