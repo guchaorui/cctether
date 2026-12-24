@@ -157,7 +157,7 @@ export async function runSetup(c) {
     // Before anything is saved or asked: a service that runs well stays as it is.
     const before = loadConfig(c.dir);
     const wantedPort = opts.port ?? before?.port ?? DEFAULT_PORT;
-    if (await portTaken(P, wantedPort) && !(await unitMayHavePort({ P, env, runFn }))) {
+    if (await portTaken(P, wantedPort) && !(await step4MayHelp({ P, env, runFn, opts }))) {
       out.line(await portTakenText(t, { P, cfg: before, port: wantedPort, env, runFn, how: setupHow }));
       return 1;
     }
@@ -415,6 +415,13 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
   return installed;
 }
 
+function readText(path) {
+  try { return readFileSync(path, 'utf8'); } catch { return null; }
+}
+
+/** Did setup write this unit, and for these settings? Only then may it be replaced without asking. */
+const madeBySetup = (unit, dir) => unit.startsWith(sys.UNIT_HEADER) && (sys.unitConfigDir(unit) ?? dir) === dir;
+
 /**
  * Write and start the systemd user service. Returns { ok, managed }: managed means systemd now runs
  * this cctether; ok is false when something failed (a kept unit isn't a failure).
@@ -429,19 +436,14 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
     out.line(t('service.failed', { detail: e.message }));
     return { ok: false, managed: false };
   }
-  let existing = null;
-  try { existing = readFileSync(unitPath, 'utf8'); } catch {}
+  const existing = readText(unitPath);
   const changed = existing !== content;
-  if (existing !== null && changed) {
-    // Replace without asking only a unit setup wrote for this same settings folder.
-    const ours = existing.startsWith(sys.UNIT_HEADER);
-    const otherDir = ours ? sys.unitConfigDir(existing) : null;
-    if (!ours || (otherDir !== null && otherDir !== c.dir)) {
-      const question = ours ? t('service.otherDir', { path: unitPath, dir: otherDir, current: c.dir }) : t('service.overwrite', { path: unitPath });
-      if (!(await yn(question, false))) {
-        out.line(t('service.kept', { path: unitPath }));
-        return { ok: true, managed: false };
-      }
+  if (existing !== null && changed && !madeBySetup(existing, c.dir)) {
+    const question = existing.startsWith(sys.UNIT_HEADER)
+      ? t('service.otherDir', { path: unitPath, dir: sys.unitConfigDir(existing), current: c.dir }) : t('service.overwrite', { path: unitPath });
+    if (!(await yn(question, false))) {
+      out.line(t('service.kept', { path: unitPath }));
+      return { ok: true, managed: false };
     }
   }
   if (changed) {
@@ -682,10 +684,13 @@ async function portTaken(P, port) {
 }
 
 /**
- * Is it perhaps systemd's service that has the port? Then step 4 can help: it restarts one that
- * doesn't answer, and can replace one with the settings of another folder.
+ * Is it perhaps systemd's service that has the port, and will step 4 do something about that? It
+ * restarts one that doesn't answer, and can replace one with the settings of another folder. But not
+ * with --no-service, and with --yes it only touches a unit that setup made for these settings.
  */
-async function unitMayHavePort({ P, env, runFn }) {
+async function step4MayHelp({ P, env, runFn, opts }) {
+  const unit = readText(sys.unitFile(env));
+  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir))) return false;
   if (!sys.serviceActive(runFn)) return false;
   return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
 }

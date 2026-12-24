@@ -3,10 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sandbox, freePort } from './sandbox.js';
-import { sleep, EXT_ID } from './helpers.js';
+import { sleep, until, EXT_ID } from './helpers.js';
 import { Gateway } from '../src/gateway.js';
 import { WS_PATH, loadConfig } from '../src/config.js';
 import { adminRequest } from '../src/control.js';
@@ -97,10 +97,59 @@ test('setup says so when the port turns out to be taken only at the start', asyn
   await sleep(300);
   await hold(t, sb.port);
   assert.ok(sb.active);
-  const r = await sb.setup({ yes: true, mode: 'ssh', service: false });
+  const r = await sb.setup({ mode: 'ssh' }, ['n']); // no to the background service
   assert.equal(r.code, 1);
   assert.match(r.out, TAKEN(sb.port));
   assert.doesNotMatch(r.out, /To see why, run/);
+});
+
+test('setup stops at once if systemd’s service has the port and it won’t do anything about that', async (t) => {
+  const sb = await sandbox(t);
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh', claudeMd: false })).code, 0);
+  const own = readFileSync(sb.unitPath, 'utf8');
+  const before = (await adminRequest(sb.P.socket, { cmd: 'status' })).pid;
+  t.after(() => { try { process.kill(before); } catch {} });
+  const other = join(sb.root, 'other');
+  const as = { dir: other, env: { ...sb.env, CCTETHER_HOME: other } };
+  const nothingDone = async (r, name) => {
+    assert.equal(r.code, 1, `${name}\n${r.out}`);
+    assert.doesNotMatch(r.out, /How will your browser reach/, name);
+    assert.deepEqual(r.prompts, [], name);
+  };
+
+  // It has the settings of another folder. --yes doesn't replace it, and --no-service never does.
+  for (const [name, opts] of [['--yes', { yes: true, mode: 'ssh' }], ['--no-service', { service: false }]]) {
+    const claude = sb.readClaude();
+    const r = await sb.setup(opts, [], as);
+    await nothingDone(r, name);
+    assert.match(r.out, TAKEN(sb.port), name);
+    assert.ok(!existsSync(other), `${name}: no settings were made`);
+    assert.deepEqual(sb.readClaude(), claude, name);
+  }
+
+  // It has these settings, but its control socket was deleted: the advice is to restart it.
+  unlinkSync(sb.P.socket);
+  const config = readFileSync(sb.P.config, 'utf8');
+  for (const [name, unit, opts] of [
+    ['--no-service', own, { yes: true, mode: 'https', url: 'wss://new.example', service: false }],
+    ['a unit the user wrote, --yes', own.slice(own.indexOf('[Unit]')), { yes: true, mode: 'https', url: 'wss://new.example' }],
+  ]) {
+    writeFileSync(sb.unitPath, unit);
+    const r = await sb.setup(opts);
+    await nothingDone(r, name);
+    assert.match(r.out, /doesn’t answer commands[^\n]*Restart it:\n\s+systemctl --user restart cctether\n/, name);
+    assert.equal(readFileSync(sb.P.config, 'utf8'), config, name);
+  }
+
+  // Asked, the user can have it replaced: setup goes on to that question.
+  const asked = await sb.setup({ mode: 'ssh', mcp: false }, ['', 'n'], as);
+  assert.match(asked.prompts[1], /Replace it\?/);
+  // And its own unit is what setup puts right by itself.
+  writeFileSync(sb.unitPath, own);
+  process.kill(before);
+  await until(async () => !(await isListening(sb.port)));
+  const mended = await sb.setup({ yes: true });
+  assert.equal(mended.code, 0, mended.out);
 });
 
 test('an address with a port of its own: the SSH line has it, and check says when it fits', async (t) => {
