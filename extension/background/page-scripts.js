@@ -1941,11 +1941,19 @@ export function cctetherPageLib() {
           seen.push(!hit || composedContains(el.deref(), hit));
           if (hit && seen.at(-1)) parts.add(hit);
         }
+        // The grid of a big one is coarse, and can miss a small button in it.
+        for (const inner of step > 8 ? el.deref().querySelectorAll('*') : []) {
+          if (!looking) break;
+          const c = inner.getBoundingClientRect();
+          const hit = c.width >= 1 && c.height >= 1 ? pageElementFromPoint(c.left + c.width / 2, c.top + c.height / 2) : null;
+          looking = performance.now() < end;
+          if (hit && composedContains(inner, hit)) parts.add(inner);
+        }
         return { el, r, step, cols, rows, seen, parts: [...parts].map(pageRect).filter((p) => !pageWide(p)) };
       });
   }
 
-  /** Did the screenshot show bar b (barsShown) at page point (px, py)? */
+  /** Did the screenshot show bar b (barsShown) at page point (px, py)? 'maybe': not looked at so closely there. */
   function shownAt(b, px, py) {
     const { r, step, cols, rows, seen, parts } = b;
     const within = (a) => px >= a.x && py >= a.y && px < a.x + a.w && py < a.y + a.h;
@@ -1954,10 +1962,17 @@ export function cctetherPageLib() {
     const v = (py - r.y) / step;
     const at = (i, j) => seen[Math.min(j, rows - 1) * cols + Math.min(i, cols - 1)];
     if (step <= 8) return at(Math.round(u), Math.round(v));
-    // The grid of a big one is coarse: only between points that all show it, or on what they met.
+    // Of a big one: only between points of the grid that all show it, or on something in it.
     if (parts.some(within)) return true;
     const [i, j] = [Math.floor(u), Math.floor(v)];
-    return at(i, j) && at(i + 1, j) && at(i, j + 1) && at(i + 1, j + 1);
+    return at(i, j) && at(i + 1, j) && at(i, j + 1) && at(i + 1, j + 1) && 'maybe';
+  }
+
+  /** Does something else lie on el at viewport point (x, y)? Then it does so wherever the page is scrolled to. */
+  function isUnder(el, x, y) {
+    const r = el.getBoundingClientRect();
+    const top = pageElementFromPoint(x, y);
+    return x >= r.left && y >= r.top && x < r.right && y < r.bottom && getComputedStyle(el).pointerEvents !== 'none' && !!top && !composedContains(el, top);
   }
 
   /** Is n, at viewport point (x, y), only the background of the page: as big as the window, with nothing behind it? */
@@ -1976,9 +1991,11 @@ export function cctetherPageLib() {
     const { bars } = shotMarks.get(o.key) ?? {};
     if (!bars) return {};
     for (const b of bars) {
-      if (!shownAt(b, o.px, o.py)) continue;
+      const shown = shownAt(b, o.px, o.py);
+      if (!shown) continue;
       const el = b.el.deref();
       if (!el || !el.isConnected) return { was: 'something that is gone now' };
+      if (shown === 'maybe' && isUnder(el, o.x, o.y)) continue; // (a small thing on a big background)
       if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: `${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
     }
     for (let n = pageElementFromPoint(o.x, o.y); n && !isRootEl(n); n = parentOf(n)) {

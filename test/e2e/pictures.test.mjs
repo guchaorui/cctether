@@ -60,11 +60,11 @@ const PAGES = {
   // Things that stay in the window while the page scrolls, and things that don't.
   '/bars': html('Bars', `<style>body { margin: 0; height: 4000px } #back { position: fixed; inset: 0; background: #eef } button { position: absolute; left: 20px; width: 200px; height: 30px }
       #top, #bottom { position: fixed; left: 0; right: 0; height: 40px; background: #d33; z-index: 5 } #top { top: 0 } #bottom { bottom: 0 }
-      #toasts { position: fixed; inset: 0; pointer-events: none; z-index: 6 } #help { position: absolute; right: 20px; bottom: 60px; width: 40px; height: 40px; background: #0a0; pointer-events: auto }
+      #toasts { position: fixed; inset: 0; pointer-events: none; z-index: 6 } #help { position: absolute; right: 20px; bottom: 60px; width: 10px; height: 10px; background: #0a0; pointer-events: auto }
       table { position: absolute; left: 260px; top: 600px; width: 240px; border-spacing: 0 } th { position: sticky; top: 40px; height: 40px; padding: 0; background: #fc6 } td { height: 40px; padding: 0 }
       #column { position: absolute; left: 540px; top: 600px; width: 120px; height: 2000px; background: #ddd } #menu { position: sticky; top: 60px; height: 100px; background: #a6f }</style>
     <div id="back"></div><div id="top"></div><div id="bottom"></div><div id="toasts"><div id="help"></div></div>
-    <div id="column"><div id="menu"></div></div>
+    <div id="column"><div id="menu"></div></div><button id="dot" style="left: 700px; top: 205px; width: 8px; height: 8px; padding: 0; border: 0"></button>
     <script>
       let hit = null;
       addEventListener('click', (e) => { hit = e.target.id || e.target.localName; });
@@ -757,7 +757,7 @@ test('a point of a full-page picture, with the page scrolled since: not where a 
     return text;
   };
   const vh = await page.evaluate('innerHeight');
-  const help = [await page.evaluate('document.documentElement.clientWidth') - 40, vh - 80];
+  const help = [await page.evaluate('document.documentElement.clientWidth') - 25, vh - 65];
 
   // Taken at the top. Not scrolled since: everything is where the picture shows it.
   let at = await picture(0);
@@ -777,6 +777,7 @@ test('a point of a full-page picture, with the page scrolled since: not where a 
   await click(100, at(120, 225), 'b210');
   await click(900, at(240, 1125), 'back'); // (only the background)
   await click(900, at(120, 1125), 'b1110');
+  await click(900, at(704, 209), 'dot'); // (small, and lies on that background)
   await click(900, at(300, 620), 'head');
   // Now under the bar at the top, at the bottom, under the head of the table: scrolled clear of it.
   assert.match(await click(1100, at(120, 1125), 'b1110'), /scrolled the page to y=/);
