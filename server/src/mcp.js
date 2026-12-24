@@ -177,13 +177,14 @@ export function createMcpSession({
   }
 
   async function callTool(params, requestId) {
+    // Before anything else: the service that is gone may have been newer, with other tools and arguments.
+    if (unavailable) return { result: errorResult(unavailable) };
     const name = params?.name;
     const tool = TOOLS.find((t) => t.name === name);
     if (!tool) return { error: { code: -32602, message: `Unknown tool: ${String(name).slice(0, 100)}` } };
     let args = params.arguments ?? {};
     const invalid = validate(tool.inputSchema, args);
     if (invalid) return { result: errorResult(`Invalid arguments: ${invalid}.`) };
-    if (unavailable) return { result: errorResult(unavailable) };
     if (name === 'upload_file') return uploadFile(tool, args, requestId);
     let pinned; // for `file`: the browser connection when the call came, the only one it may go to
     if (name === 'evaluate') {

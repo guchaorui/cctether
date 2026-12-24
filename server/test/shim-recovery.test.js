@@ -333,6 +333,21 @@ test('down: the client keeps the tools it has while the service is away, and hea
   await until(() => c.listChanged() === 1, 2000, 'the client still has the list from here');
 });
 
+test('down: a tool or an argument that only the last service knew is no mistake of the client', async (t) => {
+  // The service was newer than this process, whose own copy of the tools lacks them.
+  const { svc, c } = await connected(t, { times: { startMs: 50 } });
+  await goesAway(svc, c);
+  const calls = [['tool_of_a_newer_service', {}], ['click', { argument_of_a_newer_service: 1 }]];
+  calls.forEach(([name, args], i) => c.call(i, name, args)); // held
+  await c.answer(0);
+  calls.forEach(([name, args], i) => c.call(i + 2, name, args)); // down already
+  for (const id of [0, 1, 2, 3]) {
+    const m = await c.answer(id);
+    assert.equal(m.error, undefined);
+    assert.match(textOf(m), DOWN);
+  }
+});
+
 // ---- who starts the service, and when --------------------------------------------------------
 
 test('after a lost connection it only looks for a while, so that several sessions don\'t each start a service', async (t) => {
