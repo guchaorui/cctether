@@ -452,8 +452,9 @@ class TabSession {
    *
    * - asked for by the page, or begun by Chrome: requested, and pending until it has come to
    *   something. The document there is still the old one. Beginning to load alone says nothing:
-   *   Chrome also reports that when only the address changes. pendingFrom: how many pages had come
-   *   to the tab by then (comingsOf). expected: the debugger tells nothing of it, only the tab does.
+   *   Chrome also reports that when only the address changes. begun: by Chrome. expected: the
+   *   debugger tells nothing of it, only the tab does. pendingFrom: how many pages had come to the
+   *   tab by then (comingsOf).
    * - answered: the status and the type are kept by loader until the document with that loader is
    *   there. (Another answer, a 204 for one, says nothing about the document that stays.)
    * - committed: the new document is there (commits counts them): url, status, mime, error (the
@@ -475,49 +476,44 @@ class TabSession {
   navWatch({ fresh = false, own = false } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
-      pending: false, pendingFrom: 0, expected: false, interactive: false, mime: '', url: null, error: null, told: 0,
+      pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0,
     };
     const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
     let loader = null; // of the navigation Chrome has begun with
-    let byTab = false; // only the tab says how far the page that is there has loaded
+    let byTab = null; // comingsOf when only the tab said that the page that is there had come
     let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
     let timer = null;
     let turn = 0; // of askTab(); another one if something has happened since
     let live = true; // until stop()
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
-    /** What was going on is over, or was about the one before. */
-    const anew = () => {
-      asked = st.expected = byTab = false;
-      loader = null;
+    /** The news now is this: what the tab was to be asked about is over, or was the one before. */
+    const news = (by, id) => {
+      asked = by === 'page';
+      loader = id;
+      st.expected = false;
       turn++;
       clearTimeout(timer);
       timer = null;
     };
-    const ask = () => {
-      const began = loader;
-      anew();
-      asked = true;
-      loader = began;
-    };
+    const ask = () => news('page', loader);
     const begun = (id) => {
-      anew();
-      loader = id;
+      // (If the tab told of it first, it can even have come since.)
+      if (id !== loader && !st.expected) st.pendingFrom = comingsOf(this.tabId);
+      news('Chrome', id);
       st.requested = true;
       st.stopped = false;
-      st.pendingFrom = comingsOf(this.tabId);
     };
     const nothingCame = () => {
-      anew();
+      news(null, null);
       if (!st.committed) {
         st.requested = false;
         st.stopped = true;
       }
     };
     const came = (doc) => {
-      anew();
-      answers = new Map();
+      news(null, null);
       st.commits++;
       Object.assign(st, { requested: true, committed: true, sameDoc: false, stopped: false }, doc);
     };
@@ -535,26 +531,29 @@ class TabSession {
         if (turn !== mine) return;
         timer = null;
         const loaded = tab?.status !== 'loading';
-        const there = comingsOf(this.tabId) > st.pendingFrom && (st.expected || this.closed || (loaded && !ended));
+        const coming = comingsOf(this.tabId);
+        const there = st.pending && coming > st.pendingFrom && (st.expected || this.closed || (!ended && (st.begun || loaded)));
         // (If it is under way: it may have been the page before that stopped loading, just when this one began.)
         if (!tab || underWay(tab)) {
           if (tab || !this.closed) askTab(ended);
-        } else if (byTab && loaded) {
-          byTab = false;
-          st.loaded = st.interactive = true;
-          look();
-        } else if (byTab) {
-          askTab(false);
-        } else if (there && !sure && !this.closed) {
-          askTab(ended, true); // the debugger may tell of it after all
-        } else if (there) {
+          return;
+        }
+        if (there && !sure && !this.closed) { // the debugger may tell of it after all
+          askTab(ended, true);
+          return;
+        }
+        if (there) {
           came({ url: tab.url, status: null, mime: '', error: null, bfcache: false, loaded, interactive: loaded });
-          byTab = !loaded;
-          look();
-        } else if (ended || this.closed) {
+          byTab = coming;
+        } else if (ended || (this.closed && st.pending)) {
           nothingCame();
-          look();
-        } else askTab(false);
+        } else if (byTab != null && loaded) {
+          st.loaded = st.interactive = true;
+        } else {
+          askTab(false);
+          return;
+        }
+        look();
       }, CALLED_OFF_MS);
     };
     const calledOff = () => {
@@ -565,10 +564,11 @@ class TabSession {
       const pending = asked || loader != null;
       if (pending && !st.pending && loader == null) st.pendingFrom = comingsOf(this.tabId);
       st.pending = pending;
-      if ((pending || byTab) && timer == null && live) askTab(false);
+      st.begun = loader != null;
+      if ((pending || (byTab != null && !st.loaded)) && timer == null && live) askTab(false);
       notify?.();
     };
-    const expect = (from) => {
+    const expect = (from = comingsOf(this.tabId)) => {
       if (!live || st.pending) return;
       st.requested = true;
       st.stopped = false;
@@ -621,7 +621,10 @@ class TabSession {
           // this one began, which takes its place in a moment.
           if (!bfcache && p.frame.loaderId === before && (own || (loader != null && loader !== before))) return;
           const a = answers.get(p.frame.loaderId);
+          answers = new Map();
           const failed = p.frame.unreachableUrl;
+          if (byTab === comingsOf(this.tabId)) st.commits--; // that is the one the tab has told of
+          byTab = null;
           came({
             url: failed || p.frame.url, status: a?.status ?? null, mime: p.frame.mimeType ?? '',
             error: failed ? a?.error || 'net::ERR_FAILED' : null, bfcache, loaded: bfcache, interactive: bfcache,
@@ -632,6 +635,7 @@ class TabSession {
           if (p.frameId !== this.mainFrameId) return;
           st.sameDoc = true;
           st.url = p.url;
+          if (st.pending) st.pendingFrom++; // (the tab says that something has come then, too)
           break;
         case 'Page.domContentEventFired':
           st.interactive = st.committed;

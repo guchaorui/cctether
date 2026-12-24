@@ -34,12 +34,12 @@ const tellsOf = (st, url) => st.url === null || samePage(url, st.url);
  * Has a further page come of which the debugger tells nothing, for one because the session had
  * ended? (It can have the same address.)
  */
-const untold = (s, st) => (s.closed || st.expected) && st.pending && comingsOf(s.tabId) > st.pendingFrom;
+const untold = (s, st) => st.pending && (s.closed || st.expected || st.begun) && comingsOf(s.tabId) > st.pendingFrom;
 
 /** The page at url is one more than st tells of. Only the tab says how far it is. */
 const oneMore = (st, url, loaded) => ({
   ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
-  pending: false, expected: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
+  pending: false, begun: false, expected: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
 });
 
 /** What is known of the page a tab is at, once the debugger tells no more (session s, its last state st). */

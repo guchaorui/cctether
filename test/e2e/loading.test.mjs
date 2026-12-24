@@ -456,9 +456,62 @@ test('a page that loads itself again: the status of the first one is not told as
   assert.equal(await deaf({ url: `${base}/twice` }), 'Loaded /twice: "Ready"');
   assert.equal(await deaf({ url: `${base}/twice` }, 'Page.frameStartedNavigating'), 'Loaded /twice: "Ready"');
   // It is there, but it never finishes loading.
-  for (const timeout_ms of [1200, 3000]) {
-    assert.equal(await deaf({ url: `${base}/twice?hang`, timeout_ms }), `Still loading after ${timeout_ms} ms: /twice?hang "Ready". The page may be usable already; use wait_for or read_page.`);
+  for (const [timeout_ms, also] of [[1200], [3000], [3000, 'Page.frameStartedNavigating']]) {
+    assert.equal(await deaf({ url: `${base}/twice?hang`, timeout_ms }, also), `Still loading after ${timeout_ms} ms: /twice?hang "Ready". The page may be usable already; use wait_for or read_page.`);
   }
+});
+
+test('the watch on a tab: whatever the debugger leaves out, the tab tells, and nothing is counted twice', async () => {
+  const tab = await newTab('/plain');
+  await ok('find', { tab, text: 'plain page' });
+  // Chrome and the debugger as they tell of things in this order, some ms apart. (The real ones are kept out.)
+  const run = (steps) => sw.evaluate(`(async () => {
+    const s = self.cctether.existingSession(${tab});
+    const real = { handle: s.handleEvent, get: chrome.tabs.get };
+    const heard = [];
+    const on = s.on.bind(s);
+    s.on = (f) => { heard.push(f); return () => { heard.length = 0; }; };
+    const w = s.navWatch();
+    delete s.on;
+    const main = s.mainFrameId;
+    let at = { status: 'complete', url: 'http://x/a' };
+    chrome.tabs.get = async (id) => (id === ${tab} ? { ...(await real.get.call(chrome.tabs, id)), pendingUrl: undefined, ...at } : real.get.call(chrome.tabs, id));
+    const tell = (m, p) => heard.forEach((f) => f(m, p));
+    const does = {
+      goes: () => { at = { ...at, status: 'loading', pendingUrl: 'http://x/b' }; },
+      comes: () => { at = { status: 'loading', url: 'http://x/b' }; chrome.tabs.onUpdated.dispatch(${tab}, { status: 'loading' }, {}); },
+      loads: () => { at = { ...at, status: 'complete' }; },
+      expect: () => w.expect(),
+      begins: (id) => tell('Page.frameStartedNavigating', { frameId: main, loaderId: id, navigationType: 'differentDocument' }),
+      answers: (id) => tell('Network.responseReceived', { type: 'Document', frameId: main, loaderId: id, response: { status: 201 } }),
+      commits: (id) => tell('Page.frameNavigated', { type: 'Navigation', frame: { id: main, loaderId: id, url: 'http://x/b', mimeType: 'text/html' } }),
+      fires: () => tell('Page.loadEventFired', {}),
+      fails: (id) => tell('Network.loadingFailed', { requestId: id, errorText: 'net::ERR_ABORTED' }),
+      pushes: () => { chrome.tabs.onUpdated.dispatch(${tab}, { status: 'loading', url: 'x' }, {}); tell('Page.navigatedWithinDocument', { frameId: main, url: 'http://x/a#1' }); },
+    };
+    try {
+      for (const [ms, what, id] of ${js(steps)}) {
+        does[what](id);
+        await new Promise((r) => { setTimeout(r, ms); });
+      }
+      const { commits, status, loaded, pending, stopped } = w.st;
+      return { commits, status, loaded, pending, stopped };
+    } finally {
+      w.stop();
+      chrome.tabs.get = real.get;
+    }
+  })()`);
+  const is = async (what, steps, expected) => assert.deepEqual(await run(steps), { status: null, loaded: true, pending: false, stopped: false, ...expected }, what);
+  const slow = 1300; // (asked twice, half a second apart)
+  await is('all of it told', [[5, 'goes'], [5, 'begins', 'B'], [5, 'answers', 'B'], [5, 'comes'], [5, 'commits', 'B'], [5, 'loads'], [5, 'fires']], { commits: 1, status: 201 });
+  await is('only the tab tells', [[5, 'goes'], [5, 'expect'], [5, 'comes'], [slow, 'loads']], { commits: 1 });
+  await is('the debugger begins, and says no more', [[5, 'begins', 'B'], [5, 'goes'], [5, 'answers', 'B'], [5, 'comes'], [slow, 'loads']], { commits: 1 });
+  await is('it says that only once the page has come', [[5, 'goes'], [5, 'expect'], [5, 'comes'], [5, 'begins', 'B'], [slow, 'loads']], { commits: 1 });
+  await is('the tab told of it, and the debugger does after all', [[5, 'begins', 'B'], [5, 'answers', 'B'], [5, 'comes'], [slow, 'loads'], [5, 'commits', 'B'], [5, 'fires']], { commits: 1, status: 201 });
+  await is('the same, and it had not loaded', [[5, 'begins', 'B'], [5, 'answers', 'B'], [slow, 'comes'], [5, 'commits', 'B']], { commits: 1, status: 201, loaded: false });
+  await is('one that only the tab told of asks for another, which never comes', [[5, 'goes'], [5, 'expect'], [slow, 'comes'], [5, 'begins', 'C'], [slow, 'fails', 'C'], [600, 'loads']], { commits: 1 });
+  await is('nothing came', [[5, 'begins', 'B'], [5, 'goes'], [5, 'loads'], [600, 'fails', 'B']], { commits: 0, loaded: false, stopped: true });
+  await is('nothing came, but the page changed its address', [[5, 'goes'], [5, 'expect'], [5, 'pushes'], [slow, 'loads']], { commits: 0, loaded: false, stopped: true });
 });
 
 test('a page that changes its own address and asks for one that never comes', async () => {
