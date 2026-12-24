@@ -130,27 +130,36 @@ test('hideAndLimit: cut, hide, cut again; a cut never leaves half a login', () =
 });
 
 test('long hostile input stays fast', () => {
-  const inputs = [
-    'a'.repeat(2_000_000),
-    '://'.repeat(700_000),
-    '://' + 'a'.repeat(2_000_000),
-    '://' + '@'.repeat(2_000_000),
-    '://' + 'a:'.repeat(1_000_000) + '…',
-    '://a@'.repeat(400_000),
-    ' //a'.repeat(500_000),
-    ' //' + 'a'.repeat(2_000_000),
-    '/'.repeat(2_000_000),
-    ':\\/\\/'.repeat(300_000),
-    ':\\/\\/' + 'b'.repeat(2_000_000),
-    '"//'.repeat(600_000) + '@',
-    ':' + '/'.repeat(2_000_000), ' ' + '\\'.repeat(2_000_000), ':/\\'.repeat(600_000),
-    'http:'.repeat(400_000), 'https:a'.repeat(300_000) + '@', 'http:/' + 'a'.repeat(2_000_000),
+  // Each makes a text of about n characters.
+  const hostile = [
+    (n) => 'a'.repeat(n),
+    (n) => '://'.repeat(n / 3),
+    (n) => '://' + 'a'.repeat(n),
+    (n) => '://' + '@'.repeat(n),
+    (n) => '://' + 'a:'.repeat(n / 2) + '…',
+    (n) => '://a@'.repeat(n / 5),
+    (n) => ' //a'.repeat(n / 4),
+    (n) => ' //' + 'a'.repeat(n),
+    (n) => '/'.repeat(n),
+    (n) => ':\\/\\/'.repeat(n / 5),
+    (n) => ':\\/\\/' + 'b'.repeat(n),
+    (n) => '"//'.repeat(n / 3) + '@',
+    (n) => ':' + '/'.repeat(n), (n) => ' ' + '\\'.repeat(n), (n) => ':/\\'.repeat(n / 3),
+    (n) => 'http:'.repeat(n / 5), (n) => 'https:a'.repeat(n / 7) + '@', (n) => 'http:/' + 'a'.repeat(n),
   ];
-  const t0 = performance.now();
-  for (const s of inputs) {
-    const r = hideAndLimit(s, 2_000_000);
-    assert.ok(r.text.length <= 2_000_000);
+  // The time has to grow with the length, not with its square: 8 times the length then takes about
+  // 8 times as long, not 64 times. CPU time and the best of three, so that other programs on the
+  // computer don't count.
+  const cost = (text) => Math.min(...[1, 2, 3].map(() => {
+    const before = process.cpuUsage();
+    hideAndLimit(text, 2_000_000);
+    const { user, system } = process.cpuUsage(before);
+    return (user + system) / 1000;
+  }));
+  for (const make of hostile) {
+    const [short, long] = [cost(make(5_000)), cost(make(40_000))];
+    assert.ok(long < 24 * short + 20, `${make(12)}…: ${short} ms, but ${long} ms for 8 times the length`);
   }
-  const ms = performance.now() - t0;
-  assert.ok(ms < 5000, `took ${Math.round(ms)} ms`);
+  // The longest text a result can have goes through as well.
+  for (const make of hostile) assert.ok(hideAndLimit(make(2_000_000), 2_000_000).text.length <= 2_000_000);
 });

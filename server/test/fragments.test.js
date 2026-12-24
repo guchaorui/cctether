@@ -150,7 +150,7 @@ test('a call that times out while waiting behind fragments is never sent; the wa
   const up = g.gw.call('upload_file', { data: 'A'.repeat(28 * MiB) }, 30000, { fragments: true });
   await sleep(200);
   // It times out before the fragments are out: the caller hears so, and it is never run.
-  await assert.rejects(g.gw.call('click', { x: 1, y: 1 }, 300), (e) => e.code === 'timeout');
+  await assert.rejects(g.gw.call('click', { x: 1, y: 1 }, 300), (e) => e.code === 'timeout' && /was not sent\. Nothing was run\./.test(e.message));
   const later = g.gw.call('list_tabs', {}, 30000);
   // More waiting calls than the queue takes are refused at once.
   const extra = [];
@@ -188,11 +188,14 @@ test('cancelling an upload: not sent while waiting, connection reset while being
   // Cancelled while waiting behind those fragments: never sent.
   const ac2 = new AbortController();
   const waiting = g.gw.call('upload_file', { data: 'B' }, 30000, { signal: ac2.signal });
+  // A click that still waits when the connection goes: surely not run, and the caller hears so.
+  const behind = assert.rejects(g.gw.call('click', { x: 1, y: 1 }, 30000), (e) => e.code === 'disconnected' && /Nothing was run/.test(e.message));
   await sleep(300);
   ac2.abort();
   await assert.rejects(waiting, (e) => e.code === 'cancelled' && /Nothing was run/.test(e.message));
   ac.abort();
   await assert.rejects(big, (e) => e.code === 'cancelled');
+  await behind;
   assert.equal(g.gw.status().connected, false);
   await ext.waitFor((s) => s.conn !== 'connected', 15000);
   await ext.waitFor((s) => s.conn === 'connected', 15000);

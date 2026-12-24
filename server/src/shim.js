@@ -1,25 +1,59 @@
-// `cctether mcp`: what MCP clients run. Connects stdin/stdout to the resident service's control
-// socket, starting the service if it isn't running (D11). If the service restarts, the shim
-// reconnects; calls that were in flight get an error instead of hanging. After a reconnect it
-// checks the new service's tool list and tells the client if it changed (listwatch.js).
+// `cctether mcp`: what MCP clients run. It passes messages between stdin/stdout and the resident
+// service's control socket, starts the service if it isn't running (D11), and gets over a service
+// that restarts, stops or can't start (SPEC §4.5). When the service is back it compares the tool
+// list with the client's and tells the client if it changed (listwatch.js).
+//
+// There is a connection to the service, or there is none, in one of two ways:
+//   connected      messages go to the service.
+//   reconnecting   messages are held while start() or reconnect() finds the service or starts one.
+//                  Also the state at the start. Ends in connected or, after 12 s at most, in down.
+//   down           there is no service. A message gets one more look whether it is there, then the
+//                  fallback session in here answers. stayDown() goes on looking and starting.
+// look() is the only way to connected, lost() the only way out of it.
+//
+// A request of the client is in one place at a time:
+//   held           not sent. A cancellation drops it; else it is sent, or answered by the fallback.
+//   sent           with the service (or the fallback, which answers at once). Its answer takes it
+//                  out. If the connection is lost first, lost() has all that are left answered here.
+//   neither        it had its answer.
+// It never goes back from sent to held: it may have run, and running it again can do harm. So each
+// gets one answer, and none is sent twice.
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { openSync, closeSync, mkdirSync, statSync, renameSync, chmodSync } from 'node:fs';
+import { openSync, closeSync, mkdirSync, readFileSync, statSync, renameSync, chmodSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { paths } from './config.js';
+import { configDir, paths } from './config.js';
 import { connectSocket } from './control.js';
 import { createMcpSession, lineSplitter } from './mcp.js';
 import { createListWatch, completeList, NOTE_GRACE_MS } from './listwatch.js';
 import { MAX_FROM_EXTENSION } from './protocol.js';
+import { retryAdvice } from './retry.js';
+import { UNIT_NAME, unitConfigDir, unitFile } from './system.js';
 
-const PREAMBLE = JSON.stringify({ cctether: 1, mode: 'mcp' }) + '\n';
 const LOG_MAX = 1024 * 1024;
 const CHECK_TIMEOUT_MS = 5000;
+const SYSTEMD_TIMEOUT_MS = 1000;
 // A tool result can be as large as what the extension may send (MAX_FROM_EXTENSION, e.g. a PNG
 // screenshot of a busy page): lines from the service are allowed well over that.
 const SERVICE_LINE_MAX = 2 * MAX_FROM_EXTENSION;
 const LIST_CHANGED = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+
+const TIMES = {
+  connectMs: 1000, // one attempt to connect
+  pollMs: 100, // between two looks while a service is expected
+  startMs: 6000, // how long a service started here may take
+  // After a lost connection the service is usually being restarted. Only look for this long, plus a
+  // random part of spreadMs, so that several sessions don't all start one of their own.
+  quietMs: 1000,
+  spreadMs: 500,
+  systemdMs: 6000, // ... or this long in all, if systemd says it is coming back
+  reconnectMs: 12_000, // the limit for all of it
+  downLookMs: 2000, // when down: between two looks
+  downStartsMs: [5000, 5000, 10_000, 20_000, 60_000], // ... and before each new start (the last one repeats)
+  exitMs: 200, // after the client closed stdin: for answers that are on their way
+};
 
 /** A JSON-RPC request id as MCP has them: a string or a number. */
 const isId = (v) => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
@@ -36,59 +70,122 @@ export function spawnDaemon(P, cliPath, env = process.env, extraArgs = []) {
     stdio: ['ignore', fd, fd],
     env,
   });
+  // This Node may have been uninstalled since (an upgrade): whoever waits for the service sees that
+  // it doesn't come.
+  child.on('error', () => {});
   child.unref();
   closeSync(fd);
   return child.pid;
 }
 
-/** Connect to the service, starting it if needed. Resolves a socket or null. */
-export async function connectOrStart(P, cliPath, { waitMs = 6000 } = {}) {
-  let s = await connectSocket(P.socket, 1000);
-  if (s) return s;
-  spawnDaemon(P, cliPath);
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    await sleep(100);
-    s = await connectSocket(P.socket, 1000);
-    if (s) return s;
-  }
-  return null;
+/** What `systemctl is-active` says of a service that is there or will be in a moment. */
+const COMING = new Set(['active', 'activating', 'deactivating', 'reloading']);
+
+/** Will systemd bring back the service that uses this configuration folder? Asked only if it has one. */
+export async function systemdBringsBack(dir, env = process.env) {
+  let unit;
+  try { unit = readFileSync(unitFile(env), 'utf8'); } catch { return false; }
+  if (resolve(unitConfigDir(unit) ?? configDir({})) !== resolve(dir)) return false;
+  // Without this variable systemctl can't reach the user's systemd, and some MCP clients pass on only a few.
+  const withRuntimeDir = { XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`, ...env };
+  return new Promise((done) => {
+    execFile('systemctl', ['--user', 'is-active', UNIT_NAME], { env: withRuntimeDir, timeout: SYSTEMD_TIMEOUT_MS }, (_err, stdout) => done(COMING.has(String(stdout).trim())));
+  });
 }
 
-export async function runShim({ dir, version, cliPath, stdin = process.stdin, stdout = process.stdout, noteGraceMs = NOTE_GRACE_MS }) {
+/**
+ * Start passing messages; ends the process when the client closes stdin.
+ * @param {object} o
+ * @param {string} o.dir      configuration folder
+ * @param {string} o.version
+ * @param {string} o.cliPath  the CLI that starts the service
+ * The rest is for tests: streams, shorter times, and stand-ins for whatever is outside.
+ */
+export function runShim({
+  dir, version, cliPath, stdin = process.stdin, stdout = process.stdout, noteGraceMs = NOTE_GRACE_MS, times = {},
+  connect = connectSocket, startService = spawnDaemon, systemd = systemdBringsBack, random = Math.random, exit = process.exit,
+}) {
   const P = paths(dir);
+  const T = { ...TIMES, ...times };
+  // The same session id after every reconnect: the extension keeps a current tab for it (SPEC §4.5).
+  const preamble = JSON.stringify({ cctether: 1, mode: 'mcp', session: randomUUID() }) + '\n';
   const writeOut = (line) => stdout.write(line + '\n');
 
-  let sock = await connectOrStart(P, cliPath);
-  if (!sock) {
-    // Fallback: answer MCP ourselves so the client gets a useful message instead of a dead server.
-    const session = createMcpSession({
-      write: writeOut,
-      browser: null,
-      version,
-      unavailable: `The cctether service could not be started. Ask the user to run \`cctether daemon\` in a terminal on this computer to see the error (log: ${P.log}).`,
-    });
-    stdin.setEncoding('utf8');
-    stdin.on('data', lineSplitter((l) => session.handleLine(l)));
-    stdin.on('end', () => process.exit(0));
-    return;
+  let sock = null; // the connection; callbacks of any other socket change nothing
+  let looking = null; // the attempt to connect, if one is being made
+  let down = null; // set when down: tells the present stayDown() from an earlier one that is still asleep
+  let closing = false; // the client closed stdin
+  let held = []; // messages in the order they came: { line, req }; req is null if it is no request
+  let sent = []; // requests: { id, method, at, cursor, cancelled, and advice (tool calls) or line (others) }
+
+  const watch = createListWatch({ notify: () => writeOut(LIST_CHANGED), graceMs: noteGraceMs });
+  let served = false; // a service, or the fallback, has served this client before
+  let toCheck = false; // ... so the tools of the present service have to be compared
+  let check = null; // ... by this shim's own tools/list: { id, timer }
+  const ownIds = new Set(); // ids of requests this shim sent itself: their replies stay here
+
+  const fallback = createMcpSession({
+    write: (line) => onAnswer(line, true),
+    browser: null,
+    version,
+    unavailable: `The cctether service could not be started. Ask the user to run \`cctether daemon\` in a terminal on this computer to see the error (log: ${P.log}). `
+      + 'Once the service runs, this session connects to it by itself.',
+  });
+  const toFallback = (line) => { served = true; fallback.handleLine(line); };
+  const toService = (line) => sock.write(line + '\n');
+
+  // --- messages from the client --------------------------------------------------------------
+
+  function onLine(line) {
+    if (!line.trim()) return;
+    let m;
+    try { m = JSON.parse(line); } catch { return onMessage(null, line); } // whoever answers says so
+    if (!Array.isArray(m)) return onMessage(m, line);
+    // One by one, so that each has its own place and can be cancelled.
+    let lines;
+    try { lines = m.map((x) => JSON.stringify(x)); } catch { return onMessage(null, line); } // nested too deep
+    m.forEach((x, i) => onMessage(x, lines[i]));
   }
 
-  const pending = new Map(); // JSON id → { method, at, cursor }
-  let queue = [];
-  let connected = false;
-  let closing = false;
-  let attached = 0;
-  const watch = createListWatch({ notify: () => writeOut(LIST_CHANGED), graceMs: noteGraceMs });
-  const ownIds = new Set(); // ids of requests this shim sent itself: their replies stay here
-  let check = null; // this shim's own tools/list after a reconnect: { id, timer }
+  function onMessage(m, line) {
+    const params = m?.params && typeof m.params === 'object' ? m.params : {};
+    let req = null;
+    if (typeof m?.method === 'string' && isId(m.id)) {
+      req = { id: m.id, method: m.method, at: Date.now(), cursor: params.cursor != null, cancelled: false };
+      if (m.method === 'tools/call') req.advice = retryAdvice(params.name, params.arguments);
+      else req.line = line;
+    } else if (m?.method === 'notifications/cancelled' && isId(params.requestId)) {
+      held = held.filter((x) => x.req?.id !== params.requestId);
+      // The reply of one that was sent, if it still comes, is passed on as it is but counts for nothing here.
+      for (const r of sent) if (r.id === params.requestId) r.cancelled = true;
+    }
+    if (sock) give({ line, req }, toService);
+    else {
+      held.push({ line, req });
+      if (down) look().then(() => { if (down) giveHeld(toFallback); });
+    }
+    watch.fromClient(m);
+    checkTools(); // it may have waited for the end of the client's handshake
+  }
 
-  // A line from the service, before it goes to the client. Returns what to pass on, or null.
-  function fromService(line) {
+  function give({ line, req }, to) {
+    if (req) sent.push(req);
+    to(line);
+  }
+
+  function giveHeld(to) {
+    const messages = held;
+    held = [];
+    for (const m of messages) give(m, to);
+  }
+
+  // --- answers -------------------------------------------------------------------------------
+
+  /** A line from the service, or from the fallback (`here`). */
+  function onAnswer(line, here = false) {
     let m;
-    try { m = JSON.parse(line); } catch { return line; }
-    if (!m || typeof m !== 'object' || Array.isArray(m) || !('id' in m) || 'method' in m) return line;
-    if (!isId(m.id)) return line;
+    try { m = JSON.parse(line); } catch { return writeOut(line); }
+    if (!m || typeof m !== 'object' || Array.isArray(m) || !('id' in m) || 'method' in m || !isId(m.id)) return writeOut(line);
     if (typeof m.id === 'string' && ownIds.delete(m.id)) {
       if (check?.id === m.id) {
         clearTimeout(check.timer);
@@ -96,88 +193,132 @@ export async function runShim({ dir, version, cliPath, stdin = process.stdin, st
         const tools = completeList(m);
         if (tools) watch.serviceList(tools);
       }
-      return null;
+      return;
     }
-    const key = JSON.stringify(m.id);
-    const req = pending.get(key);
-    pending.delete(key);
-    return req && !req.cancelled && watch.reply(req, m) ? JSON.stringify(m) : line;
+    const i = sent.findIndex((r) => r.id === m.id);
+    const req = i < 0 ? null : sent.splice(i, 1)[0];
+    // No note about other tools on "no service": the next service may have the ones the client knows.
+    const noted = req && !req.cancelled && !(here && req.method === 'tools/call') && watch.reply(req, m);
+    writeOut(noted ? JSON.stringify(m) : line);
   }
 
-  const attach = (s) => {
-    sock = s;
-    connected = true;
-    s.setEncoding('utf8');
-    s.write(PREAMBLE);
-    if (attached++ > 0) {
-      // A reconnect: the service may be a new version with other tools (SPEC §4.5).
-      watch.reconnected();
-      if (watch.ready) {
-        const id = `cctether-shim-${randomUUID()}`;
-        ownIds.add(id);
-        check = { id, timer: setTimeout(() => { if (check?.id === id) check = null; }, CHECK_TIMEOUT_MS) };
-        check.timer.unref();
-        s.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }) + '\n');
-      }
-    }
-    for (const l of queue) s.write(l + '\n');
-    queue = [];
-    s.on('data', lineSplitter((line) => {
-      const out = fromService(line);
-      if (out !== null) writeOut(out);
-    }, { maxLine: SERVICE_LINE_MAX }));
-    s.on('error', () => {});
-    s.on('close', () => onSocketClosed());
-  };
+  /** After a change of service, once the client has finished its handshake: is its tool list still right (SPEC §4.5)? */
+  function checkTools() {
+    if (!toCheck || !sock || !watch.ready) return;
+    toCheck = false;
+    const id = `cctether-shim-${randomUUID()}`;
+    ownIds.add(id);
+    check = { id, timer: setTimeout(() => { if (check?.id === id) check = null; }, CHECK_TIMEOUT_MS) };
+    check.timer.unref();
+    toService(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }));
+  }
 
-  async function onSocketClosed() {
-    connected = false;
+  // --- the connection ------------------------------------------------------------------------
+
+  /** Is the service there? Then connect. Only one attempt at a time: who asks meanwhile gets the same. */
+  function look() {
+    if (sock) return Promise.resolve(true);
+    looking ??= connect(P.socket, T.connectMs).then((s) => {
+      looking = null;
+      if (s) attach(s);
+      return s !== null;
+    });
+    return looking;
+  }
+
+  function attach(s) {
+    sock = s;
+    down = null;
+    s.setEncoding('utf8');
+    s.on('data', lineSplitter((line) => { if (s === sock) onAnswer(line); }, { maxLine: SERVICE_LINE_MAX }));
+    s.on('error', () => {});
+    s.on('close', () => { if (s === sock) lost(); });
+    s.write(preamble);
+    if (served) {
+      watch.reconnected();
+      toCheck = true;
+      checkTools();
+    }
+    served = true;
+    giveHeld(toService);
+  }
+
+  function lost() {
+    sock = null;
     ownIds.clear();
     if (check) { clearTimeout(check.timer); check = null; }
     if (closing) return;
-    for (const [idJson, { method }] of pending) {
-      const id = JSON.parse(idJson);
-      const text = 'The cctether service restarted while this call was running. Try again.';
-      writeOut(JSON.stringify(method === 'tools/call'
-        ? { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } }
-        : { jsonrpc: '2.0', id, error: { code: -32603, message: text } }));
+    const left = sent;
+    sent = [];
+    for (const req of left) {
+      // The fallback gives the right answer to all but tool calls. An error instead would cost the
+      // client the whole session if this happens to be its `initialize`.
+      if (req.line) give({ line: req.line, req }, toFallback);
+      else writeOut(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: `The cctether service restarted while this call was running. ${req.advice}` }], isError: true } }));
     }
-    pending.clear();
-    for (let attempt = 0; !closing; attempt++) {
-      const s = await connectOrStart(P, cliPath);
-      if (s) return attach(s);
-      await sleep(Math.min(1000 * 2 ** attempt, 15000));
+    reconnect();
+  }
+
+  /** Look for `ms`, at least once. True if the service was found, or if nobody needs it any more. */
+  async function lookFor(ms) {
+    const until = performance.now() + ms;
+    do {
+      await sleep(T.pollMs);
+      if (closing || await look()) return true;
+    } while (performance.now() < until);
+    return closing;
+  }
+
+  function tryStart() {
+    // It can fail right here, e.g. if the log can't be written: then no service comes, like one that stops at once.
+    try { startService(P, cliPath); } catch {}
+  }
+
+  async function start() {
+    if (await look() || closing) return;
+    tryStart();
+    if (!await lookFor(T.startMs)) stayDown();
+  }
+
+  async function reconnect() {
+    const since = performance.now();
+    const left = (ms) => since + ms - performance.now();
+    if (await lookFor(T.quietMs + random() * T.spreadMs)) return;
+    const coming = await systemd(dir).catch(() => false);
+    if (await lookFor(coming ? left(T.systemdMs) : 0)) return;
+    tryStart();
+    if (!await lookFor(Math.min(T.startMs, left(T.reconnectMs)))) stayDown();
+  }
+
+  async function stayDown() {
+    const me = down = {};
+    giveHeld(toFallback);
+    let starts = 0;
+    // Each time counted from now: after this process was stopped for an hour (Ctrl-Z) there is
+    // nothing to catch up on.
+    let lookAt = performance.now() + T.downLookMs;
+    let startAt = performance.now() + T.downStartsMs[0];
+    for (;;) {
+      await sleep(Math.max(0, Math.min(lookAt, startAt) - performance.now()));
+      if (closing || down !== me) return;
+      if (performance.now() >= startAt) {
+        tryStart();
+        starts = Math.min(starts + 1, T.downStartsMs.length - 1);
+        startAt = performance.now() + T.downStartsMs[starts];
+      }
+      if (performance.now() >= lookAt) {
+        if (await look()) return;
+        lookAt = performance.now() + T.downLookMs;
+      }
     }
   }
 
-  attach(sock);
   stdin.setEncoding('utf8');
-  stdin.on('data', lineSplitter((line) => {
-    if (!line.trim()) return;
-    let msgs = [];
-    try {
-      const m = JSON.parse(line);
-      msgs = Array.isArray(m) ? m : [m];
-    } catch {}
-    const at = Date.now();
-    for (const m of msgs) {
-      if (!m || typeof m !== 'object' || typeof m.method !== 'string') continue;
-      const params = m.params && typeof m.params === 'object' ? m.params : {};
-      if (isId(m.id)) {
-        pending.set(JSON.stringify(m.id), { method: m.method, at, cursor: params.cursor != null });
-      } else if (m.method === 'notifications/cancelled' && isId(params.requestId)) {
-        // Its reply, if one still comes, is passed on as it is but counts for nothing here.
-        const req = pending.get(JSON.stringify(params.requestId));
-        if (req) req.cancelled = true;
-      }
-    }
-    if (connected) sock.write(line + '\n');
-    else queue.push(line);
-    for (const m of msgs) watch.fromClient(m);
-  }));
+  stdin.on('data', lineSplitter(onLine));
   stdin.on('end', () => {
     closing = true;
     sock?.end();
-    setTimeout(() => process.exit(0), 200).unref();
+    setTimeout(() => exit(0), T.exitMs).unref();
   });
+  start();
 }

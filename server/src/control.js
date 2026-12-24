@@ -1,7 +1,7 @@
 // The control entrance (D9): a Unix socket in the config directory (mode 700), so only this user
 // can reach it. Each connection starts with one preamble line:
-//   {"cctether":1,"mode":"mcp"}                 then MCP JSON-RPC lines both ways
-//   {"cctether":1,"mode":"admin","cmd":"..."}   one JSON reply line, then close
+//   {"cctether":1,"mode":"mcp","session":"<id>"}   then MCP JSON-RPC lines both ways
+//   {"cctether":1,"mode":"admin","cmd":"..."}      one JSON reply line, then close
 
 import { createServer, createConnection } from 'node:net';
 import { existsSync, unlinkSync, chmodSync } from 'node:fs';
@@ -47,7 +47,7 @@ export async function adminRequest(path, req, timeoutMs = 3000) {
 /**
  * @param {object} o
  * @param {string} o.socketPath
- * @param {(socket: import('node:net').Socket, rest: string) => void} o.onMcp
+ * @param {(socket: import('node:net').Socket, rest: string, preamble: object) => void} o.onMcp
  * @param {(req: object) => Promise<object>} o.onAdmin
  */
 export async function startControl({ socketPath, onMcp, onAdmin, log = () => {} }) {
@@ -80,7 +80,7 @@ export async function startControl({ socketPath, onMcp, onAdmin, log = () => {} 
       try { pre = JSON.parse(buf.slice(0, i)); } catch { pre = null; }
       const rest = buf.slice(i + 1);
       if (pre?.cctether !== 1) return socket.destroy();
-      if (pre.mode === 'mcp') return onMcp(socket, rest);
+      if (pre.mode === 'mcp') return onMcp(socket, rest, pre);
       if (pre.mode === 'admin') {
         Promise.resolve(onAdmin(pre))
           .catch((e) => ({ ok: false, error: e.message }))

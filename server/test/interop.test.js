@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, createHmac } from 'node:crypto';
-import { startGateway, makeExtension, rawClient, sleep, ORIGIN, blackholeProxy } from './helpers.js';
+import { startGateway, makeExtension, rawClient, sleep, until, ORIGIN, blackholeProxy } from './helpers.js';
 import { FailureLimiter } from '../src/ratelimit.js';
 import { PROTO, LABEL_CLIENT, LABEL_SERVER, b64u, fromB64u, proof, deriveSessionKeys, SessionCipher } from '../src/protocol.js';
 
@@ -346,6 +346,33 @@ test('server restart: the extension reconnects by itself', async (t) => {
   const st = await ext.waitFor((s) => s.conn === 'connected' && s.serverVersion === '9.9.10', 8000);
   assert.equal(st.error, null);
   ext.stop();
+});
+
+test('the service expects the browser back for a while after its own start and after a lost connection', async (t) => {
+  const g = await startGateway({ reconnectMs: 1000 });
+  t.after(() => g.gw.close());
+  assert.equal(g.gw.awaitingBrowser, true, 'just started');
+  await sleep(1050);
+  assert.equal(g.gw.awaitingBrowser, false, 'nobody came');
+  const connected = async (key) => {
+    const ext = makeExtension({ url: g.url, key });
+    t.after(() => ext.stop());
+    ext.start();
+    await ext.waitFor((s) => s.conn === 'connected');
+    assert.equal(g.gw.awaitingBrowser, false, 'it is here');
+    return ext;
+  };
+  const gone = () => until(() => !g.gw.status().connected);
+  (await connected(g.key)).stop();
+  await gone();
+  assert.equal(g.gw.awaitingBrowser, true, 'the connection dropped');
+  await sleep(1050);
+  assert.equal(g.gw.awaitingBrowser, false);
+  // After `cctether rotate` it can't come back by itself: the user has to paste the new code.
+  await connected(g.key);
+  g.gw.setKey(randomBytes(32));
+  await gone();
+  assert.equal(g.gw.awaitingBrowser, false);
 });
 
 test('calls fail cleanly when the browser goes away or does not answer', async (t) => {

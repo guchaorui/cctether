@@ -6,6 +6,7 @@ import { GatewayError } from '../src/gateway.js';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { until } from './helpers.js';
 
 function session(browser) {
   const out = [];
@@ -65,6 +66,20 @@ test('tools/call with no browser explains what the user should do', async () => 
   await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_tabs', arguments: {} } });
   assert.equal(out[0].result.isError, true);
   assert.match(out[0].result.content[0].text, /No browser is connected[\s\S]*cctether pair/);
+});
+
+test('tools/call just after the browser dropped or the service started: it comes back by itself, the user need not do anything', async () => {
+  const browser = { awaitingBrowser: true, call: async () => { throw new GatewayError('no_browser', 'x'); } };
+  const { out, send } = session(browser);
+  for (const [name, args] of [['list_tabs', {}], ['upload_file', { files: ['a.pdf'], tab: 1, origin: 'https://example.com' }]]) {
+    browser.awaitingBrowser = true;
+    await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.match(out.at(-1).result.content[0].text, /^No browser is connected .*reconnects by itself: wait a few seconds and try again\.$/, name);
+    assert.doesNotMatch(out.at(-1).result.content[0].text, /[Aa]sk the user/);
+    browser.awaitingBrowser = false;
+    await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.match(out.at(-1).result.content[0].text, /^No browser is connected .*Ask the user to open Chrome/, name);
+  }
 });
 
 test('tools/call: an extension older than the server gets a clear "update the extension" message', async () => {
@@ -284,7 +299,7 @@ test('evaluate file: the call goes only to the browser connection there was when
   assert.match(out[1].result.content[0].text, /connection changed/);
   // A plain expression is not pinned.
   await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'evaluate', arguments: { expression: '1' } } }));
-  assert.equal(seen.at(-1), undefined);
+  assert.equal(seen.at(-1).connection, undefined);
 });
 
 test('upload_file: the service reads the files and sends their contents, in fragments, to the connection it checked', async (t) => {
@@ -355,7 +370,7 @@ test('upload_file: the service reads the files and sends their contents, in frag
   let release;
   answer = () => new Promise((r) => { release = () => r({ ok: true, data: { content: [{ type: 'text', text: 'given' }] } }); });
   const first = one.call(args);
-  await new Promise((r) => setTimeout(r, 20));
+  await until(() => release);
   assert.match((await mk().call(args)).content[0].text, /Another upload is in progress/);
   release();
   await first;
@@ -383,7 +398,7 @@ test('upload_file: the service reads the files and sends their contents, in frag
   const s2 = createMcpSession({ write: (l) => s2.out.push(JSON.parse(l)), browser, version: '0.8.0', uploadsDir: dir, uploads });
   s2.out = [];
   const pc = s2.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 'up-7', method: 'tools/call', params: { name: 'upload_file', arguments: args } }));
-  await new Promise((r) => setTimeout(r, 20));
+  await until(() => seenSignal);
   assert.equal(seenSignal.aborted, false);
   await s2.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'other' } }));
   assert.equal(seenSignal.aborted, false, 'another request id does nothing');
