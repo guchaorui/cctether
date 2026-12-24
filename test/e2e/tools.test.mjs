@@ -2822,9 +2822,11 @@ test('drag: HTML drag and drop, mouse and pointer drags, a frame, and the refusa
 test('drag stops sending input when a dialog opens, the page navigates, or the tab leaves the group', async () => {
   const tab = await openShared('/pages/drag.html');
   const box = { selector: '#box' };
+  // Counted from the press, however long the call takes to get there.
+  const oncePressed = (what) => pageEval(tab, `addEventListener('mousedown', () => setTimeout(() => { ${what}; }, 300), { once: true }), true`);
   // A dialog while the button is held: no more input, and the result says so (even though the
   // dialog is already handled by the time it comes back).
-  await pageEval(tab, 'setTimeout(() => alert("Stop"), 300), true');
+  await oncePressed('alert("Stop")');
   const held = call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
   await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
   let r = await held;
@@ -2838,7 +2840,7 @@ test('drag stops sending input when a dialog opens, the page navigates, or the t
   await pageEval(tab, 'window.events.splice(0)');
 
   // The page navigates while the button is held.
-  await pageEval(tab, 'setTimeout(() => { location.href = "/pages/nav-a.html"; }, 300), true');
+  await oncePressed('location.href = "/pages/nav-a.html"');
   r = await call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
   assert.ok(r.ok, JSON.stringify(r));
   t = r.r.content[0].text;
@@ -2847,8 +2849,9 @@ test('drag stops sending input when a dialog opens, the page navigates, or the t
 
   // The tab leaves the cctether group while the button is held.
   await ok('navigate', { tab, url: `${base}/pages/drag.html` });
+  await pageEval(tab, `addEventListener('mousedown', () => { document.title = 'pressed'; }, { once: true }), true`);
   const leaving = call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
-  await new Promise((res) => setTimeout(res, 400));
+  await until(() => swEval(`chrome.tabs.get(${tab}).then((t) => t.title === 'pressed')`), 'the press');
   await swEval(`chrome.tabs.ungroup(${tab})`);
   r = await leaving;
   const msg = r.ok ? r.r.content[0].text : r.message;
