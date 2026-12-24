@@ -97,6 +97,7 @@ export function explainCheck(t, r, { url, port, extensionId, local }) {
     case 'timeout': return t('check.why.timeout', { port: upstreamPort });
     case 'tls': return t('check.why.tls', { detail: r.detail ?? 'TLS' });
     case 'http':
+      if (local) return t('check.why.httpLocal', { status: r.status, port });
       return t(r.status === 502 || r.status === 503 || r.status === 504 ? 'check.why.http502' : 'check.why.http', {
         status: r.status, path: u.pathname, port,
       });

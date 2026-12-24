@@ -2,6 +2,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer as createWebServer } from 'node:http';
 import { createServer } from 'node:net';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,6 +66,22 @@ test('check names a taken port, and says what is true when the service is only s
   assert.match(taken.out, TAKEN(sb.port));
   assert.doesNotMatch(taken.out, /To start it now/, 'it can’t start');
   await release();
+});
+
+test('a web server of someone else on the new port: check does not look for a reverse proxy there', async (t) => {
+  const sb = await sandbox(t, { systemd: false });
+  assert.equal((await sb.setup({ yes: true, mode: 'local' })).code, 0);
+  const web = createWebServer((_req, res) => { res.writeHead(200); res.end('hello'); });
+  await new Promise((r) => web.listen(0, '127.0.0.1', r));
+  t.after(() => { web.closeAllConnections(); web.close(); });
+  const { port } = web.address();
+  // The settings changed while the service still runs with the old ones.
+  const cfg = JSON.parse(readFileSync(sb.P.config, 'utf8'));
+  writeFileSync(sb.P.config, JSON.stringify({ ...cfg, port }), { mode: 0o600 });
+  const c = await sb.check();
+  assert.ok(c.out.includes(`a web server answered “HTTP 200”: port ${port} belongs to another program.`), c.out);
+  assert.doesNotMatch(c.out, /reverse proxy/);
+  assert.match((await sb.check({ lang: 'zh' })).out, new RegExp(`${port} 端口现在是别的程序在用`));
 });
 
 test('the service of these settings, out of reach for commands, isn’t taken for another program', async (t) => {

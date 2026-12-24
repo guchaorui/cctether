@@ -7,7 +7,7 @@ import { ToolError, pausedError } from './tools/errors.js';
 const GROUP_COLOR = 'cyan';
 const NO_GROUP = -1; // chrome.tabGroups.TAB_GROUP_ID_NONE
 
-const SHARE_HINT = 'ask the user to share it (cctether toolbar button → "Share this tab", or drag it into the "cctether" tab group), or open the page yourself with open_tab';
+const HOW_TO_SHARE = '(cctether toolbar button → "Share this tab", or drag it into the "cctether" tab group)';
 
 // ---------------------------------------------------------------------------------------------
 // Restricted pages
@@ -176,7 +176,7 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
     }
     const tab = await getTab(tabArg);
     if (!(await isShared(tab))) {
-      throw new ToolError('not_shared', `Tab ${tabArg} is not shared with cctether, so it can't be used. To use it, ${SHARE_HINT}.`);
+      throw new ToolError('not_shared', `Tab ${tabArg} is not shared with cctether, so it can't be used. To use it, ask the user to share it ${HOW_TO_SHARE}, or open the page yourself with open_tab.`);
     }
     return tab;
   }
@@ -190,7 +190,7 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
   }
   const shared = await sharedTabs();
   if (!shared.length) {
-    throw new ToolError('no_tab', `No tab is shared with cctether yet. To use one, ${SHARE_HINT.replace('share it', 'share a tab')}.`);
+    throw new ToolError('no_tab', `No tab is shared with cctether yet. Open a page with open_tab, or ask the user to share a tab ${HOW_TO_SHARE}.`);
   }
   if (sessionId != null && !looks) {
     throw new ToolError('no_tab', "Not done: cctether doesn't know which tab you mean. Call list_tabs, then pass `tab`.");
