@@ -170,8 +170,19 @@ function consoleText(type, args) {
 const capText = (t) => ownCopy(t.length > CONSOLE_TEXT_MAX ? `${t.slice(0, CONSOLE_TEXT_MAX)}… (${t.length} chars)` : t);
 
 export function isContextGone(e) {
-  return e instanceof CdpError && /Cannot find context|context was destroyed|Execution context|Inspected target navigated|No frame/i.test(e.cdpMessage);
+  return e instanceof CdpError && /Cannot find context|uniqueContextId not found|context was destroyed|Execution context|Inspected target navigated|No frame/i.test(e.cdpMessage);
 }
+
+/** How long a navigation that seems to have come to nothing may still turn out otherwise (navWatch). */
+const CALLED_OFF_MS = 500;
+
+/**
+ * Whether a navigation (the st of navWatch) has come to an end: the document has loaded, stayed (only
+ * its address changed, or nothing new came), or can be used although it hasn't loaded: its HTML has
+ * been read and it changed its address itself, as pages with a router do when they are ready.
+ * Never while a further document is on its way.
+ */
+export const arrived = (st) => !st.pending && (st.loaded || st.stopped || (st.sameDoc && (st.interactive || !st.committed)));
 
 class TabSession {
   constructor(tabId) {
@@ -182,8 +193,9 @@ class TabSession {
     /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
     this.endReason = null;
     this.mainFrameId = null;
-    /** Main-frame navigations that committed since cctether attached. */
+    /** Main-frame navigations that committed since cctether attached, and when the last one did. */
     this.docGen = 0;
+    this.docSince = 0;
     this.busy = 0;
     /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
     this.lanes = new Map();
@@ -313,58 +325,167 @@ class TabSession {
     await this.waitFor(() => false, ms);
   }
 
-  /** Track main-frame navigation from now on. until() also ends when the session does. */
-  navWatch() {
-    const st = { requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [] };
+  /**
+   * Follow the main frame's navigations from now on. A navigation goes through these states, and st
+   * says which it has reached. What is said about a document is said anew with every commit.
+   *
+   * - asked for by the page, or begun by Chrome: requested, and pending until it has come to
+   *   something. The document there is still the old one. Beginning to load alone says nothing:
+   *   Chrome also reports that when only the address changes.
+   * - answered: the status and the type are kept by loader until the document with that loader is
+   *   there. (Another answer, a 204 for one, says nothing about the document that stays.)
+   * - committed: the new document is there (commits counts them): status, mime, error (the
+   *   network error, if it is Chrome's error page), bfcache.
+   * - its HTML has been read: interactive. It has loaded: loaded.
+   * - sameDoc: the address changed without a new document since the last commit.
+   * - came to nothing (a download, an empty answer, called off, "Leave site?" answered with no):
+   *   stopped, if no document had been committed before; else the one that is there goes on.
+   *
+   * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
+   * or the time is over. look(): something else that pred depends on has changed. calledOff():
+   * Chrome says that what is under way came to nothing. statusOf(loader): before its document is there.
+   * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
+   */
+  navWatch({ fresh = false } = {}) {
+    const st = {
+      requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
+      pending: false, interactive: false, mime: '', error: null,
+    };
+    let asked = false; // by the page; Chrome has not begun with it yet
+    let loader = null; // of the navigation Chrome has begun with
+    let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
+    let timer = null;
+    const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
+    const ask = () => {
+      asked = true;
+      clearTimeout(timer); // (that was about the one before)
+    };
+    const begun = (id) => {
+      asked = false;
+      loader = id;
+      st.requested = true;
+      st.stopped = false;
+    };
+    const nothingCame = () => {
+      asked = false;
+      loader = null;
+      if (!st.committed) {
+        st.requested = false;
+        st.stopped = true;
+      }
+    };
+    // Not at once: another navigation may be taking its place, or the document come after all (one
+    // from the back/forward cache is reported only after the loading has stopped).
+    const calledOff = () => {
+      const was = loader;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (loader !== was) return;
+        nothingCame();
+        look();
+      }, CALLED_OFF_MS);
+    };
+    const look = () => {
+      st.pending = asked || loader != null;
+      notify?.();
+    };
     const off = this.on((m, p) => {
       switch (m) {
         case 'Page.frameRequestedNavigation':
-          if (p.frameId === this.mainFrameId && (p.disposition ?? 'currentTab') === 'currentTab') st.requested = true;
+          if (p.frameId !== this.mainFrameId || (p.disposition ?? 'currentTab') !== 'currentTab') return;
+          st.requested = true;
+          st.stopped = false;
+          ask();
           break;
-        case 'Page.frameStartedLoading':
-          if (p.frameId === this.mainFrameId) st.requested = true;
+        // A page that sends the browser on as soon as it has loaded (<meta http-equiv="refresh">).
+        case 'Page.frameScheduledNavigation':
+          if (p.frameId !== this.mainFrameId || !/refresh/i.test(p.reason) || p.delay >= 1) return;
+          ask();
           break;
-        case 'Page.frameNavigated':
-          if (!p.frame.parentId) {
-            st.requested = st.committed = true;
-            st.commits++;
-            if (p.type === 'BackForwardCacheRestore') st.loaded = st.bfcache = true;
-          }
+        case 'Page.frameClearedScheduledNavigation': // Chrome begins with it in a moment, if at all
+          if (p.frameId !== this.mainFrameId || !asked) return;
+          calledOff();
+          return;
+        case 'Page.frameStartedNavigating':
+          if (p.frameId !== this.mainFrameId || /sameDocument/i.test(p.navigationType)) return;
+          begun(p.loaderId);
           break;
-        case 'Page.navigatedWithinDocument':
-          if (p.frameId === this.mainFrameId) st.sameDoc = true;
-          break;
-        case 'Page.loadEventFired':
-          if (st.committed) st.loaded = true;
-          break;
-        case 'Page.frameStoppedLoading':
-          if (p.frameId === this.mainFrameId) {
-            if (st.committed) st.loaded = true;
-            else if (st.requested) st.stopped = true;
-          }
+        case 'Network.requestWillBeSent': // (all that Chrome before 132 says about it)
+          if (p.type !== 'Document' || p.frameId !== this.mainFrameId || p.requestId !== p.loaderId) return;
+          begun(p.loaderId);
           break;
         case 'Network.responseReceived':
-          if (p.type === 'Document' && p.frameId === this.mainFrameId) st.status = p.response?.status ?? null;
+          if (p.type !== 'Document' || p.frameId !== this.mainFrameId) return;
+          answer(p.loaderId).status = p.response?.status ?? null;
+          break;
+        case 'Network.loadingFailed':
+          if (p.requestId !== loader) return;
+          answer(loader).error = p.errorText;
+          if (p.errorText !== 'net::ERR_ABORTED') return; // Chrome's error page follows
+          answer(loader).aborted = true;
+          calledOff();
+          return;
+        case 'Page.frameNavigated': {
+          if (p.frame.parentId || (fresh && p.frame.url === 'about:blank')) return;
+          const a = answers.get(p.frame.loaderId);
+          answers = new Map();
+          asked = false;
+          loader = null;
+          const bfcache = p.type === 'BackForwardCacheRestore';
+          st.requested = st.committed = true;
+          st.commits++;
+          st.loaded = st.interactive = st.bfcache = bfcache;
+          st.sameDoc = st.stopped = false;
+          st.status = a?.status ?? null;
+          st.mime = p.frame.mimeType ?? '';
+          st.error = p.frame.unreachableUrl ? a?.error || 'net::ERR_FAILED' : null;
+          break;
+        }
+        case 'Page.navigatedWithinDocument':
+          if (p.frameId !== this.mainFrameId) return;
+          st.sameDoc = true;
+          break;
+        case 'Page.domContentEventFired':
+          st.interactive = st.committed;
+          break;
+        case 'Page.loadEventFired':
+          st.loaded = st.interactive = st.committed;
+          break;
+        case 'Page.frameStoppedLoading':
+          if (p.frameId !== this.mainFrameId || asked) return; // asked: this ends the one before it
+          if (loader == null) {
+            st.loaded = st.committed;
+          } else if (answers.get(loader)?.aborted) {
+            nothingCame();
+            st.loaded = st.committed;
+          } else {
+            calledOff();
+            return;
+          }
           break;
         case 'Page.windowOpen':
           st.windowOpens.push(p.url);
-          break;
+          return;
+        case 'Page.javascriptDialogOpening':
         case 'cctether.detached':
           break;
         default:
           return;
       }
-      notify?.();
+      look();
     });
     const until = (pred, ms) => new Promise((resolve) => {
-      if (pred(st) || this.closed) { resolve(pred(st)); return; }
-      const timer = setTimeout(() => { notify = null; resolve(false); }, Math.max(0, ms));
+      const over = () => pred(st) || this.closed || this.dialog;
+      if (over()) { resolve(!!pred(st)); return; }
+      const time = setTimeout(() => { notify = null; resolve(false); }, Math.max(0, ms));
       notify = () => {
-        if (pred(st) || this.closed) { clearTimeout(timer); notify = null; resolve(pred(st)); }
+        if (over()) { clearTimeout(time); notify = null; resolve(!!pred(st)); }
       };
     });
-    return { st, until, stop: off };
+    const stop = () => { clearTimeout(timer); off(); };
+    const statusOf = (id) => answers.get(id)?.status ?? null;
+    return { st, until, look, calledOff, statusOf, stop };
   }
 
   /** The page's own script context in the main frame: { id, uniqueId }, or null if there is none now. */
@@ -499,6 +620,7 @@ class TabSession {
         if (!p.frame.parentId) {
           this.mainFrameId = p.frame.id;
           this.docGen++;
+          this.docSince = Date.now();
           this.addConsole({ t: Date.now(), level: 'info', source: 'cctether', text: `--- navigated to ${p.frame.url} ---`, where: '' });
         }
         break;
@@ -1030,6 +1152,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  loadingAt.delete(tabId);
   dropSession(tabId, 'tab_closed');
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
@@ -1057,7 +1180,14 @@ function recheckScope(tabIds) {
     s.scopeGen++;
   }
 }
+/**
+ * When each tab last came to another document (or address), by its id: what cctether has to go by
+ * for the time it wasn't attached to it.
+ */
+const loadingAt = new Map();
+export const cameToPageAt = (tabId) => loadingAt.get(tabId) ?? 0;
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === 'loading') loadingAt.set(tabId, Date.now());
   if ('groupId' in info && sessions.has(tabId)) recheckScope([tabId]);
 });
 chrome.tabs.onAttached.addListener((tabId) => { if (sessions.has(tabId)) recheckScope([tabId]); });

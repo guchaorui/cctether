@@ -2507,13 +2507,17 @@ export function cctetherPageLib() {
   function waitCheck(o) {
     let found = false;
     let desc = '';
+    // As for find, any white space is like any other: a no-break space, a line break, the tab
+    // between the cells of a table. (Text that is nothing else is looked for as it is.)
+    const want = norm(o.text);
+    const holds = (t) => t.includes(o.text) || (want !== '' && norm(t).includes(want));
     if (o.selector) {
       outer: for (const d of allDocs()) {
         const list = queryAll(d, o.selector);
         if (list.__error) return list;
         for (const el of list) {
           // Visible text only: a hidden "Ready" inside a visible box doesn't count.
-          if (rendered(el) && (!o.text || textOf(el).includes(o.text))) {
+          if (rendered(el) && (!o.text || holds(textOf(el)) || (!isHtml(el) && drawnText(el).some(holds)))) {
             found = true;
             desc = `[${ref(el)}] ${labelIn(el)}`;
             break outer;
@@ -2523,7 +2527,7 @@ export function cctetherPageLib() {
     } else {
       let where = null;
       for (const d of allDocs()) {
-        if ((d.body ? textOf(d.body) : d.documentElement.textContent || '').includes(o.text)) { found = true; where = d; break; }
+        if (holds(d.body ? textOf(d.body) : d.documentElement.textContent || '')) { found = true; where = d; break; }
       }
       // Located in the document the text was found in, not wherever something else matches.
       if (found && o.locate) {
@@ -2534,7 +2538,12 @@ export function cctetherPageLib() {
         }
       }
     }
-    return { found, desc, ready: document.readyState, doc: docToken, blind: frames().filter((f) => !f.doc).length };
+    return { found, desc, pdf: isPdf(), t0: performance.timeOrigin, blind: frames().filter((f) => !f.doc).length };
+  }
+
+  /** Does the tab show a PDF? All there is to see of it is drawn by Chrome's viewer. */
+  function isPdf() {
+    return document.contentType === 'application/pdf';
   }
 
   // ---- scrolling -------------------------------------------------------------------------------
@@ -2833,7 +2842,7 @@ export function cctetherPageLib() {
     focus, focusedOn, active, checkFocus, selectAllInFocused, focusedLength, forceClear, valueOf, selectOption,
     ddTarget, ddOptions, ddPick, ddFinal, ddShown, ddSettling, visibleOptions,
     scrollerInfo, scrollerStep, scrollerRestore, mainScroller,
-    waitCheck,
+    waitCheck, isPdf,
     scrollState, scrollTo, scrollByJs,
   };
   // What one call worked out about frames and positions is kept for that call only.
@@ -2861,17 +2870,22 @@ export const LIB_CALL = `function (name, args) {
 
 /**
  * Turns the result of the evaluate tool into JSON text. Called with Runtime.callFunctionOn on the
- * result object (so it runs in that object's world). `this` is the value.
+ * result object (so it runs in that object's world). `this` is the value. max: about how many
+ * characters to write out; the rest is only counted ("… N more"). Returns { json, cut }: cut says
+ * that there was more than max.
  */
-export const SERIALIZE_FN = `function (maxNodes) {
-  let budget = maxNodes || 20000;
-  const seen = new WeakSet();
+export const SERIALIZE_FN = `function (max) {
+  let room = max;
+  const LIST_MAX = 1000;
+  const KEYS_MAX = 500;
+  // The objects this one is in. Only one of these is circular; one that just appears twice isn't.
+  const inside = new Set();
   // Nodes of a frame's document come from another realm, where instanceof Node fails: ask Node's
   // own nodeType getter, which only works on real nodes (of any realm of this page).
   const nodeTypeOf = typeof Node === 'function' ? Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get : null;
   const isNode = (v) => {
     if (typeof Node === 'function' && v instanceof Node) return true;
-    if (!nodeTypeOf || v === null || typeof v !== 'object') return false;
+    if (!nodeTypeOf || v === null || typeof v !== 'object' || !('nodeType' in v)) return false; // (throwing for each object is slow)
     try { nodeTypeOf.call(v); return true; } catch (e) { return false; }
   };
   function nodeDesc(n) {
@@ -2883,17 +2897,39 @@ export const SERIALIZE_FN = `function (maxNodes) {
     if (n.classList && n.classList.length) s += '.' + [...n.classList].slice(0, 3).join('.');
     return s + '>';
   }
+  // The first n of a list, and how many more there are.
+  function some(items, length, n, one) {
+    const out = [];
+    let i = 0;
+    if (length) {
+      for (const x of items) {
+        if (i === n || room <= 0) break;
+        const y = one(x);
+        out.push(y === undefined ? null : y);
+        i++;
+      }
+    }
+    if (i < length) out.push('… ' + (length - i) + ' more');
+    return out;
+  }
+  function* each(list) { for (let i = 0; i < list.length; i++) yield list[i]; }
   function ser(v, depth) {
+    room -= 4;
     if (v === null) return null;
     const t = typeof v;
-    if (t === 'string' || t === 'boolean') return v;
+    if (t === 'string') {
+      const s = v.length > room && v.length > 100 ? v.slice(0, Math.max(room, 100)) + '… (' + v.length + ' characters)' : v;
+      room -= v.length;
+      return s;
+    }
+    if (t === 'boolean') return v;
     if (t === 'number') return Number.isFinite(v) ? v : String(v);
     if (t === 'bigint') return v.toString() + 'n';
     if (t === 'undefined') return undefined;
     if (t === 'symbol') return v.toString();
     if (t === 'function') return '[Function ' + (v.name || 'anonymous') + ']';
-    if (seen.has(v)) return '[Circular]';
-    if (--budget < 0) return '[…]';
+    if (inside.has(v)) return '[Circular]';
+    room -= 6;
     try {
       if (isNode(v)) return nodeDesc(v);
       if (typeof Window === 'function' && v instanceof Window) return '[Window]';
@@ -2902,31 +2938,33 @@ export const SERIALIZE_FN = `function (maxNodes) {
       if (v instanceof Error) return { name: v.name, message: v.message, stack: String(v.stack || '').split('\\n').slice(0, 6).join('\\n') };
       if (typeof Promise === 'function' && v instanceof Promise) return '[Promise]';
       if (depth > 8) return Array.isArray(v) ? '[Array(' + v.length + ')]' : '[Object]';
-      seen.add(v);
-      if (v instanceof Map) return { '[Map]': [...v].slice(0, 500).map(([k, x]) => [ser(k, depth + 1), ser(x, depth + 1)]) };
-      if (v instanceof Set) return { '[Set]': [...v].slice(0, 500).map((x) => ser(x, depth + 1)) };
-      if (ArrayBuffer.isView(v)) return Array.from(v.subarray ? v.subarray(0, 1000) : []);
+      inside.add(v);
+      const inner = (x) => ser(x, depth + 1);
+      if (v instanceof Map) return { '[Map]': some(v, v.size, KEYS_MAX, ([k, x]) => [inner(k) ?? null, inner(x) ?? null]) };
+      if (v instanceof Set) return { '[Set]': some(v, v.size, KEYS_MAX, inner) };
+      if (ArrayBuffer.isView(v)) return some(each(v), v.length || 0, LIST_MAX, inner);
       if (Array.isArray(v) || (typeof NodeList === 'function' && v instanceof NodeList) || (typeof HTMLCollection === 'function' && v instanceof HTMLCollection)) {
-        const out = [];
-        const n = Math.min(v.length, 1000);
-        for (let i = 0; i < n; i++) { const x = ser(v[i], depth + 1); out.push(x === undefined ? null : x); }
-        if (v.length > n) out.push('… ' + (v.length - n) + ' more');
-        return out;
+        return some(each(v), v.length, LIST_MAX, inner);
       }
-      if (typeof v.toJSON === 'function') { try { return ser(v.toJSON(), depth + 1); } catch (e) { /* fall through */ } }
+      if (typeof v.toJSON === 'function') { try { return inner(v.toJSON()); } catch (e) { /* fall through */ } }
       const out = {};
       const keys = Object.keys(v);
-      for (const k of keys.slice(0, 500)) {
+      let n = 0;
+      for (const k of keys) {
+        if (n === KEYS_MAX || room <= 0) break;
+        n++;
         let x;
-        try { x = ser(v[k], depth + 1); } catch (e) { x = '[Threw: ' + (e && e.message) + ']'; }
-        if (x !== undefined) out[k] = x;
+        try { x = inner(v[k]); } catch (e) { x = '[Threw: ' + (e && e.message) + ']'; }
+        if (x !== undefined) { out[k] = x; room -= k.length; }
       }
-      if (keys.length > 500) out['…'] = (keys.length - 500) + ' more keys';
+      if (n < keys.length) out['…'] = (keys.length - n) + ' more keys';
       return out;
     } catch (e) {
       return '[Unserializable: ' + (e && e.message) + ']';
+    } finally {
+      inside.delete(v);
     }
   }
   const r = ser(this, 0);
-  return r === undefined ? 'undefined' : JSON.stringify(r);
+  return { json: r === undefined ? 'undefined' : JSON.stringify(r), cut: room <= 0 };
 }`;

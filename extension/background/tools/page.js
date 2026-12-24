@@ -3,11 +3,11 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError } from './errors.js';
-import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout } from './util.js';
+import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage } from '../tabs.js';
 import {
-  dialogError, CdpError, isContextGone, detachedError, session,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, cameToPageAt,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
@@ -17,13 +17,25 @@ const text = (t) => ({ type: 'text', text: t });
 
 // ---- navigate ----------------------------------------------------------------------------------
 
+/** " (HTTP 200)", as far as it is known how the page came. */
+const howText = (st) => (st?.status ? ` (HTTP ${st.status})` : st?.bfcache ? ' (restored from the back/forward cache)' : '');
+
+/** What came of a navigation. ok: it has come to an end (debugger.js arrived); st: what was seen of it, null without the debugger. */
 function loadedText(t, st, ok, timeoutMs) {
-  const status = st?.status ? ` (HTTP ${st.status})` : st?.bfcache ? ' (restored from the back/forward cache)' : '';
+  const title = q(t.title || '(no title)', 100);
+  const pdf = st?.mime === 'application/pdf' ? ` ${PDF_NOTE}` : '';
   if (!ok) {
-    return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.`;
+    if (st && !st.committed) return `Still loading after ${timeoutMs} ms: there is no answer yet${t.url && ` from ${t.url}`}, so the tab still shows the page from before. Use wait_for to wait for something that only the new page has.`;
+    return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
   }
-  return `Loaded ${t.url}${status}: ${q(t.title || '(no title)', 100)}`;
+  if (st?.stopped) return `No new page came: the server may have sent a download or an empty response. The tab shows ${t.url}.`;
+  if (st && !st.committed) return `Went to ${t.url} within the same page (nothing was loaded): ${title}`;
+  if (st && !st.loaded) return stillLoading(t, st);
+  return `Loaded ${t.url}${howText(st)}: ${title}${pdf && `.${pdf}`}`;
 }
+
+/** A page that is there but hasn't loaded yet. */
+const stillLoading = (t, st) => `Opened ${t.url}${howText(st)}: ${q(t.title || '(no title)', 100)}. It can be used, but parts of it are still loading.`;
 
 /** navigate when the current page is restricted (no debugger): plain chrome.tabs calls. */
 async function navigateWithoutDebugger(ctx, args, timeoutMs) {
@@ -68,14 +80,17 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   }
   let msg = loadedText(t, st, ok, timeoutMs);
   if (args.wait_for) {
+    const what = waitWhat(args.wait_for);
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
       msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
+    } else if (st?.mime === 'application/pdf') {
+      msg += ` So it did not wait for ${what}.`;
     } else {
       const s = await session(tab.id, ctx);
       s.busy++;
       try {
-        msg += ` ${await afterLoad(s, args.wait_for, started + timeoutMs, reloading, loadedAt)}`;
+        msg += ` ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, reloading, loadedAt)}`;
       } finally {
         s.busy--;
         s.touch();
@@ -85,8 +100,11 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   return { content: [text(msg)], tab: t };
 }
 
+/** How many further pages navigate follows that a page sends the browser on to by itself after it has loaded. */
+const HOPS_MAX = 5;
+
 export async function navigate(ctx, args) {
-  const { tab, s, paused } = ctx;
+  const { tab, s, paused, deadline = Infinity } = ctx;
   if ((args.url == null) === (args.action == null)) {
     throw new ToolError('bad_args', 'Pass either `url`, or `action` ("back", "forward" or "reload").');
   }
@@ -96,65 +114,90 @@ export async function navigate(ctx, args) {
   const timeoutMs = args.timeout_ms ?? 30000;
   if (!s) return navigateWithoutDebugger(ctx, args, timeoutMs);
   const started = Date.now();
-  const left = () => Math.max(0, timeoutMs - (Date.now() - started));
+  const end = Math.min(started + timeoutMs, deadline);
+  const left = () => Math.max(0, end - Date.now());
+  const url = args.url != null ? normalizeUrl(args.url) : null;
+  if (url != null && await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+  let entryId = null;
+  if (args.action === 'back' || args.action === 'forward') {
+    const h = await s.guardDialog(s.send('Page.getNavigationHistory'));
+    const idx = h.currentIndex + (args.action === 'back' ? -1 : 1);
+    if (idx < 0 || idx >= h.entries.length) {
+      throw new ToolError('not_found', `There is no page to go ${args.action} to in this tab's history.`);
+    }
+    entryId = h.entries[idx].id;
+  }
   const w = s.navWatch();
+  // Chrome answers the command once the new document is there or has failed. All else is seen in
+  // the events, so nothing waits for that answer.
+  let refused = null;
+  const command = async () => {
+    const wait = { timeoutMs: left() + 1000 };
+    if (entryId != null) return s.send('Page.navigateToHistoryEntry', { entryId }, wait);
+    if (url == null) return s.send('Page.reload', { ignoreCache: false }, wait);
+    const { errorText, loaderId } = await s.send('Page.navigate', { url, transitionType: 'typed' }, wait);
+    if (errorText === 'net::ERR_ABORTED') w.calledOff();
+    else if (errorText) refused = notLoaded(url, errorText, w.statusOf(loaderId));
+    else if (!loaderId) w.st.sameDoc = true; // only the #hash changed
+  };
+  command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => w.look());
+  const over = (st) => refused || arrived(st);
   try {
-    let r;
-    if (args.url != null) {
-      const url = normalizeUrl(args.url);
-      if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
-      r = await s.raceDialog(s.send('Page.navigate', { url, transitionType: 'typed' }, { timeoutMs }));
-      if (r.value) {
-        const { errorText, loaderId } = r.value;
-        if (errorText && errorText !== 'net::ERR_ABORTED') {
-          throw new ToolError('not_found', `Could not load ${url}: ${errorText}. Check the address, and whether the site is reachable from the user's browser.`);
-        }
-        if (errorText === 'net::ERR_ABORTED') {
-          const t = await tabSummary(tab.id);
-          return { content: [text(`The navigation to ${url} was aborted (net::ERR_ABORTED): the server may have sent a download or an empty response. The tab shows ${t.url}.`)], tab: t };
-        }
-        if (!loaderId) w.st.sameDoc = true; // same-document navigation (only the #hash changed)
+    let t;
+    let wait = null; // what waiting for wait_for has come to while the page was loading
+    for (let hops = 0; ; hops++) {
+      if (args.wait_for) wait = await metWhileLoading(s, w, args.wait_for, end, () => refused);
+      else await w.until(over, left());
+      if (refused) throw refused;
+      if (s.closed) {
+        if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
+        // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
+        // tab still tells when it has loaded.
+        w.st.loaded = await waitTabComplete(tab.id, left(), paused);
+        if (paused()) throw detachedError(tab.id, 'paused');
+        return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), () => false, w.st);
       }
-    } else if (args.action === 'reload') {
-      r = await s.raceDialog(s.send('Page.reload', { ignoreCache: false }, { timeoutMs }));
-    } else {
-      const h = await s.guardDialog(s.send('Page.getNavigationHistory'));
-      const idx = h.currentIndex + (args.action === 'back' ? -1 : 1);
-      if (idx < 0 || idx >= h.entries.length) {
-        throw new ToolError('not_found', `There is no page to go ${args.action} to in this tab's history.`);
-      }
-      r = await s.raceDialog(s.send('Page.navigateToHistoryEntry', { entryId: h.entries[idx].id }, { timeoutMs }));
+      t = await tabSummary(tab.id);
+      if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
+      if (wait?.met || s.dialog || arrived(w.st) || !left()) break;
+      // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
+      // refresh of 0 s), and that one is meant. But not for ever.
+      if (w.st.loaded && hops >= HOPS_MAX) break;
     }
-    if (r.dialog) {
-      const t = await tabSummary(tab.id);
-      return { content: [text(`${dialogError(tab.id, r.dialog).message} The navigation waits for it.`)], tab: t };
-    }
-    let ok = await w.until((st) => st.loaded || st.sameDoc || st.stopped, left());
-    if (s.closed) {
-      if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
-      // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
-      // tab still tells when it has loaded.
-      ok = await waitTabComplete(tab.id, left(), paused);
-      if (paused()) throw detachedError(tab.id, 'paused');
-      return await afterRestrictedLoad(ctx, args, timeoutMs, started, ok, Date.now(), () => false, w.st);
-    }
-    // Taken right away. A navigation that finished (or stayed in the document) commits no more;
-    // one still loading after the timeout commits once more. Any other commit is another page.
-    const expected = ok ? w.st.commits : Math.max(1, w.st.commits);
+    // Taken right away: a further commit after this is another page.
+    const { st } = w;
+    const { commits } = st;
     s.resetWorld();
-    const t = await tabSummary(tab.id);
-    if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
-    let msg = loadedText(t, w.st, ok, timeoutMs);
-    if (args.wait_for) msg += ` ${await afterLoad(s, args.wait_for, started + timeoutMs, () => w.st.commits > expected)}`;
+    const title = q(t.title || '(no title)', 100);
+    let msg;
+    if (s.dialog) {
+      msg = st.committed ? `Opened ${t.url}${howText(st)}: ${title}. While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}`
+        : `${dialogError(tab.id, s.dialog).message} The navigation waits for it.`;
+      return { content: [text(msg)], tab: t };
+    }
+    if (st.error) throw notLoaded(t.url, st.error, st.status);
+    msg = loadedText(t, st, st.loaded || arrived(st), timeoutMs);
+    if (!args.wait_for) return { content: [text(msg)], tab: t };
+    const what = waitWhat(args.wait_for);
+    if (wait.met) msg = `${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
+    else if (st.stopped) msg += ` So it did not wait for ${what}.`;
+    else if (st.loaded || !st.committed && arrived(st)) msg += ` ${await afterLoad(ctx, s, args.wait_for, end, () => w.st.commits > commits)}`;
+    else if (st.committed) msg += ` ${notMetText(what, wait)}`;
     return { content: [text(msg)], tab: t };
   } finally {
     w.stop();
   }
 }
 
+/** The page could not be loaded: Chrome shows its own error page. */
+function notLoaded(url, errorText, status = null) {
+  return new ToolError('not_found', `Could not load ${url}: ${errorText}${status ? ` (HTTP ${status})` : ''}. Check the address, and whether the site is reachable from the user's browser.${localNote(url)}`);
+}
+
 // ---- read_page ---------------------------------------------------------------------------------
 
 const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
+const NOT_READABLE_PDF = `(${PDF_NOTE})`;
 const BODY_HIDDEN = 'the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot';
 
 export async function readPage({ s }, args) {
@@ -188,6 +231,8 @@ export async function readPage({ s }, args) {
       + `${r.shadows ? ` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
     body = r.html;
   }
+  // (Little enough to be a PDF: all of it is in Chrome's viewer. Asked only then, as it is one more round trip.)
+  if (body.length < 1000 && offset === 0 && await s.lib('isPdf')) body = NOT_READABLE_PDF;
   const p = page(body, offset, max);
   const out = untrusted(`${header}\n\n${p.slice}`) + [p.note, after].filter(Boolean).map((x) => `\n${x}`).join('');
   return { content: [text(out)] };
@@ -211,6 +256,7 @@ export async function find({ s }, args) {
     ? `text ${q(args.text, 200)}${args.selector != null ? ` among elements matching ${q(args.selector, 200)}` : ''}`
     : q(args.selector, 200);
   if (!r.count) {
+    if (await s.lib('isPdf')) return { content: [text(`Found nothing for ${what}. ${PDF_NOTE}`)] };
     return { content: [text((args.text != null ? `No visible element has ${what}.` : `No elements match ${what}.`) + (r.blind || ''))] };
   }
   const lines = r.items.map((it) => {
@@ -985,6 +1031,8 @@ async function removeColorScheme({ tab, s }) {
 // ---- evaluate ----------------------------------------------------------------------------------
 
 const EVAL_MAX = 20000;
+/** About how many characters of a result are written out at all, to say how long it is. */
+const EVAL_WALK_MAX = 200000;
 
 /** The page went away around a running expression (Chrome: "Inspected target navigated or closed", ...). */
 const navigatedError = () => new ToolError('navigated', 'The page navigated or reloaded while the expression was running (or just as it was about to start), so there is no result. '
@@ -995,44 +1043,79 @@ const navigatedError = () => new ToolError('navigated', 'The page navigated or r
 // the result of another call running at the same time.
 let evalSeq = 0;
 
-export async function evaluate({ tab, s }, args) {
-  const timeoutMs = args.timeout_ms ?? 10000;
+/** How long evaluate waits for a document that is just being set up to get a place to run scripts in. */
+const CONTEXT_MS = 1000;
+
+/**
+ * Where to run the script: the unique id of a context of the document that was there when the call
+ * came. A script is written for that page, and must not press the buttons of the next one, however
+ * the call is held up: while cctether attaches, waits, or while Chrome keeps the command back
+ * because the tab is waiting for a server. Chrome runs nothing for the id of a context that is gone.
+ */
+async function scriptContext({ tab, s, startedAt }, world) {
+  const gen = s.docGen;
+  if (s.docSince >= startedAt) throw await documentGone(tab.id);
+  // Nobody was watching the tab until cctether attached to it: go by what Chrome tells of any tab.
+  if (s.attachedAt >= startedAt) {
+    const now = await chrome.tabs.get(tab.id).catch(() => null);
+    if (now?.url !== tab.url || cameToPageAt(tab.id) >= startedAt) throw await documentGone(tab.id);
+  }
+  if (!s.mainContext()) await s.waitFor(() => s.docGen !== gen || s.mainContext(), CONTEXT_MS);
+  const main = s.mainContext();
+  if (s.closed) throw detachedError(tab.id, s.endReason);
+  if (s.docGen !== gen) throw await documentGone(tab.id);
+  if (!main) throw new ToolError('timeout', 'Nothing was run: the page has no place to run scripts in yet. It may be busy, or still starting: try again in a moment.');
+  if (world !== 'isolated') return main.uniqueId;
+  let id;
+  try {
+    id = await s.guardDialog(s.world());
+  } catch (e) {
+    if (s.docGen !== gen && isContextGone(e)) throw await documentGone(tab.id);
+    throw e;
+  }
+  // It may have been made in the document after that.
+  const own = s.contexts.get(id);
+  if (s.docGen !== gen || !own || s.contexts.get(main.id)?.uniqueId !== main.uniqueId) throw await documentGone(tab.id);
+  return own.uniqueId;
+}
+
+async function documentGone(tabId) {
+  const t = await tabSummary(tabId);
+  return new ToolError('navigated', 'Nothing was run: the tab went to another page (or reloaded) before the script could start, and it was meant for the page before. '
+    + `${t.shared ? `The tab is now at ${t.url} ${q(t.title, 100)}. ` : ''}Look at the page first (read_page), then run the script again if it is meant for this one.`);
+}
+
+export async function evaluate(ctx, args) {
+  const { tab, s, deadline = Infinity } = ctx;
   const world = args.world ?? 'page';
   const group = `cctether-eval-${++evalSeq}`;
+  const uniqueContextId = await scriptContext(ctx, world);
+  const timeoutMs = Math.max(1, Math.min(args.timeout_ms ?? 10000, deadline - Date.now()));
   const params = {
     expression: args.expression,
+    uniqueContextId,
     replMode: true,
     awaitPromise: true,
     returnByValue: false,
+    generatePreview: true, // of what it throws
     userGesture: true,
     timeout: timeoutMs,
     objectGroup: group,
   };
-  if (world === 'isolated') params.contextId = await s.guardDialog(s.world());
   const timeoutError = () => new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
   let r;
   const t0 = Date.now();
-  for (let attempt = 0; ; attempt++) {
-    try {
-      r = await s.raceDialog(s.send('Runtime.evaluate', params, { timeoutMs: timeoutMs + 500 }));
-      break;
-    } catch (e) {
-      if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
-      if (isContextGone(e)) {
-        // "Cannot find context with specified id" comes back before anything runs: the isolated
-        // world we had is from a page that's gone. Safe to run once in the new page's world. (A
-        // script cut off by a navigation gets "Inspected target navigated or closed" instead.)
-        if (world === 'isolated' && attempt === 0 && /Cannot find context/i.test(e.cdpMessage)) {
-          s.resetWorld();
-          params.contextId = await s.guardDialog(s.world());
-          continue;
-        }
-        throw navigatedError();
-      }
-      // A script stopped by Runtime.evaluate's own `timeout` ends with a bare "Internal error".
-      if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw timeoutError();
-      throw e;
-    }
+  try {
+    r = await s.raceDialog(s.send('Runtime.evaluate', params, { timeoutMs: timeoutMs + 500 }));
+  } catch (e) {
+    if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
+    // Refused before anything ran. (A script cut off by a navigation gets "Inspected target
+    // navigated or closed" instead.)
+    if (e instanceof CdpError && /Cannot find context|uniqueContextId not found/i.test(e.cdpMessage)) throw await documentGone(tab.id);
+    if (isContextGone(e)) throw navigatedError();
+    // A script stopped by Runtime.evaluate's own `timeout` ends with a bare "Internal error".
+    if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw timeoutError();
+    throw e;
   }
   const dialogResult = (d) => ({
     content: [text(`The expression opened a JavaScript ${d.type} dialog (${q(d.message, 200)}), so its result is not available. The page is frozen until the dialog is closed: call handle_dialog.`)],
@@ -1048,7 +1131,7 @@ export async function evaluate({ tab, s }, args) {
       if (left <= 0) throw timeoutError();
       let ar;
       try {
-        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false }, { timeoutMs: left }));
+        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: true }, { timeoutMs: left }));
       } catch (e) {
         if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
         if (isContextGone(e)) throw navigatedError();
@@ -1067,11 +1150,13 @@ export async function evaluate({ tab, s }, args) {
     let type = o.subtype && o.subtype !== 'null' ? o.subtype : o.type;
     if (o.subtype === 'null') type = 'null';
     let json;
+    let cut = false; // more than SERIALIZE_FN writes out
     if (o.objectId) {
       const sr = await s.guardDialog(s.send('Runtime.callFunctionOn', {
-        objectId: o.objectId, functionDeclaration: SERIALIZE_FN, arguments: [{ value: 20000 }], returnByValue: true,
+        objectId: o.objectId, functionDeclaration: SERIALIZE_FN, arguments: [{ value: EVAL_WALK_MAX }], returnByValue: true,
       }, { timeoutMs: 5000 })).catch((e) => { throw isContextGone(e) ? navigatedError() : e; });
-      json = sr.exceptionDetails ? `[could not serialise: ${exceptionToText(sr.exceptionDetails)}]` : String(sr.result.value);
+      if (sr.exceptionDetails) json = `[could not serialise: ${exceptionToText(sr.exceptionDetails)}]`;
+      else ({ json, cut } = sr.result.value);
       if (o.type === 'object' && o.className && !o.subtype && o.className !== 'Object') type = `object ${o.className}`;
     } else if (o.type === 'undefined') {
       json = 'undefined';
@@ -1082,7 +1167,7 @@ export async function evaluate({ tab, s }, args) {
     }
     let note = '';
     if (json.length > EVAL_MAX) {
-      note = `\nTruncated: showing ${EVAL_MAX} of ${json.length} characters. Return a smaller value (e.g. pick fields or slice) to see the rest.`;
+      note = `\nTruncated: showing ${EVAL_MAX} of ${cut ? 'more than ' : ''}${json.length} characters. Return a smaller value (e.g. pick fields or slice) to see the rest.`;
       json = `${json.slice(0, EVAL_MAX)}…`;
     }
     const where = world === 'isolated' ? 'isolated world' : 'page';
@@ -1102,37 +1187,132 @@ function waitWhat(c) {
 }
 
 /**
- * Poll until condition c ({ text?, selector?, gone?, doc? }) holds or `deadline` passes. Read-only:
- * it only looks at the page. With doc, only that document counts (changed: it navigated away).
- * Returns { met, changed?, first (it held at the first check), ms, desc }.
+ * Look for condition c ({ text?, selector?, gone? }) once: what the page says ({ found, desc, blind,
+ * pdf, t0 }), or null if it didn't answer (busy, frozen, or between two documents). Takes no longer
+ * than until the deadline (or half a second), and nothing is sent after that.
  */
-async function waitUntil(s, c, deadline) {
-  const started = Date.now();
-  let first = true;
-  let blind = 0; // frames that could not be searched, at the last check
-  for (;;) {
-    if (s.closed) throw detachedError(s.tabId, s.endReason);
-    if (s.dialog) throw dialogError(s.tabId, s.dialog);
-    let r = null;
+async function look(s, c, deadline) {
+  const end = Date.now() + Math.max(500, Math.min(3000, deadline - Date.now()));
+  const late = () => new ToolError('timeout', 'too late');
+  try {
+    return await withTimeout(s.lib('waitCheck', [{ text: c.text, selector: c.selector, locate: !c.gone && !c.selector }], {
+      timeoutMs: end - Date.now(), check: () => { if (Date.now() >= end) throw late(); },
+    }), end - Date.now(), late);
+  } catch (e) {
+    if (e instanceof ToolError && ['bad_args', 'dialog_open', 'stale_ref'].includes(e.code)) throw e;
+    return null; // (also when the tab was just lost, which the session may only hear a moment later)
+  }
+}
+
+const LOOK_MS = 200;
+/** Met while the page still loads: it must still be so this much later. */
+const STILL_MET_MS = 500;
+
+/**
+ * navigate's wait_for while the page still loads: look from the moment the new document is there,
+ * as a single image that never comes would hold up everything else. What is there early can still
+ * be replaced (a page that is sent on by a script, or draws itself anew): it counts if it is still
+ * there half a second later, in the same document, with no other one on its way.
+ * Returns { met: true, desc, ms, ... } if it was met; { met: false, looked } once the load is over
+ * (also for what was found just before: the caller looks again), or cut short, or time is up.
+ */
+async function metWhileLoading(s, w, c, deadline, refused) {
+  const { st } = w;
+  const over = () => refused() || (!st.pending && (st.loaded || st.stopped || (st.sameDoc && !st.committed)));
+  const left = () => deadline - Date.now();
+  let doc = 0; // the document looked at, by its commit
+  let since = 0;
+  let found = null;
+  let looked = false;
+  return whilePainting(s, s.tabId, async () => {
+    for (;;) {
+      await w.until(() => over() || (st.committed && !st.pending), left());
+      if (over() || s.closed || s.dialog || st.pending || !st.committed) return { met: false, looked };
+      if (doc !== st.commits) {
+        doc = st.commits;
+        since = Date.now();
+        found = null;
+        looked = false;
+      }
+      let r;
+      try { r = await look(s, c, deadline); } catch (e) {
+        if (s.dialog || s.closed) continue;
+        throw e;
+      }
+      if (doc !== st.commits || st.pending) { found = null; continue; } // it may have been another one
+      if (r) looked = true;
+      if (r?.found && found) return { ...r, met: true, first: false, ms: found.at - since };
+      found = r?.found ? { at: Date.now() } : null;
+      if (!found && left() <= 0) return { met: false, looked };
+      await w.until(() => over() || st.pending || doc !== st.commits, Math.min(found ? STILL_MET_MS : LOOK_MS, Math.max(0, left())));
+      if (st.pending) found = null;
+    }
+  });
+}
+
+/**
+ * Poll until condition c ({ text?, selector?, gone?, bound?, moved?, loadedAt? }) holds or
+ * `deadline` passes. Read-only: it only looks at the page. bound: only the document that is there
+ * now counts (changed: it navigated away; moved() says so too, and so does a document that began to
+ * load after loadedAt).
+ * If Chrome lets go of the tab (it does when a PDF opens in a frame, or a link to another program),
+ * the page is still there: cctether takes hold of it again and goes on.
+ * Returns { met, changed?, first (it held at the first check), looked (any check got an answer), ms, desc, pdf? }.
+ */
+async function waitUntil(ctx, s, c, deadline) {
+  const now = { started: Date.now(), met: false, first: true, looked: false, blind: 0, desc: '', t0: null };
+  for (let tries = 0; ; tries++) {
+    s.busy++;
     try {
-      r = await s.lib('waitCheck', [{ text: c.text, selector: c.selector, locate: !c.gone && !c.selector }], {
-        timeoutMs: Math.max(500, Math.min(3000, deadline - Date.now())),
-      });
-    } catch (e) {
-      if (e instanceof ToolError && ['bad_args', 'dialog_open', 'no_tab', 'stale_ref'].includes(e.code)) throw e;
-      // Navigation in progress or the page is busy: keep polling.
+      if (!s.closed && await whilePainting(s, s.tabId, () => poll(s, c, deadline, now))) return { ...now, ms: Date.now() - now.started };
+    } finally {
+      s.busy--;
+      s.touch();
     }
-    // Bound to one document (navigate's wait_for): another navigation ends the wait.
-    if (r && c.doc != null && r.doc !== c.doc) {
-      return { met: false, changed: true, first, ms: Date.now() - started, desc: '' };
+    if (s.endReason !== 'chrome' || tries === 20 || Date.now() >= deadline) throw detachedError(s.tabId, s.endReason);
+    s = await attachAgain(ctx, s);
+  }
+}
+
+/** The tab's new session after Chrome let go of it, or the old one if it is not to be had yet. */
+async function attachAgain(ctx, s) {
+  const { tabId } = s;
+  await sleep(250); // the frame that made Chrome let go of it is still loading
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  if (!t || ctx.paused() || await isRestrictedUrl(t.url)) throw detachedError(tabId, s.endReason);
+  try {
+    return await session(tabId, ctx);
+  } catch (e) {
+    if (ctx.paused()) throw detachedError(tabId, 'paused');
+    if (e.code !== 'restricted_url' && !e.detached) throw e;
+    return s;
+  }
+}
+
+/** waitUntil's checks in one session; what they find goes into `now`. False: Chrome let go of the tab. */
+async function poll(s, c, deadline, now) {
+  for (;;) {
+    if (s.closed) return false;
+    if (s.dialog) throw dialogError(s.tabId, s.dialog);
+    const r = await look(s, c, deadline);
+    if (r) {
+      now.looked = true;
+      now.blind = r.blind;
+      if (r.pdf) return now.pdf = true;
+      if (c.bound) {
+        now.t0 ??= r.t0;
+        if (r.t0 !== now.t0 || r.t0 > (c.loadedAt ?? Infinity)) return now.changed = true;
+      }
     }
-    if (c.moved?.()) return { met: false, changed: true, first, ms: Date.now() - started, desc: '' };
-    if (r) blind = r.blind;
-    if (r && r.found !== !!c.gone) return { met: true, first, ms: Date.now() - started, desc: r.desc, blind };
-    if (r) first = false;
-    if (Date.now() >= deadline) return { met: false, first, ms: Date.now() - started, desc: '', blind };
+    if (c.moved?.()) return now.changed = true;
+    if (r && r.found !== !!c.gone) {
+      now.desc = r.desc;
+      return now.met = true;
+    }
+    if (r) now.first = false;
+    if (Date.now() >= deadline) return true;
     // Often at first, then once a second for long waits.
-    await s.sleep(Math.min(Date.now() - started < 10000 ? 200 : 1000, Math.max(0, deadline - Date.now())));
+    await s.sleep(Math.min(Date.now() - now.started < 10000 ? LOOK_MS : 1000, Math.max(0, deadline - Date.now())));
   }
 }
 
@@ -1151,51 +1331,57 @@ function metText(c, w) {
     : `Found ${what} after ${secs} s.${at}`;
 }
 
-export async function waitFor({ s }, args) {
+/** Nothing on the page ever answered: whether it is there is not known. */
+const NOT_LOOKED = 'the page did not answer, so cctether could not look';
+
+export async function waitFor(ctx, args) {
+  const { tab, s, deadline = Infinity } = ctx;
   if (args.text == null && args.selector == null) {
     throw new ToolError('bad_args', 'Pass `text`, `selector`, or both.');
   }
   const timeoutMs = args.timeout_ms ?? 10000;
   const c = { text: args.text, selector: args.selector, gone: args.gone === true };
-  const w = await waitUntil(s, c, Date.now() + timeoutMs);
+  const w = await waitUntil(ctx, s, c, Math.min(Date.now() + timeoutMs, deadline));
+  if (w.pdf) throw new ToolError('not_found', `Did not wait: tab ${tab.id} shows a PDF, whose text cctether can't read. Take a screenshot to see it, and scroll to see more.`);
   if (w.met) return { content: [text(metText(c, w))] };
   const what = waitWhat(c);
+  if (!w.looked) {
+    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}. It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or reload it with navigate (action: "reload").`);
+  }
   throw new ToolError('timeout', c.gone
     ? `Waited ${timeoutMs} ms, but ${what} is still there.`
     : `Waited ${timeoutMs} ms, but ${what} did not appear.${blindText(w)} Check the page with read_page or screenshot, or wait longer with timeout_ms.`);
 }
 
+/** wait_for's condition was not met by the time navigate's time was up, with the page still loading. */
+function notMetText(what, w) {
+  return w.looked ? `So far, ${what} has not appeared: use wait_for to keep waiting, there is no need to load it again.`
+    : `But ${NOT_LOOKED} for ${what}: use wait_for.`;
+}
+
 /**
  * navigate's wait_for: after the load, wait for the condition in the time left. Not reaching it is
  * not an error: the page did load. Only the page that was just loaded counts: `moved()` says the
- * tab has committed another navigation since (when the caller watched the load), and the page's
- * document token is compared on every check. Returns a sentence.
+ * tab has committed another navigation since (when the caller watched the load), and every check
+ * compares the document. Returns a sentence.
  */
-async function afterLoad(s, cond, deadline, moved = () => false, loadedAt = null) {
-  const c = { text: cond.text, selector: cond.selector, moved };
+async function afterLoad(ctx, s, cond, deadline, moved = () => false, loadedAt = null) {
+  const c = { text: cond.text, selector: cond.selector, bound: true, moved, loadedAt };
   const what = waitWhat(c);
-  // The loaded page's token, retried while the page is busy right after a load. A dialog, or
-  // losing the tab, is reported at once.
-  let m = null;
-  while (!m && !moved() && Date.now() < deadline) {
-    try {
-      m = await s.lib('metrics', [], { timeoutMs: Math.max(500, Math.min(3000, deadline - Date.now())) });
-    } catch (e) {
-      if (e instanceof ToolError && ['dialog_open', 'no_tab'].includes(e.code)) throw e;
-      await sleep(100);
-    }
-  }
-  if (!m && !moved()) return `But cctether could not read the page before the time ran out, so it did not wait for ${what}: use wait_for.`;
   if (Date.now() >= deadline) return `There was no time left to wait for ${what}: use wait_for.`;
-  c.doc = m?.doc;
-  // Without a record of commits (cctether attached after the load), a document whose navigation
-  // started after the load had finished is another page (same address or not).
-  const away = moved() || (loadedAt != null && m != null && m.t0 > loadedAt);
-  const w = away ? { met: false, changed: true } : await waitUntil(s, c, deadline);
+  let w;
+  try {
+    w = await waitUntil(ctx, s, c, deadline);
+  } catch (e) {
+    if (e.code !== 'dialog_open') throw e;
+    return `But before ${what} appeared: ${e.message}`;
+  }
   if (w.met) return metText(c, w);
+  if (w.pdf) return `${PDF_NOTE} So it did not wait for ${what}.`;
   if (w.changed) {
     const t = await tabSummary(s.tabId);
-    return `But the page navigated again (now ${t.url}) before ${waitWhat(c)} appeared, so cctether stopped waiting. Check the page with read_page or screenshot.`;
+    return `But the page navigated again (now ${t.url}) before ${what} appeared, so cctether stopped waiting. Check the page with read_page or screenshot.`;
   }
-  return `But ${waitWhat(c)} did not appear within the remaining ${(w.ms / 1000).toFixed(1)} s (the page may still be rendering): use wait_for to keep waiting, there is no need to load it again.`;
+  if (!w.looked) return `But ${NOT_LOOKED} for ${what}: use wait_for.`;
+  return `But ${what} did not appear within the remaining ${(w.ms / 1000).toFixed(1)} s (the page may still be rendering): use wait_for to keep waiting, there is no need to load it again.`;
 }

@@ -63,6 +63,20 @@ export function utcOffset() {
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '0.0.0.0']);
 
 /**
+ * A sentence for an address that didn't load and that means another computer everywhere: Claude may
+ * run on a server, and the browser on a laptop. '' for any other address.
+ */
+export function localNote(url) {
+  let host;
+  try { host = new URL(url).hostname; } catch { return ''; }
+  if (!LOCAL_HOSTS.has(host) && !host.endsWith('.localhost') && !/^127\./.test(host)) return '';
+  return ` ${host} is the computer the browser runs on, which may not be the one you run on.`;
+}
+
+/** What Claude can do with a PDF, where its address and title have been said. */
+export const PDF_NOTE = "It is a PDF, whose text cctether can't read: take a screenshot to see it, and scroll to see more.";
+
+/**
  * Normalise a user/Claude-supplied URL. "example.com" → "https://example.com",
  * "localhost:3000" → "http://localhost:3000". Rejects javascript: URLs.
  */
