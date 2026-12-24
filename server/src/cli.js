@@ -25,7 +25,8 @@ Commands:
   daemon [--takeover]           Run the service in the foreground. With --takeover (the systemd service
                                 uses it), replace a copy that Claude Code started instead of exiting
   stop                          Stop the running service (an open Claude Code session starts it again, and so
-                                does systemd; to keep that one off: systemctl --user stop cctether)
+                                does systemd; to keep the background service off, close Claude Code, then:
+                                systemctl --user stop cctether)
   mcp                           MCP server on stdin/stdout (Claude Code runs this)
   version                       Print the version
 
@@ -271,6 +272,8 @@ export async function main(argv) {
         // Asked before: right after the stop systemd is between two states.
         const { systemdBringsBack } = await import('./shim.js');
         const comesBack = await systemdBringsBack(dir);
+        // An open session doesn't stay without a service either (shim.js), whoever started this one.
+        const sessions = (await adminRequest(P.socket, { cmd: 'status' }))?.mcpSessions ?? 0;
         const r = await adminRequest(P.socket, { cmd: 'stop' });
         if (!r?.ok && comesBack) {
           // It runs, but its control socket is gone, or systemd is between two tries to start it.
@@ -280,6 +283,7 @@ export async function main(argv) {
         }
         out(r?.ok ? 'Stopped.' : 'Not running.');
         if (comesBack) out('The background service will start it again in a few seconds. To keep it stopped: systemctl --user stop cctether');
+        if (sessions) out(`Claude Code is open (sessions: ${sessions}) and will start it again${comesBack ? ', too' : ' in a few seconds'}. To keep it stopped, close Claude Code first.`);
         return 0;
       }
 

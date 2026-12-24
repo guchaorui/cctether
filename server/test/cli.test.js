@@ -179,6 +179,30 @@ test('rotate and stop name the systemd command when the background service is me
   assert.match(u.run('stop').out, /^Not stopped: no service answers[^\n]*\nTo stop that: systemctl --user stop cctether\n$/, 'it still runs');
 });
 
+test('stop says so when an open session is going to start the service again', async (t) => {
+  const u = await user(t);
+  u.run('init', '--port', String(u.port));
+  const { socket } = paths(u.dir, u.env);
+  const connected = () => until(async () => (await adminRequest(socket, { cmd: 'status' }, 500))?.mcpSessions === 1);
+  await u.service();
+  const session = spawn(process.execPath, [CLI, 'mcp'], { env: u.env, stdio: ['pipe', 'ignore', 'inherit'] });
+  try {
+    await connected();
+    assert.match(u.run('stop').out, /^Stopped\.\nClaude Code is open \(sessions: 1\) and will start it again in a few seconds\. To keep it stopped, close Claude Code first\.\n$/);
+    await connected(); // it is true
+
+    // Systemd's is not the only one that comes back.
+    writeFileSync(join(u.home, 'bin', 'systemctl'), '#!/bin/sh\necho active\n');
+    u.unit(`[Service]\nEnvironment="CCTETHER_HOME=${u.dir}"\nExecStart=/x daemon\n`);
+    assert.match(u.run('stop').out, /^Stopped\.\nThe background service will start it again[^\n]*\nClaude Code is open \(sessions: 1\) and will start it again, too\. To keep it stopped, close Claude Code first\.\n$/);
+  } finally {
+    const gone = new Promise((r) => session.once('exit', r));
+    session.stdin.end();
+    await gone;
+    await adminRequest(socket, { cmd: 'stop' });
+  }
+});
+
 test('the service on a taken port: says so in a line, with a port that is free', async (t) => {
   const u = await user(t);
   const holder = createServer(() => {});
