@@ -3156,18 +3156,21 @@ test('mute_tab leaves other mutes alone; a tab that leaves the group is not touc
 });
 
 /**
- * Hold the `n`th chrome.tabGroups.get call (after it read the group) until the test opens the
+ * Hold the group check right before a change (after it read the group) until the test opens the
  * gate: the moment between "the group is checked" and "the tab is read again, then written".
  */
-const gateGroupGet = (n) => swEval(`(() => {
+const gateGroupGet = () => swEval(`(() => {
   const orig = chrome.tabGroups.get;
   self.__groupGetOrig = orig;
-  let calls = 0;
   self.__gateHit = false;
   self.__gate = new Promise((r) => { self.__openGate = r; });
   chrome.tabGroups.get = async function (...a) {
+    // Only the check right before a change. The worker also looks at groups for other reasons, for
+    // example after the group events of the step before.
+    const mine = !self.__gateHit && new Error().stack.includes('stillAllowed');
+    if (mine) self.__gateHit = 'soon';
     const r = await orig.apply(this, a);
-    if (++calls === ${n}) { self.__gateHit = true; await self.__gate; }
+    if (mine) { self.__gateHit = true; await self.__gate; }
     return r;
   };
   return true;
@@ -3180,9 +3183,9 @@ test('mute_tab decides from a read taken right before writing: leaving the group
   const tab = await openShared('/pages/sound.html?race');
   try {
     // The tab leaves the group while its group is checked: not written.
-    await gateGroupGet(2); // 1: resolveTab, 2: the check right before the write
+    await gateGroupGet();
     await runAsync('mute_tab', { tab });
-    await until(() => swEval('self.__gateHit'), 'the check to start');
+    await until(() => swEval('self.__gateHit === true'), 'the check to start');
     await swEval(`chrome.tabs.ungroup(${tab})`);
     await openGate();
     let r = await swEval('self.__pending');
@@ -3192,9 +3195,9 @@ test('mute_tab decides from a read taken right before writing: leaving the group
 
     // Its group is renamed while the group is checked (the group id stays the same): not written.
     await swEval(`chrome.tabs.ungroup(${tab}).then(() => chrome.tabs.group({ tabIds: [${tab}] })).then((g) => chrome.tabGroups.update(g, { title: 'cctether' }))`);
-    await gateGroupGet(2);
+    await gateGroupGet();
     await runAsync('mute_tab', { tab });
-    await until(() => swEval('self.__gateHit'), 'the check to start');
+    await until(() => swEval('self.__gateHit === true'), 'the check to start');
     await swEval(`chrome.tabs.get(${tab}).then((t) => chrome.tabGroups.update(t.groupId, { title: 'mine' }))`);
     await openGate();
     r = await swEval('self.__pending');
@@ -3204,9 +3207,9 @@ test('mute_tab decides from a read taken right before writing: leaving the group
     await rejoin(tab);
 
     // Paused during the check: not written.
-    await gateGroupGet(2);
+    await gateGroupGet();
     await runAsync('mute_tab', { tab });
-    await until(() => swEval('self.__gateHit'), 'the check to start');
+    await until(() => swEval('self.__gateHit === true'), 'the check to start');
     await swEval('self.__paused = true');
     await openGate();
     r = await swEval('self.__pending');
@@ -3219,9 +3222,9 @@ test('mute_tab decides from a read taken right before writing: leaving the group
     const { targetId } = await browser.cdp.send('Target.createTarget', { url: `chrome-extension://${loggerId}/act.html`, background: true });
     const other = await browser.cdp.attach(targetId);
     await until(() => other.evaluate('typeof chrome.tabs?.update === "function"').catch(() => false), 'the other extension\'s page');
-    await gateGroupGet(2);
+    await gateGroupGet();
     await runAsync('mute_tab', { tab, muted: false });
-    await until(() => swEval('self.__gateHit'), 'the check to start');
+    await until(() => swEval('self.__gateHit === true'), 'the check to start');
     await other.evaluate(`chrome.tabs.update(${tab}, { muted: true }).then(() => true)`);
     await openGate();
     r = await swEval('self.__pending');
