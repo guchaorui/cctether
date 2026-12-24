@@ -488,8 +488,8 @@ class TabSession {
    * told counts the news, so that one that came meanwhile is noticed.
    *
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
-   * or the time is over. look(): something else that pred depends on has changed. expect(from): the
-   * tab says that a page is on its way of which the debugger has told nothing; from is pendingFrom.
+   * or the time is over. look(): something else that pred depends on has changed. expect(from, to): the
+   * tab says that it is on its way to the address `to`, and the debugger has told nothing of it; from is pendingFrom.
    * calledOff(): Chrome says that what is under way came to nothing. statusOf(loader): before its
    * document is there.
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
@@ -504,6 +504,7 @@ class TabSession {
     let asked = false; // by the page; Chrome has not begun with it yet
     let loader = null; // of the navigation Chrome has begun with
     let byTab = null; // comingsOf when only the tab said that the page that is there had come
+    let goal = null; // where the tab is on its way to, if only the tab says so (expect)
     let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
     let timer = null;
@@ -527,13 +528,12 @@ class TabSession {
       st.requested = true;
       st.stopped = false;
     };
+    /** Was that only to another place in the page that is there, and it is at that place now? */
+    const onlyHere = () => st.expected && st.sameDoc && (st.url === null || goal?.split('#')[0] === st.url.split('#')[0]);
     const nothingCame = () => {
-      const onlyHere = st.expected && st.sameDoc; // the tab was only on its way within the page
+      const stopped = !onlyHere();
       news(null, null);
-      if (!st.committed) {
-        st.requested = false;
-        st.stopped = !onlyHere;
-      }
+      if (!st.committed) Object.assign(st, { requested: false, stopped });
     };
     const came = (doc) => {
       news(null, null);
@@ -591,12 +591,13 @@ class TabSession {
       if ((pending || (byTab != null && !st.loaded)) && timer == null && live) askTab(false);
       notify?.();
     };
-    const expect = (from = comingsOf(this.tabId)) => {
+    const expect = (from = comingsOf(this.tabId), to = null) => {
       if (!live || st.pending) return;
       st.requested = true;
       st.stopped = false;
       ask();
       st.expected = true;
+      goal = to;
       look();
       st.pendingFrom = from;
       calledOff(); // unless the tab is still on its way then
@@ -658,7 +659,7 @@ class TabSession {
           if (p.frameId !== this.mainFrameId) return;
           st.sameDoc = true;
           st.url = p.url;
-          if (st.expected) news(null, null); // that is what the tab was on its way to (if not, it still says so)
+          if (onlyHere()) news(null, null);
           else if (st.pending) st.pendingFrom++; // (the tab says that something has come then, too)
           break;
         case 'Page.domContentEventFired':

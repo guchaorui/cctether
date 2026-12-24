@@ -494,7 +494,7 @@ test('the watch on a tab: whatever the debugger leaves out, the tab tells, and n
       goes: () => { at = { ...at, status: 'loading', pendingUrl: 'http://x/b' }; },
       comes: () => { at = { status: 'loading', url: 'http://x/b' }; chrome.tabs.onUpdated.dispatch(${tab}, { status: 'loading' }, {}); },
       loads: () => { at = { ...at, status: 'complete' }; },
-      expect: () => w.expect(),
+      expect: (to) => w.expect(undefined, to),
       begins: (id) => tell('Page.frameStartedNavigating', { frameId: main, loaderId: id, navigationType: 'differentDocument' }),
       answers: (id) => tell('Network.responseReceived', { type: 'Document', frameId: main, loaderId: id, response: { status: 201 } }),
       commits: (id) => tell('Page.frameNavigated', { type: 'Navigation', frame: { id: main, loaderId: id, url: 'http://x/b', mimeType: 'text/html' } }),
@@ -524,7 +524,10 @@ test('the watch on a tab: whatever the debugger leaves out, the tab tells, and n
   await is('the same, and it had not loaded', [[5, 'begins', 'B'], [5, 'answers', 'B'], [slow, 'comes'], [5, 'commits', 'B']], { commits: 1, status: 201, loaded: false });
   await is('one that only the tab told of asks for another, which never comes', [[5, 'goes'], [5, 'expect'], [slow, 'comes'], [5, 'begins', 'C'], [slow, 'fails', 'C'], [600, 'loads']], { commits: 1 });
   await is('nothing came', [[5, 'begins', 'B'], [5, 'goes'], [5, 'loads'], [600, 'fails', 'B']], { commits: 0, loaded: false, stopped: true });
-  await is('nothing came, but the page changed its address', [[5, 'goes'], [5, 'expect'], [5, 'pushes'], [slow, 'loads']], { commits: 0, loaded: false, stopped: true });
+  await is('nothing came, but the page changed its address', [[5, 'goes'], [5, 'expect', 'http://x/b'], [5, 'pushes'], [slow, 'loads']], { commits: 0, loaded: false, stopped: true });
+  await is('the same, the other way round', [[5, 'goes'], [5, 'pushes'], [5, 'expect', 'http://x/b'], [slow, 'loads']], { commits: 0, loaded: false, stopped: true });
+  await is('only another place in the page', [[5, 'goes'], [5, 'expect', 'http://x/a#1'], [5, 'pushes'], [slow, 'loads']], { commits: 0, loaded: false });
+  await is('the same, the other way round', [[5, 'goes'], [5, 'pushes'], [5, 'expect', 'http://x/a#1'], [slow, 'loads']], { commits: 0, loaded: false });
 });
 
 test('a page that changes its own address and asks for one that never comes', async () => {

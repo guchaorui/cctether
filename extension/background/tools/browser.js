@@ -67,8 +67,10 @@ export async function arrivedSummary(s, w, tabId) {
     const to = t.url;
     if (t.shared) t.url = tab.url || '';
     const goesOn = t.shared && underWay(tab);
-    if (goesOn && !st.pending && !s.closed && w.st.told === st.told) {
-      w.expect(from);
+    // (Right after a move within the page the tab goes on saying so for some ms: that is no other page.)
+    const moved = goesOn && st.sameDoc && tellsOf(st, tab.pendingUrl) && looks < 5;
+    if (goesOn && !moved && !st.pending && !s.closed && w.st.told === st.told) {
+      w.expect(from, tab.pendingUrl);
       st = { ...w.st };
     }
     const now = w.st;
