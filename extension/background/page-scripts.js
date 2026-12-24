@@ -52,7 +52,13 @@ export function cctetherPageLib() {
    * Text (optionally within a selector) picks the one visible element with exactly that text or
    * name, and refuses when there is none or more than one (see byText).
    */
-  function resolve(t, { firstMatch = false } = {}) {
+  function resolve(t, opts) {
+    const el = findTarget(t, opts);
+    if (!el.__error) boxOf(el); // so that what is asked about its size next is answered right
+    return el;
+  }
+
+  function findTarget(t, { firstMatch = false } = {}) {
     // Numbers start again at 1 in every document: a caller that got a number from an earlier
     // call passes that document's token, so a navigation in between can't redirect it.
     if (t && t.doc != null && t.doc !== docToken) {
@@ -124,10 +130,22 @@ export function cctetherPageLib() {
   const vw = () => window.innerWidth || document.documentElement.clientWidth;
   const vh = () => window.innerHeight || document.documentElement.clientHeight;
 
+  /**
+   * el's box, asked for again if it seems to have no size. In parts of the page that Chrome has not
+   * laid out (content-visibility: auto; see notLaidOut) the first answer can be wrong: when the
+   * styles in several of them were read, the next question about a size, whatever it is about, lays
+   * out one part and forgets that the others still need it. A second question in such a part is
+   * answered right.
+   */
+  function boxOf(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0 ? r : el.getBoundingClientRect();
+  }
+
   function rendered(el) {
     if (typeof el.checkVisibility === 'function'
         && !el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })) return false;
-    const r = el.getBoundingClientRect();
+    const r = boxOf(el);
     return r.width > 0 || r.height > 0;
   }
 
@@ -324,7 +342,7 @@ export function cctetherPageLib() {
   }
 
   /** el's bounding box in the page's viewport. */
-  const topRect = (el) => shift(el.getBoundingClientRect(), docOffset(el.ownerDocument));
+  const topRect = (el) => shift(boxOf(el), docOffset(el.ownerDocument));
 
   /**
    * The part of the page's viewport where document d can be seen: inside every frame it is in,
@@ -698,7 +716,7 @@ export function cctetherPageLib() {
       if (foreign && t.trim()) { // SVG: a <title> or <defs> has no box
         const r = node.ownerDocument.createRange();
         r.selectNodeContents(node);
-        if (!r.getClientRects().length) return;
+        if (!r.getClientRects().length && !r.getClientRects().length) return; // twice: see boxOf
       }
       const keep = cs.whiteSpaceCollapse;
       if (keep === 'collapse' || keep === 'preserve-breaks') {

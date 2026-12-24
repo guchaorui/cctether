@@ -588,6 +588,24 @@ test('something in a part that is drawn only when it is scrolled in is really th
   await close(tab);
 });
 
+test('right after undrawn parts were read, what is in them is not taken for hidden', async () => {
+  // Once the styles in several such parts were read, Chrome's first answer about a size in each is "none".
+  const parts = Array.from({ length: 30 }, (_, i) => `<section><h2>Part ${i}</h2><svg width="200" height="60"><text y="20">Sales ${i}.</text><text y="40">Costs ${i}.</text></svg><button id="b${i}">Open ${i}</button></section>`).join('');
+  const tab = await open(page(`<style>section { content-visibility: auto; contain-intrinsic-size: auto 400px }</style>${parts}`));
+  const res = await sw.evaluate(`(async () => {
+    const run = (name, args) => self.cctether.runTool(name, { tab: ${tab}, ...args }).then((r) => r.content[0].text);
+    return [await run('read_page', {}), await run('read_page', { mode: 'interactive' }), await run('read_page', {}), await run('find', { selector: 'button', limit: 50 })];
+  })()`);
+  const all = Array.from({ length: 30 }, (_, i) => i);
+  const missing = (text, re) => all.filter((i) => !re(i).test(text));
+  assert.deepEqual(missing(res[0], (i) => new RegExp(`Sales ${i}\\.`)), [], 'the first label of each drawing');
+  assert.deepEqual(missing(res[0], (i) => new RegExp(`Costs ${i}\\.`)), [], 'the second label of each drawing');
+  assert.deepEqual(missing(res[1], (i) => new RegExp(`button "Open ${i}"`)), [], 'the list');
+  assert.match(res[1], /^30 interactive elements/m);
+  assert.deepEqual(missing(res[3], (i) => new RegExp(`button#b${i} "Open ${i}" at \\(\\d+, \\d+\\)`)), [], 'find');
+  await close(tab);
+});
+
 // ---- finding by text ---------------------------------------------------------------------------
 
 test('text in a long block is found; text spread over a long section still is not', async () => {
