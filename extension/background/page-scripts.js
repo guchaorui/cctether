@@ -605,6 +605,14 @@ export function cctetherPageLib() {
     else for (const box of [el, ...allInside(el)]) if (!out.has(box) && leavesOut(box)) add(box);
     return later;
   }
+  /**
+   * Is el, or a frame it is in, in such a part? Then it can still move once it has been scrolled in
+   * and drawn (see bringIn in tools/page.js).
+   */
+  function isLate(el) {
+    for (let e = el; e; e = hostFrame(e.ownerDocument)) if (notLaidOut(e).out.has(e)) return true;
+    return false;
+  }
   /** innerText, with what is not laid out yet. */
   const ownText = (el) => (notLaidOut(el).has(el) ? textOf(el) : el.innerText) ?? '';
 
@@ -1621,15 +1629,12 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /**
-   * Scroll the element into view and pick the point a user would click. late: the part of the
-   * page it is in was not drawn before, so it can still move (see bringIn in tools/page.js).
-   */
+  /** Scroll the element into view and pick the point a user would click. late: see isLate. */
   function point(o) {
     const el = resolve(o);
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
-    const late = notLaidOut(el).out.has(el);
+    const late = isLate(el);
     // Also scroll it in when a scrolling box around it cuts it off (an option far down a list),
     // even if that part of the box is inside the viewport.
     const r0 = el.getBoundingClientRect();
@@ -1749,7 +1754,7 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const d = el.ownerDocument;
     if (!plainDoc(d)) return transformedError(el);
-    const late = notLaidOut(el).out.has(el); // as in point()
+    const late = isLate(el);
     if (!fullyVisible(el)) {
       const v = d === document ? viewport() : docClip(d);
       const r0 = el.getBoundingClientRect();
@@ -2600,7 +2605,7 @@ export function cctetherPageLib() {
   function scrollTo(o) {
     const el = resolve(o);
     if (el.__error) return el;
-    const late = notLaidOut(el).out.has(el);
+    const late = isLate(el);
     scrollIntoViewCentered(el);
     const r = topRect(el);
     return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), ref: ref(el), doc: docToken, late };

@@ -608,6 +608,14 @@ test('something in a part that is drawn only when it is scrolled in is really th
   const at = JSON.parse(content(await inPage(tab, `(() => { const r = document.querySelector('#b33').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`)));
   assert.ok(Math.abs(at[0] - x) <= 1 && Math.abs(at[1] - y) <= 1, `said ${x}, ${y}; is at ${at}`);
   await close(tab);
+  // In a frame, it is the frame that moves.
+  const inner = page('<h3>Inner</h3><button onclick="parent.hit = true">In the frame</button>');
+  const framed = await open(page(`<style>.gap { height: 3000px } .far { content-visibility: auto; contain-intrinsic-size: auto 80px }</style>
+    <div class="gap"></div><div class="far"><p>Before</p><iframe src="${inner}" title="Inner" width="400" height="200"></iframe></div><div class="gap"></div>`));
+  await until('find', { tab: framed, text: 'In the frame' }, (t) => /button "In the frame"/.test(t));
+  await ok('click', { tab: framed, text: 'In the frame' });
+  assert.equal(content(await inPage(framed, 'window.hit')), 'true');
+  await close(framed);
 });
 
 test('right after undrawn parts were read, what is in them is not taken for hidden', async () => {
