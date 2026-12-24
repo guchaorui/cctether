@@ -40,9 +40,9 @@ let dir;
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'cctether-ui-'));
-  server = http.createServer((_req, res) => {
+  server = http.createServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    res.end('<!doctype html><title>A page</title><p>Hello</p>');
+    res.end(`<!doctype html><title>${req.url === '/other' ? 'Another page' : 'A page'}</title><p>Hello</p>`);
   });
   await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
   browser = await launchChrome({
@@ -515,6 +515,59 @@ test('a double-click on Share shares the tab, and one on Stop sharing stops it',
   await page.evaluate(`document.querySelector('.tab-card .btn').click()`);
   await until(shared, 'the tab to be shared');
   await page.evaluate(`chrome.runtime.sendMessage({ type: 'unpair' })`);
+});
+
+test('Share and "Stop sharing" act on the tab they were drawn for, whichever is in front by then', async () => {
+  // (No connection, so that the worker's own status, which sharing makes it write, never changes the page.)
+  const status = { ...CONNECTED, conn: 'unpaired', server: null, since: 0 };
+  await setState({ status, pairing: { ...PAIRING, pairedAt: Date.now() + 1e9 } });
+  await openTab(browser, `${site.url}other`);
+  const [a, b] = [site.tab, await tabOf(`${site.url}other`)];
+  await sw.evaluate(`chrome.tabs.ungroup([${a}, ${b}])`);
+  await open(POPUP);
+  // Chrome closes a popup when another tab comes to the front, so here only the answer changes.
+  await page.evaluate(`{ const { get } = chrome.tabs; self.front = ${a}; chrome.tabs.get = () => get.call(chrome.tabs, front); }`);
+  let n = 0;
+  const bring = async (tab) => { await page.evaluate(`self.front = ${tab}`); await write({ status: { ...status, attachedTabs: ++n } }); };
+  const card = `document.querySelector('.tab-card')`;
+  const button = (tab, label) => until(() => page.evaluate(`${card}?.querySelector('.tab-title').textContent === ${js(tab === a ? 'A page' : 'Another page')} && ${card}.querySelector('.btn:enabled')?.textContent === ${js(label)}`), `${label} for ${tab === a ? 'the first' : 'the other'} tab`);
+  const shared = () => sw.evaluate(`Promise.all([${a}, ${b}].map(async (id) => (await chrome.tabs.get(id)).groupId !== -1))`);
+  const click = async (meanwhile = () => {}) => {
+    const at = await middle('.tab-card .btn');
+    await mouse('mousePressed', at);
+    await meanwhile();
+    await sleep(150);
+    await mouse('mouseReleased', at);
+  };
+  const becomes = async (want, what) => {
+    await until(async () => (await shared()).some((s, i) => s !== was[i]), what);
+    assert.deepEqual(was = await shared(), want, what);
+  };
+  let was = await shared();
+  assert.deepEqual(was, [false, false]);
+
+  await button(a, 'Share');
+  await click(() => bring(b));
+  await becomes([true, false], 'shares the tab it was drawn for');
+  await button(b, 'Share');
+  await bring(a);
+  await button(a, 'Stop sharing');
+  await click(() => bring(b));
+  await becomes([false, false], 'takes back the tab it was drawn for');
+  // A button that looks the same is not still about the tab before.
+  await button(b, 'Share');
+  await bring(a);
+  await button(a, 'Share');
+  await click();
+  await becomes([true, false], 'shares the tab that is there now');
+  // The tab is gone, or the popup can't find it.
+  await button(a, 'Stop sharing');
+  await click(() => bring(-1));
+  await becomes([false, false], 'takes back the tab although it is not found');
+  await until(() => page.evaluate(`!${card}`), 'the card to go');
+  await bring(b);
+  await button(b, 'Share');
+  await setState();
 });
 
 test('on a local file the popup names the switch, on other closed pages it does not', async () => {

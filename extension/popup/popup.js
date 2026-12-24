@@ -16,7 +16,7 @@ let tabInfo = null;    // { shared, restricted } from the service worker
 let asked = 0;         // questions about the tab so far, and the latest of them that is answered
 let answered = 0;
 let tabBusy = false;
-let tabFailed = false;
+let tabFailed = null;  // the tab (its id) that could not be shared or taken back
 let busyAction = null;
 let zoom = 1;          // Chrome's default page zoom, which popups follow
 
@@ -200,11 +200,13 @@ function renderTab(t) {
   const title = tab.title || host || t('tabs.untitled');
   const where = tab.url?.startsWith('file:') ? fileOf(tab.url, title) : host;
 
+  // The tab is in an attribute: setChildren keeps a button that is equal to the new one, together
+  // with its handler, which would still be about the tab before.
   const button = restricted
     ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: true }, t('tabs.share'))
     : shared
-      ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.unshareLabel'), onclick: (e) => toggleShare(false, e) }, t('tabs.unshare'))
-      : h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.shareLabel'), onclick: (e) => toggleShare(true, e) }, t('tabs.share'));
+      ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: tabBusy || !tabInfo, 'data-tab': tab.id, 'aria-label': t('tabs.unshareLabel'), onclick: (e) => toggleShare(false, e) }, t('tabs.unshare'))
+      : h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: tabBusy || !tabInfo, 'data-tab': tab.id, 'aria-label': t('tabs.shareLabel'), onclick: (e) => toggleShare(true, e) }, t('tabs.share'));
 
   const card = h('div', { class: `tab-card${shared ? ' is-shared' : ''}${restricted ? ' is-restricted' : ''}` },
     avatar(host, restricted),
@@ -221,7 +223,7 @@ function renderTab(t) {
 
   // The tab-group hint is first-run help: shown until something has been shared.
   let foot = null;
-  if (tabFailed) foot = h('p', { class: 'msg tone-danger tab-msg' }, icon('alert', { size: 14 }), h('span', {}, t('tabs.failed')));
+  if (tabFailed === tab.id) foot = h('p', { class: 'msg tone-danger tab-msg' }, icon('alert', { size: 14 }), h('span', {}, t('tabs.failed')));
   else if (restricted) foot = h('p', { class: 'note tab-msg' }, icon('lock', { size: 14 }), h('span', {}, rich(t(isFile(tab) ? 'tabs.restrictedFile' : 'tabs.restricted'))));
   else if (!shared && count === 0) foot = h('p', { class: 'note tab-msg' }, icon('info', { size: 14 }), h('span', {}, t('tabs.hint')));
 
@@ -232,15 +234,15 @@ async function toggleShare(share, click) {
   // The second click of a double-click: "Stop sharing" has taken the place of "Share" by then, or
   // the other way round.
   if (click.detail > 1) return;
+  // Always the tab of the button, whichever one the popup is about by now: it is the one the user
+  // has read about, and taking it back must not be lost.
+  const tabId = Number(click.currentTarget.dataset.tab);
   tabBusy = true;
-  tabFailed = false;
+  tabFailed = null;
   render();
-  const r = await send(share ? MSG.shareTab : MSG.unshareTab, { tabId: tab.id });
+  const r = await send(share ? MSG.shareTab : MSG.unshareTab, { tabId });
   tabBusy = false;
-  if (!r.ok) {
-    if (r.error === 'restricted_url') tabInfo = { shared: false, restricted: true };
-    else tabFailed = true;
-  }
+  if (!r.ok && r.error !== 'restricted_url') tabFailed = tabId; // (closed to extensions: refreshTab finds out)
   await refreshTab();
   state = await loadState(); // the number of shared tabs, together with the card
   render();
