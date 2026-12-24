@@ -808,6 +808,18 @@ test('a PDF: read_page, find and wait_for say that its text cannot be read', asy
   assert.ok(r.ms < 4000, `${r.ms} ms`);
 });
 
+test('a PDF that is loaded again, or gone back to, has loaded', async () => {
+  // (Chrome lets go of the tab each time. The address is the one from before.)
+  const tab = await newTab('/plain');
+  const loadedIt = /^Loaded \/doc\.pdf( \(HTTP 200\))?: "[^"]*"/;
+  for (let i = 0; i < 2; i++) {
+    assert.match(await ok('navigate', { tab, url: `${base}/doc.pdf` }), loadedIt);
+    assert.match(await ok('navigate', { tab, action: 'reload' }), loadedIt);
+  }
+  await ok('navigate', { tab, url: `${base}/plain` });
+  assert.match(await ok('navigate', { tab, action: 'back' }), loadedIt);
+});
+
 test('wait_for goes on when Chrome lets go of the tab for a PDF frame', async () => {
   const tab = await newTab('/plain');
   await go(tab, '/latepdf');
