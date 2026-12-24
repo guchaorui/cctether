@@ -612,10 +612,14 @@ test('a call that changes the tab without the debugger, stopped at any moment', 
 });
 
 test('a screenshot that would bring the tab to the front, stopped at any moment', async () => {
-  // As if Chrome painted nothing for a tab in the background.
+  // As if Chrome painted nothing for a tab in the background: the picture comes once it is in front.
   await sw.evaluate(`self.realSend = chrome.debugger.sendCommand;
     chrome.debugger.sendCommand = (t, method, ...a) => (method === 'Page.captureScreenshot' && !self.trace.calls.includes('tabs.update')
-      ? new Promise(() => { self.waiting = true; }) : self.realSend(t, method, ...a)); true`);
+      ? (async () => {
+        self.waiting = true;
+        while (!self.trace.calls.includes('tabs.update')) await new Promise((r) => { setTimeout(r, 10); });
+        return self.realSend(t, method, ...a);
+      })() : self.realSend(t, method, ...a)); true`);
   const tab = await newTab('/form');
   // While it is still waiting for the first image.
   await shorterWaits((ms) => (ms === 8000 ? 300 : ms));

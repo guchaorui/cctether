@@ -373,18 +373,35 @@ export async function shotPoint(s, tabId, id, x, y) {
   const py = shot.y0 + y * shot.ry;
   let sx = m.scrollX;
   let sy = m.scrollY;
+  const scrollTo = async (part) => {
+    const r = await s.lib('scrollPageTo', [{ x: px, y: py, part }]);
+    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', `Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
+    sx = r.scrollX;
+    sy = r.scrollY;
+    note = ` (scrolled the page to y=${Math.round(sy)} first)`;
+  };
   const inside = () => px - sx >= 0 && py - sy >= 0 && px - sx < m.vw && py - sy < m.vh;
   let note = '';
   if (!inside() && shot.kind !== 'page') {
     throw new ToolError('bad_args', `That point of screenshot ${id} is outside the viewport now. Scroll it into view and take a new screenshot, or use a full-page screenshot.`);
   }
   if (!inside()) {
-    const r = await s.lib('scrollPageTo', [{ x: px, y: py }]);
-    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', `Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
-    sx = r.scrollX;
-    sy = r.scrollY;
+    await scrollTo();
     if (!inside()) throw new ToolError('bad_args', `Could not scroll page point (${Math.round(px)}, ${Math.round(py)}) of screenshot ${id} into the viewport.`);
-    note = ` (scrolled the page to y=${Math.round(sy)} first)`;
+  }
+  // A picture of the whole page shows fixed and sticky elements where they were in the window at
+  // that moment. With the page scrolled since, something else is there now, or they cover something else.
+  if (shot.kind === 'page' && (Math.abs(sx - shot.scrollX) > 1 || Math.abs(sy - shot.scrollY) > 1)) {
+    const look = () => s.lib('shotBars', [{ key: shot.key, px, py, x: px - sx, y: py - sy }]);
+    let b = await look();
+    for (const part of [0.5, 0.25, 0.75]) {
+      if (!b.over) break;
+      await scrollTo(part);
+      b = await look();
+    }
+    const again = 'Take a new screenshot and use its number.';
+    if (b.was) throw new ToolError('stale_screenshot', `Not done: that point of screenshot ${id} is on ${b.was}. ${again}`);
+    if (b.over) throw new ToolError('stale_screenshot', `Not done: ${b.over}, which does not scroll with the page, now covers what screenshot ${id} shows at that point. ${again}`);
   }
   // What is at the point itself: the frames there and the areas that scroll there must be as
   // the screenshot showed them (SPEC §5.2).
@@ -426,8 +443,12 @@ const PICTURE_LOST_MS = 1000;
  * call has ended (a dialog, a time limit): pictureRest. If the size was changed all the same, or
  * the answer went away with the page, the tab is put right after it.
  */
-function takePicture({ s, tab, docGen }, params, timeoutMs) {
+function takePicture({ s, tab, docGen, room }, params, timeoutMs) {
   const tabId = tab.id;
+  // For a picture of more than the window Chrome takes the scrollbars away. That would lay the page
+  // out anew (wider, so things are elsewhere), and it doesn't put them back by itself: hold the page
+  // at the size it has beside them, until the picture is over.
+  const hold = params.captureBeyondViewport ? room : null;
   const navigated = () => {
     throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
   };
@@ -438,7 +459,9 @@ function takePicture({ s, tab, docGen }, params, timeoutMs) {
   let size = null;
   const answer = (async () => {
     size = await tabSize(tabId);
+    const zoom = hold && await pageZoom(tabId);
     if (s.dialog) throw dialogError(tabId, s.dialog);
+    if (hold) sendViewport(s, hold, zoom).catch(() => {});
     const r = await s.send('Page.captureScreenshot', params, { timeoutMs });
     // Of which page it is can't be told then, nor whether that one had drawn anything yet.
     if (s.docGen !== docGen) navigated();
@@ -451,6 +474,8 @@ function takePicture({ s, tab, docGen }, params, timeoutMs) {
     if (gone) s.picture = null;
     const now = await tabSize(tabId);
     if (gone || (now && (now.width !== size.width || now.height !== size.height))) await fitTab(s, tabId);
+    else if (hold && s.viewport) await sendViewport(s, s.viewport, await pageZoom(tabId));
+    else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
 }
@@ -564,22 +589,32 @@ function scaleNote(cssPerPx, smaller) {
   return `rendered at ${z}× for detail${z < ELEMENT_MAX_SCALE - 0.01 ? ` (not ${ELEMENT_MAX_SCALE}×, ${why})` : ''}: 1 image px = ${r} CSS px.`;
 }
 
+/** How to get the rest of an element that the box it scrolls in cuts off (page-scripts.js cutByBox). */
+function boxNote(b) {
+  const start = `it is cut off by [${b.ref}] ${b.desc}, the box it scrolls in.`;
+  if (!b.y || b.frame) return `${start} Scroll that with scroll (ref: ${b.ref}, direction "${b.y ? 'down' : 'right'}") and take more screenshots.`;
+  return `${start} To capture all that scrolls in there, call screenshot with ref: ${b.ref} and full_page: true${b.x ? ' (as wide as the box is)' : ''}.`;
+}
+
 export async function screenshot(ctx, args) {
   const { tab, s } = ctx;
   if (s.unsettled) await fitTab(s, tab.id);
   if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot(ctx, args);
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
+  const element = args.ref != null || args.selector != null;
   let clip;
   let mode;
   let beyond = false;
   let cut = '';
   let m;
   const measure = async () => {
-    m = await s.lib('metrics', [{ shot: true }]);
-    ctx.docGen = s.docGen; // the page this is about (takePicture)
+    m = await s.lib('metrics', [{ shot: true, page: !element && !!args.full_page }]);
+    // For takePicture: the page this is about, and the room its scrollbars leave it, if it has any.
+    ctx.docGen = s.docGen;
+    ctx.room = (m.cw < m.vw || m.ch < m.vh) && m.cw > 0 && m.ch > 0 ? { width: m.cw, height: m.ch } : null;
   };
-  if (args.ref != null || args.selector != null) {
+  if (element) {
     const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });
     await measure();
     const x = Math.max(0, r.x + m.scrollX);
@@ -588,6 +623,7 @@ export async function screenshot(ctx, args) {
     beyond = r.x < 0 || r.y < 0 || r.x + r.width > r.vw || r.y + r.height > r.vh;
     if (clip.height > FULL_PAGE_MAX_HEIGHT) { clip.height = FULL_PAGE_MAX_HEIGHT; cut = ` Cut at ${FULL_PAGE_MAX_HEIGHT} CSS px tall.`; }
     if (r.cut) cut += ' Only the part that can be seen through its frame (iframe) is in the image.';
+    if (r.box) cut += ` Not all of it is in the image: ${boxNote(r.box)}`;
     mode = `element ${r.desc}`;
   } else if (args.full_page) {
     await measure();
@@ -606,7 +642,6 @@ export async function screenshot(ctx, args) {
   if (!(clip.width >= 1 && clip.height >= 1)) {
     throw new ToolError('no_element', 'There is nothing to capture (zero-size area).');
   }
-  const element = mode !== 'viewport' && mode !== 'full page';
   const fit = fitScale(clip.width, clip.height, element ? ELEMENT_MAX_SCALE : 1);
   const params = {
     format,

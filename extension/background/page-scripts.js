@@ -1754,6 +1754,25 @@ export function cctetherPageLib() {
     return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H };
   }
 
+  /**
+   * The box that el scrolls in, if that hides a part of el: { ref, desc, y: whether of its height, x: of
+   * its width, frame: whether it is in a frame }, or null. (Not a box that only a script can scroll: such
+   * a part is usually hidden on purpose.)
+   */
+  function cutByBox(el) {
+    const r = el.getBoundingClientRect();
+    let best = null;
+    for (const b of scrollers(el)) {
+      const cs = getComputedStyle(b.el);
+      const c = clipBy([{ el: b.el, x: b.x && SCROLLS_AUTO.test(cs.overflowX), y: b.y && SCROLLS_AUTO.test(cs.overflowY) }], r);
+      const x = c.left > r.left + 8 || c.right < r.right - 8;
+      const y = c.top > r.top + 8 || c.bottom < r.bottom - 8;
+      if (y || (x && !best)) best = { el: b.el, x, y };
+      if (y) break;
+    }
+    return best && { ref: ref(best.el), desc: tagDesc(best.el), x: best.x, y: best.y, frame: el.ownerDocument !== document };
+  }
+
   function elementRect(o) {
     const el = resolve(o);
     if (el.__error) return el;
@@ -1781,15 +1800,16 @@ export function cctetherPageLib() {
       cut = m.left > r.left + 0.5 || m.top > r.top + 0.5 || m.right < r.right - 0.5 || m.bottom < r.bottom - 0.5;
       r = { left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top };
     }
-    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, ...(late && { late, ref: ref(el), doc: docToken }) };
+    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, box: cutByBox(el), ...(late && { late, ref: ref(el), doc: docToken }) };
   }
 
   function metrics(o) {
     const se = document.scrollingElement || document.documentElement;
     return {
-      ...(o && o.shot ? shotState() : {}),
+      ...(o && o.shot ? shotState(!!o.page) : {}),
       dpr: window.devicePixelRatio || 1,
       vw: vw(), vh: vh(),
+      cw: se.clientWidth, ch: se.clientHeight, // without the scrollbars
       scrollX: window.scrollX, scrollY: window.scrollY,
       docW: Math.max(se.scrollWidth, document.documentElement.clientWidth),
       docH: Math.max(se.scrollHeight, document.documentElement.clientHeight),
@@ -1806,7 +1826,7 @@ export function cctetherPageLib() {
   // ---- what a screenshot showed (SPEC §5.2) ------------------------------------------------------
   // To check, before pressing at a point of a screenshot, that what is there now is what the
   // screenshot showed: the frames (position, document, scroll) and the scrolled areas.
-  const shotMarks = new Map(); // key -> WeakMap<Element, [scrollTop, scrollLeft]> (non-zero only)
+  const shotMarks = new Map(); // key -> { marks: WeakMap<Element, [scrollTop, scrollLeft]> (non-zero only), bars (barsShown) }
   let nextMark = 1;
   const tokens = new WeakMap(); // frame element or document -> token
   function tokenOf(x) {
@@ -1848,19 +1868,108 @@ export function cctetherPageLib() {
     return true;
   }
 
-  function shotState() {
+  /** Does this element keep its place in the window, or some distance of it, while the page scrolls? */
+  function stays(el) {
+    const cs = getComputedStyle(el);
+    return cs.position === 'fixed' || (cs.position === 'sticky' && !(cs.top === 'auto' && cs.bottom === 'auto' && cs.left === 'auto' && cs.right === 'auto'));
+  }
+  const pageRect = (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + window.scrollX, y: r.top + window.scrollY, w: r.width, h: r.height };
+  };
+  const sameRect = (a, b) => Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2 && Math.abs(a.w - b.w) <= 2 && Math.abs(a.h - b.h) <= 2;
+
+  const pageWide = (r) => r.w * r.h >= vw() * vh() * 0.9;
+
+  /**
+   * The fixed and sticky elements as a full-page screenshot shows them: a picture of the whole page
+   * has each of them once, where it is at the current scroll position. For each: where on the page,
+   * and which parts of it are on top (`seen`, a grid of points): one can lie behind the content, or be
+   * a big box that shows only something in a corner (`parts`: the places of what was met in it).
+   * What is outside the window can't be looked up: it counts as on top. So do the last ones if there
+   * are very many.
+   */
+  function barsShown(els) {
+    let left = 4000;
+    return els.map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
+      .filter(({ r }) => r.w >= 1 && r.h >= 1)
+      .sort((a, b) => a.r.w * a.r.h - b.r.w * b.r.h)
+      .map(({ el, r }) => {
+        const step = Math.max(8, Math.sqrt((r.w * r.h) / 500));
+        const cols = Math.ceil(r.w / step) + 1;
+        const rows = Math.ceil(r.h / step) + 1;
+        const seen = [];
+        const parts = new Set();
+        for (let k = 0; k < rows * cols; k++) {
+          const x = Math.min(r.x + (k % cols) * step, r.x + r.w - 1) - window.scrollX;
+          const y = Math.min(r.y + Math.floor(k / cols) * step, r.y + r.h - 1) - window.scrollY;
+          const hit = x >= 0 && y >= 0 && x < vw() && y < vh() && left-- > 0 ? pageElementFromPoint(x, y) : null;
+          seen.push(!hit || composedContains(el.deref(), hit));
+          if (hit && seen.at(-1)) parts.add(hit);
+        }
+        return { el, r, step, cols, rows, seen, parts: [...parts].map(pageRect).filter((p) => !pageWide(p)) };
+      });
+  }
+
+  /** Did the screenshot show bar b (barsShown) at page point (px, py)? */
+  function shownAt(b, px, py) {
+    const { r, step, cols, rows, seen, parts } = b;
+    const within = (a) => px >= a.x && py >= a.y && px < a.x + a.w && py < a.y + a.h;
+    if (!within(r)) return false;
+    const u = (px - r.x) / step;
+    const v = (py - r.y) / step;
+    const at = (i, j) => seen[Math.min(j, rows - 1) * cols + Math.min(i, cols - 1)];
+    if (step <= 8) return at(Math.round(u), Math.round(v));
+    // The grid of a big one is coarse: only between points that all show it, or on what they met.
+    if (parts.some(within)) return true;
+    const [i, j] = [Math.floor(u), Math.floor(v)];
+    return at(i, j) && at(i + 1, j) && at(i, j + 1) && at(i + 1, j + 1);
+  }
+
+  /** Is n, at viewport point (x, y), only the background of the page: as big as the window, with nothing behind it? */
+  function onlyBackground(n, x, y) {
+    if (!pageWide(pageRect(n)) || pageElementFromPoint(x, y) !== n) return false;
+    return document.elementsFromPoint(x, y).every((e) => composedContains(e, n));
+  }
+
+  /**
+   * For a point of full-page screenshot o.key, once the page is at another scroll position: is
+   * something else there now because an element stays in the window? o: page point px, py, which
+   * is viewport point x, y now. { was: the element the screenshot shows there, which has moved on }
+   * or { over: the one that covers the point now and is not there in the screenshot }, or {}.
+   */
+  function shotBars(o) {
+    const { bars } = shotMarks.get(o.key) ?? {};
+    if (!bars) return {};
+    for (const b of bars) {
+      if (!shownAt(b, o.px, o.py)) continue;
+      const el = b.el.deref();
+      if (!el || !el.isConnected) return { was: 'something that is gone now' };
+      if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: `${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
+    }
+    for (let n = pageElementFromPoint(o.x, o.y); n && !isRootEl(n); n = parentOf(n)) {
+      if (!stays(n)) continue;
+      const b = bars.find((x) => x.el.deref() === n);
+      if ((!b || !sameRect(pageRect(n), b.r)) && !onlyBackground(n, o.x, o.y)) return { over: tagDesc(n) };
+    }
+    return {};
+  }
+
+  function shotState(page) {
+    const fixed = [];
     const marks = new WeakMap();
     let n = 0;
     const scan = (root) => {
       for (const el of root.querySelectorAll('*')) {
         if (++n > 60000) return;
         if (el.scrollTop || el.scrollLeft) marks.set(el, [el.scrollTop, el.scrollLeft]);
+        if (page && el.ownerDocument === document && !isRootEl(el) && stays(el)) fixed.push(el);
         if (el.shadowRoot) scan(el.shadowRoot);
       }
     };
     for (const d of allDocs()) scan(d);
     const key = nextMark++;
-    shotMarks.set(key, marks);
+    shotMarks.set(key, { marks, bars: page ? barsShown(fixed) : null });
     while (shotMarks.size > 25) shotMarks.delete(shotMarks.keys().next().value);
     return { key, frames: frames().map((f) => ({ ...frameRecord(f), top: onTop(f.el) })) };
   }
@@ -1912,7 +2021,7 @@ export function cctetherPageLib() {
       if (!f) { out.push('the frame that was at that point is gone'); break; }
       if (r.top && !same(r, f.el)) { out.push('the frame that was at that point has changed'); break; }
     }
-    const marks = shotMarks.get(o.key);
+    const { marks } = shotMarks.get(o.key) ?? {};
     if (!marks) out.push('cctether no longer has its record of that screenshot');
     else {
       for (let n = h.el, i = 0; n && i < 5000; n = upNode(n), i++) {
@@ -1927,13 +2036,14 @@ export function cctetherPageLib() {
     return { changed: out };
   }
 
-  /** Scroll the page so that page point (x, y) is in the middle of the viewport. */
+  /** Scroll the page so that page point (x, y) is in the middle of the viewport, or at `part` of its height. */
   function scrollPageTo(o) {
     const se = document.scrollingElement || document.documentElement;
+    const top = o.y - vh() * (o.part ?? 0.5);
     try {
-      se.scrollTo({ left: o.x - vw() / 2, top: o.y - vh() / 2, behavior: 'instant' });
+      se.scrollTo({ left: o.x - vw() / 2, top, behavior: 'instant' });
     } catch {
-      se.scrollTo(o.x - vw() / 2, o.y - vh() / 2);
+      se.scrollTo(o.x - vw() / 2, top);
     }
     return { scrollX: window.scrollX, scrollY: window.scrollY, doc: docToken };
   }
@@ -3033,7 +3143,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
+    readText, interactive, html, find, point, pointNow, pressCheck, at, elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
     focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,
