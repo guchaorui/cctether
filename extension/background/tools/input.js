@@ -977,7 +977,7 @@ async function putText(t, args, cleared) {
   return { lines };
 }
 
-/** Is the page drawn at all? If not (a covered window, a busy computer), that nothing changed in it says nothing. */
+/** Is the page drawn at all? If not (on a busy computer, for one), that nothing changed in it says nothing. */
 const isDrawn = async ({ s, deadline }) => Date.now() < deadline && s.lib('drawn').catch((e) => { if (e.detached) throw e; return false; });
 
 async function insertText({ s, deadline, desc }, value, tooLate) {

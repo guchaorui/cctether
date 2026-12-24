@@ -209,7 +209,11 @@ textarea[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px color-mix(in srgb, v
 .about { padding: 8px 4px 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-2); }
 .about-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .about a { display: inline-flex; align-items: center; gap: 4px; }
-.sep { color: var(--text-3); }
+/* A dot stands in front of every part, in the gap. The one of a part that begins a line is cut off, so that no
+   line of a narrow window begins or ends with a dot. */
+.about-parts { gap: 4px 20px; clip-path: inset(-6px); }
+.about-parts > * { position: relative; }
+.about-parts > *::before { content: '·'; content: '·' / ''; position: absolute; left: -12px; color: var(--text-3); }
 .about code { font-size: 12px; }
 
 /* ------------------------------------------------------------------ dialog */
