@@ -680,7 +680,7 @@ async function pressKeys({ tab, s, deadline }, args) {
 // What has the focus decides how text goes in and what `clear` may do. typingKind in the page
 // library says what it is, for every way of getting here, and is asked again before each step.
 
-/** Some editors (Slate) take over a selection only a moment later. */
+/** Some editors (Slate, CKEditor) take over a selection only a moment later. */
 const SELECTION_MS = 150;
 /** How long an editor may take to show that it was cleared, or that text went in. */
 const SHOWN_MS = 1200;
@@ -829,12 +829,14 @@ async function clearFocused(t) {
     await s.sleep(50); // an editor that hasn't drawn its lines yet
   }
   if (start.unread) {
-    throw new ToolError('no_element', `cctether can't read what ${desc} shows, so it could not check that clear works there. Nothing was cleared or typed. Use press_key (Control+A, or Meta+A if the browser is on macOS, then Backspace), look at a screenshot, then type without clear.`);
+    throw new ToolError('no_element', `cctether can't read what ${desc} shows, so it could not check that clear works there. Nothing was cleared or typed. Use press_key: Control+A (Meta+A if the browser is on macOS), look at a screenshot to see what is selected, then Backspace, then type without clear.`);
   }
-  const empty = { cleared: 'it was empty already' };
+  const unseen = start.unseen ? "; this field can't be seen itself, so take a screenshot of what the page shows" : '';
+  const empty = { cleared: `it was empty already${unseen}` };
   if (!start.len) return empty;
   const nothing = late('Nothing was cleared or typed');
   if (kind !== 'field') {
+    if (start.selected) await s.sleep(SELECTION_MS);
     const r = await press(t, isMac() ? 'Meta+A' : 'Control+A', nothing);
     if (r.dialog) return { dialog: r.dialog, did: `Pressed the select-all keys in ${desc} to clear it. Nothing was deleted.` };
     await s.sleep(SELECTION_MS);
@@ -844,11 +846,11 @@ async function clearFocused(t) {
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
   const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
   if (kind === 'field') {
-    if (!(await left())) return { cleared: 'after clearing it' };
+    if (!(await left())) return { cleared: `after clearing it${unseen}` };
     inTime(deadline, late(`Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.'));
     const f = await change(s, 'forceClear', { ...o, when: 'while clearing' });
     if (f.dialog) return { dialog: f.dialog, did: `Emptied ${desc}. Look at it once the dialog is closed: the page may have put something back.` };
-    return { cleared: f.value.left ? 'after clearing it, but the page put something back' : 'after clearing it' };
+    return { cleared: `after clearing it${f.value.left ? ', but the page put something back' : ''}${unseen}` };
   }
   for (const until = Date.now() + SHOWN_MS; ;) {
     if (!(await left())) return { cleared: 'after clearing it' };

@@ -2131,6 +2131,31 @@ export function cctetherPageLib() {
     return { first: [first, first.data.search(SEEN_RE)], last: [last, last.data.search(LAST_SEEN_RE) + 1] };
   }
 
+  /** The selection in the document or shadow root that el is in. */
+  function selectionAt(el) {
+    const root = el.getRootNode();
+    return (root.getSelection ? root : el.ownerDocument).getSelection();
+  }
+
+  /**
+   * Is el only there to take the keys, with nothing of it to be seen: beside the page, hardly
+   * there or see-through (also by what is around it, or its frame)? Then the page draws what it
+   * shows somewhere else (Google Docs, spreadsheets), and the text in el is not that.
+   */
+  function outOfSight(el) {
+    for (let n = el; n; n = parentX(n)) {
+      if (getComputedStyle(n).opacity === '0') return true;
+      const frame = n !== el && isFrameEl(n);
+      if (n !== el && !frame) continue;
+      const { right, bottom, width, height } = n.getBoundingClientRect();
+      const W = n.ownerDocument.defaultView;
+      const ltr = getComputedStyle(n.ownerDocument.documentElement).direction === 'ltr'; // else the page can go on to the left
+      if ((ltr && right + W.scrollX <= 0) || bottom + W.scrollY <= 0) return true;
+      if (frame ? width <= 2 || height <= 2 : width <= 2 && height <= 2) return true;
+    }
+    return false;
+  }
+
   const SOMETHING = 'img, svg, picture, video, audio, canvas, iframe, object, table, hr, input, button, [contenteditable=false]';
 
   /** The lines a code editor shows now (only those in view exist), or null if it can't be read. */
@@ -2144,24 +2169,34 @@ export function cctetherPageLib() {
   }
 
   /**
-   * Before clearing: { len: 0 } if there is nothing to clear, { unread: true } for an editor that
-   * can't be read. A field's text is selected here; everywhere else real keys do it (its own
-   * script knows what "everything" is, also what isn't drawn).
+   * Before clearing: { len: 0 } if there is nothing to clear, { unread: true } for an editor whose
+   * text can't be read, unseen: whether that goes for what a field holds, too. A field's text is
+   * selected here; everywhere else real keys do it (its own script knows what "everything" is,
+   * also what isn't drawn). So nothing may be selected before them: a sheet can keep the text of
+   * its helper selected, and take the keys for all its cells (clearReady). selected: it was.
    */
   function clearStart(o) {
     const t = ready(o);
     if (t.__error) return t;
     if (t.kind === 'field') {
       try { t.el.select(); } catch { /* some input types can't be selected */ }
-      return { len: t.el.value.length };
+      return { len: fieldLeft(t.el), unseen: outOfSight(t.el) };
     }
     if (t.kind === 'code') {
       const lines = shownLines(t.code);
       // One that draws its lines may show empty ones only because of where it is scrolled to.
       return lines ? { len: t.code.line ? 1 : lines.join('').length } : { unread: true };
     }
-    return { len: SEEN_RE.test(t.host.innerText ?? '') || /\n./s.test(t.host.innerText ?? '') || t.host.querySelector(SOMETHING) ? 1 : 0 };
+    if (outOfSight(t.host)) return { unread: true };
+    const sel = selectionAt(t.host);
+    const selected = !!sel?.rangeCount && !sel.isCollapsed;
+    if (selected) sel.collapseToStart();
+    const shown = t.host.innerText ?? '';
+    return { selected, len: /[^\n\u200b-\u200d\u2060\ufeff]/.test(shown) || /\n./s.test(shown) || t.host.querySelector(SOMETHING) ? 1 : 0 };
   }
+
+  /** How much a field holds. Half a number or date in it counts, too: its value is empty then, but it shows that. */
+  const fieldLeft = (el) => el.value.length || (el.validity.badInput ? 1 : 0);
 
   /**
    * Right before Backspace: may it be pressed? In an editable area only if all of its text is
@@ -2171,10 +2206,11 @@ export function cctetherPageLib() {
   function clearReady(o) {
     const t = ready(o);
     if (t.__error) return t;
+    // (Backspace in an empty box can go on to what is before it, such as the last tag.)
+    if (t.kind === 'field' && !fieldLeft(t.el)) return { nothing: true };
     if (t.kind !== 'rich') return { ok: true };
     const { host } = t;
-    const root = host.getRootNode();
-    const sel = (root.getSelection ? root : host.ownerDocument).getSelection();
+    const sel = selectionAt(host);
     const ends = textEnds(host);
     if (!ends && (!sel?.rangeCount || sel.isCollapsed)) return { nothing: true };
     const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
@@ -2187,7 +2223,7 @@ export function cctetherPageLib() {
   function clearLeft(o) {
     const t = ready(o);
     if (t.__error) return t;
-    if (t.kind === 'field') return { left: t.el.value.length };
+    if (t.kind === 'field') return { left: fieldLeft(t.el) };
     if (t.kind === 'rich') return { left: textEnds(t.host) ? 1 : 0 };
     const lines = shownLines(t.code);
     return { left: lines && lines.length === 1 && !SEEN_RE.test(lines[0].replace(/[¶¤·]/g, '')) ? 0 : 1 };
@@ -2207,7 +2243,7 @@ export function cctetherPageLib() {
     const t = ready(o);
     if (t.__error) return t;
     setValue(t.el, '', 'deleteContentBackward');
-    return { left: t.el.value.length };
+    return { left: fieldLeft(t.el) };
   }
 
   /** Set a date or time field. The browser drops a value in another format: try it on a spare one first. */

@@ -60,6 +60,8 @@ const PAGES = {
       takes.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key === 'a') { e.preventDefault(); takes.dataset.all = 1; } if (e.key === 'Backspace') { e.preventDefault(); cells = takes.dataset.all ? 0 : cells - 1; } });
       moves.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key === 'a') getSelection().selectAllChildren(plain); if (e.ctrlKey && e.key === 'a') e.preventDefault(); });
     </script>`),
+  '/numbers': page('Numbers', `<input id="n" type="number" aria-label="N"> <input id="tags" aria-label="Tags" value="half">
+    <script>let gone = 0; tags.addEventListener('selectionchange', () => { if (tags.selectionEnd > tags.selectionStart) tags.value = ''; }); tags.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !tags.value) gone++; });</script>`),
   '/framed': page('Framed', `<iframe id="f" title="Mail" src="/mail" style="width:400px;height:120px"></iframe>`),
   '/mail': '<!doctype html><title>Mail</title><body contenteditable>Dear all</body>',
   // What has the focus but is no text field: keys do things to the cells and rows.
@@ -71,6 +73,28 @@ const PAGES = {
       if (e.ctrlKey && e.key === 'a') { all[box.id] = true; e.preventDefault(); }
       if (e.key === 'Backspace') for (const x of all[box.id] ? items : items.slice(0, 1)) x.textContent = '';
     });</script>`),
+  // Sheets that keep the focus on a helper: it holds what the cell says, selected, so that copying works.
+  // One is beside the page, one can be seen. Select-all is about the cells there.
+  '/sheet': page('Sheet', `
+    <table id="t"><tr><td>Ford</td><td>Volvo</td></tr></table>
+    <div id="off" contenteditable aria-label="Off" style="position:absolute;left:-9999px;width:50px;height:20px">Ford</div>
+    <div id="seen" contenteditable aria-label="Seen">Ford</div>
+    <textarea id="copy" aria-label="Copy" style="position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0">Ford</textarea>
+    <script>const keys = []; const cells = [...t.querySelectorAll('td')]; let all = false;
+      for (const el of [off, seen, copy]) {
+        el.addEventListener('focus', () => { if (el === copy) el.select(); else getSelection().selectAllChildren(el); });
+        el.addEventListener('keydown', (e) => {
+          keys.push(e.key);
+          if ((e.ctrlKey || e.metaKey) && e.key === 'a') { all = true; e.preventDefault(); }
+          if (e.key === 'Backspace') { for (const c of all ? cells : [cells[0]]) c.textContent = ''; if (el !== copy) e.preventDefault(); }
+        });
+      }</script>`),
+  // As Google Docs does it: the text is drawn on a canvas, and the keys go to an empty editable area in a frame beside the page.
+  '/docs': page('Docs', `<canvas id="c" width="400" height="100" style="border:1px solid"></canvas>
+    <iframe id="f" title="Keys" style="position:absolute;left:-10000px;top:0;width:1px;height:1px;border:0"></iframe>
+    <script>let doc = 'old text'; const d = f.contentDocument; d.body.innerHTML = '<div contenteditable role="textbox" aria-label="Document"></div>';
+      const e = d.body.firstChild; c.addEventListener('mousedown', (x) => { x.preventDefault(); e.focus(); });
+      e.addEventListener('beforeinput', (x) => { x.preventDefault(); doc += x.data ?? ''; });</script>`),
   // Editors of their own make, on the browser's EditContext: one draws its text into the page, one on a canvas.
   '/context': page('Context', `
     <div id="dom" tabindex="0" role="textbox" aria-label="Own">old text</div>
@@ -268,6 +292,45 @@ test('clear leaves alone what is no text field: cells, a list', async () => {
   }
   assert.deepEqual(await inPage('[grid.innerText, list.innerText]'), was);
   assert.match(await ok('type', { selector: '#list', text: 'x' }), /Note: it is not a text field/);
+});
+
+test('clear never takes the cells of a sheet for the text of the helper that has the focus', async () => {
+  await open('/sheet');
+  // Its text was selected before the select-all keys were pressed: that they selected it is not what that says.
+  assert.match(await fails('type', { selector: '#seen', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Seen": the select-all keys did not select its text .* Nothing was deleted or typed\./);
+  assert.deepEqual((await inPage('keys.splice(0)')).filter((k) => k.length > 1 && !/Control|Meta/.test(k)), [], 'no Backspace');
+  // One that can't be seen: what the page shows is not its text. Not one key.
+  for (const args of [{ selector: '#off' }, {}]) {
+    assert.match(await fails('type', { ...args, text: 'x', clear: true }, 'no_element'), /^cctether can't read what textbox "Off" shows, .* Nothing was cleared or typed\. Use press_key: Control\+A \(.*\), look at a screenshot to see what is selected, then Backspace, then type without clear\.$/);
+  }
+  assert.deepEqual(await inPage('[keys, t.innerText, off.textContent]'), [[], 'Ford\tVolvo', 'Ford']);
+  // A field is emptied as before, but the answer says that this is all it says.
+  assert.equal(await ok('type', { selector: '#copy', text: 'x', clear: true }), 'Typed 1 character into textbox "Copy" (after clearing it; this field can\'t be seen itself, so take a screenshot of what the page shows). Its value is now "x".');
+  await ok('close_tab', { tab });
+
+  await open('/docs');
+  await ok('click', { selector: '#c' });
+  assert.match(await fails('type', { text: 'new', clear: true }, 'no_element'), /^cctether can't read what textbox "Document" in frame "Keys" shows/);
+  assert.equal(await inPage('doc'), 'old text', 'not mixed with the new one');
+  assert.match(await ok('type', { text: ' and more' }), /^Typed 9 characters into textbox "Document"/);
+  assert.equal(await inPage('doc'), 'old text and more');
+});
+
+test('clear when the text is selected already, and what a field shows but does not tell', async () => {
+  await open('/rich');
+  await inPage('plain.focus(), getSelection().selectAllChildren(plain), 1');
+  assert.equal(await ok('type', { text: 'new', clear: true }), 'Typed 3 characters into textbox "Plain" (after clearing it). Its value is now "new".');
+  await inPage('plain.innerHTML = "&nbsp;&nbsp;", 1');
+  assert.match(await ok('type', { selector: '#plain', text: 'x', clear: true }), /\(after clearing it\)\. Its value is now "x"\./);
+  // A number field with half a number in it says that it is empty.
+  await open('/numbers');
+  await ok('type', { selector: '#n', text: '12e' });
+  assert.deepEqual(await inPage('[n.value, n.validity.badInput]'), ['', true]);
+  assert.equal(await ok('type', { selector: '#n', text: '', clear: true }), 'Typed 0 characters into spinbutton "N" (after clearing it). Its value is now "".');
+  assert.equal(await inPage('n.validity.badInput'), false);
+  // One that empties itself when its text is selected: Backspace would go on to what is before it.
+  assert.match(await ok('type', { selector: '#tags', text: 'x', clear: true }), /^Typed 1 character into textbox "Tags" \(it was empty already\)\./);
+  assert.equal(await inPage('gone'), 0);
 });
 
 // ---- code editors -----------------------------------------------------------------------------------
