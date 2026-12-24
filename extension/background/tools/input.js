@@ -886,7 +886,7 @@ async function putText(t, args, cleared) {
   const lines = [`Typed ${size} into ${to}.`];
   if (kind === 'blind') {
     lines.push("It is inside a frame cctether can't see into, so it can't check where the text went or what the field shows now; take a screenshot.");
-    if (manyLines) lines.push('If it is a code editor, it may have indented the lines itself or added brackets.');
+    if (manyLines) lines.push('If it is a code editor, it may have indented the lines itself or added brackets. If it is a terminal, the line breaks may be missing: send it line by line there, and press Enter with press_key.');
   } else if (kind === 'other') lines.push('Note: it is not a text field, so the text may not have gone anywhere; check with read_page.');
   return { lines };
 }

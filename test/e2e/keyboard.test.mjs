@@ -496,10 +496,10 @@ test('typing into a terminal stops when the focus moves, the page changes, a dia
 
 // ---- frames cctether can't see into ---------------------------------------------------------------------
 
-test('several lines into a frame of another site: a warning about code editors', async () => {
+test('several lines into a frame of another site: a warning about code editors and terminals', async () => {
   await open('/other-site?p=code-editor.html');
   await ok('click', { x: 200, y: 100 });
-  assert.match(await ok('type', { text: 'a\nb' }), /can't check where the text went .* take a screenshot\. If it is a code editor, it may have indented the lines itself or added brackets\.$/);
+  assert.match(await ok('type', { text: 'a\nb' }), /can't check where the text went .* take a screenshot\. If it is a code editor, it may have indented the lines itself or added brackets\. If it is a terminal, the line breaks may be missing: .* press_key\.$/);
   assert.match(await ok('type', { text: 'one line' }), /take a screenshot\.$/);
 });
 
