@@ -825,16 +825,19 @@ test('handle_dialog answers the dialog it read, and no other', async () => {
   await until(async () => (await open()) === 'one', 'the first dialog');
 
   // While the call is on its way, the user answers it in Chrome, and the page asks the next thing.
+  const session = `self.cctether.existingSession(${tab})`;
   const answer = async (args) => {
-    await hold('tabGroups\\.get', 2); // 1: whose tab, 2: the tab's address before
+    // Between reading the dialog and answering it, the call waits for a check of the tab's group.
+    const watched = await sw.evaluate(`${session}.scopeCheck = new Promise((r) => { self.checked = r; }).then(() => { ${session}.scopeCheck = null; }), ${session}.listeners.size`);
     const answering = call('handle_dialog', { tab, ...args }, S(9));
-    await held();
+    await until(() => sw.evaluate(`${session}.listeners.size > ${watched}`), 'the dialog to be read');
     return { answering };
   };
+  const goOn = () => sw.evaluate('self.checked(), true');
   let { answering } = await answer({ accept: true });
   await page.send('Page.handleJavaScriptDialog', { accept: false });
   await until(async () => (await open()) === 'two', 'the second dialog');
-  await letGo();
+  await goOn();
   let r = await answering;
   assert.equal(r.code, 'dialog_open', r.text);
   assert.match(r.text, new RegExp(`^Not done: the confirm dialog "one" was closed meanwhile, and a JavaScript confirm dialog saying "two" is open in tab ${tab} now\\.`));
@@ -843,7 +846,7 @@ test('handle_dialog answers the dialog it read, and no other', async () => {
   ({ answering } = await answer({ accept: true }));
   await page.send('Page.handleJavaScriptDialog', { accept: false });
   await until(async () => (await open()) === null, 'the second dialog to go');
-  await letGo();
+  await goOn();
   r = await answering;
   assert.equal(r.code, 'not_found', r.text);
   assert.match(r.text, /^Not done: the confirm dialog "two" in tab \d+ was closed before cctether could answer it\.$/);
