@@ -1408,6 +1408,20 @@ test('stopped while it is found out why a call failed: the answer says nothing o
   assert.doesNotMatch(r.text, /never/);
   await setPaused(false);
   await shorterWaits(null);
+
+  // A page that cctether can't even attach to.
+  await load(tab, 'chrome://version/');
+  await sw.evaluate('self.trace.calls = [], 1');
+  assert.match(await fails('find', { selector: '#go' }, S(12), 'restricted_url'), /chrome:\/\/version/);
+  await hold('tabs.get', await tabGets());
+  running = call('find', { selector: '#go' }, S(12));
+  await held();
+  await setPaused(true);
+  await letGo();
+  r = await running;
+  assert.equal(r.code, 'paused', r.text);
+  assert.doesNotMatch(r.text, /version/);
+  await setPaused(false);
   await ok('close_tab', { tab }, S(12));
 });
 
@@ -1427,7 +1441,7 @@ test('paused while a picture of more than the window is taken: the boxes of the 
   const tab = await newTab('/side', { active: true });
   const bars = () => inPage(tab, 'JSON.stringify([side.offsetWidth - side.clientWidth, document.adoptedStyleSheets.length])');
   const before = await bars();
-  const scrollbars = !before.startsWith('[0,'); // (a Mac's take up no room)
+  const width = (b) => JSON.parse(b)[0];
   for (const back of ['by the next call', 'with another picture', 'by the page itself']) {
     await ok('find', { tab, selector: '#side' }, S(12));
     if (back === 'by the page itself') { // (it waits for 30 s)
@@ -1447,7 +1461,7 @@ test('paused while a picture of more than the window is taken: the boxes of the 
     await letGo();
     assert.equal((await running).code, 'paused');
     const since = await bars();
-    if (scrollbars) assert.notEqual(since, before, `${back}: nothing to put back`);
+    if (width(before)) assert.equal(width(since), 0, `${back}: nothing to put back`); // (a Mac's take up no room)
     await setPaused(false);
     if (back === 'by the next call') await ok('find', { tab, selector: '#side' }, S(12));
     else if (back === 'with another picture') await ok('screenshot', { tab, full_page: true }, S(12));
@@ -1606,7 +1620,15 @@ test('navigate right after cctether has come to a tab whose page could not say w
       await sw.evaluate(`Object.assign(self.cctether.existingSession(${tab}), { mainFrameId: null, likelyFrame: ${guess ? `self.cctether.existingSession(${tab}).mainFrameId` : "'another'"} }), 1`);
       assert.match(await ok('navigate', { url: `${base}/nothing`, timeout_ms: 12_000 }, S(12)), /^No new page came/, what);
       await sw.evaluate(`Object.assign(self.cctether.existingSession(${tab}), { mainFrameId: null }), 1`);
-      assert.match(await ok('navigate', { url: `${base}/form?${guess}-${told}#there`, timeout_ms: 12_000 }, S(12)), /^Went to \S+#there within the same page/, what);
+      const within = async (args, to) => {
+        const from = Date.now();
+        await sw.evaluate(`Object.assign(self.cctether.existingSession(${tab}), { mainFrameId: null }), 1`);
+        assert.match(await ok('navigate', { ...args, timeout_ms: 12_000 }, S(12)), new RegExp(`^Went to \\S+${to} within the same page`), `${what}, ${js(args)}`);
+        assert.ok(Date.now() - from < 4000, `${what}, ${js(args)}: ${Date.now() - from} ms`);
+      };
+      await within({ url: `${base}/form?${guess}-${told}#there` }, '#there');
+      await within({ action: 'back' }, `${guess}-${told}`);
+      await within({ action: 'forward' }, '#there');
     }
   }
 });

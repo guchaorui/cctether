@@ -307,9 +307,9 @@ async function runPageTool(def, args, ctx) {
   let s = null;
   let began = false;
   /** Has the user paused, or taken the tab away, since the call began? t: the tab as it was a moment ago. */
-  const gone = async (session, t) => {
-    while (session.scopeCheck) await session.scopeCheck; // (it has begun, and takes a moment)
-    return paused() || cameBackSince(tab.id, since) || session.taken || !t.shared;
+  const gone = async (t) => {
+    while (s?.scopeCheck) await s.scopeCheck; // (it has begun, and takes a moment)
+    return paused() || cameBackSince(tab.id, since) || s?.taken || !t.shared;
   };
   try {
     const url = tab.pendingUrl || tab.url;
@@ -365,7 +365,7 @@ async function runPageTool(def, args, ctx) {
       result.tab ??= await tabSummary(tab.id);
       // The user has taken the page away since it answered: what it showed is not handed over any
       // more. (One that acted still tells what it did.)
-      if (s && (def.looks || def.reads) && await gone(s, result.tab)) throw detachedError(tab.id, s.endReason);
+      if ((def.looks || def.reads) && await gone(result.tab)) throw detachedError(tab.id, s?.endReason);
       if (lost) result.content.push({ type: 'text', text: lostNote(lost) });
       return result;
     } finally {
@@ -383,8 +383,8 @@ async function runPageTool(def, args, ctx) {
     let e = await why(err);
     // An error can hold something of the page, too: once that has been taken away, only how far the call
     // got is told (account). The last thing to wait for. (The tool may have noticed itself, and said so.)
-    if (s && !err?.detached && !['paused', 'not_shared'].includes(err?.code) && await gone(s, summary)) {
-      e = await why(Object.assign(detachedError(tab.id, s.endReason), { account: err?.account }));
+    if (!err?.detached && !['paused', 'not_shared'].includes(err?.code) && await gone(summary)) {
+      e = await why(Object.assign(detachedError(tab.id, s?.endReason), { account: err?.account }));
     }
     if (lost) e = withNote(e, lostNote(lost));
     if (e && typeof e === 'object') e.tab ??= summary;

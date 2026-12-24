@@ -145,6 +145,7 @@ export async function navigate(ctx, args) {
   const url = args.url != null ? normalizeUrl(args.url) : null;
   if (url != null && await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
   let entryId = null;
+  let goal = url && URL.canParse(url) ? new URL(url).href : null; // the address it goes to, if that is known
   if (args.action === 'back' || args.action === 'forward') {
     const h = await s.guardDialog(s.send('Page.getNavigationHistory'));
     const idx = h.currentIndex + (args.action === 'back' ? -1 : 1);
@@ -152,8 +153,9 @@ export async function navigate(ctx, args) {
       throw new ToolError('not_found', `There is no page to go ${args.action} to in this tab's history.`);
     }
     entryId = h.entries[idx].id;
+    goal = h.entries[idx].url;
   }
-  const w = s.navWatch({ own: true });
+  const w = s.navWatch({ own: true, to: goal });
   // Chrome answers the command once the new document is there or has failed. All else is seen in
   // the events, so nothing waits for that answer.
   let refused = null;

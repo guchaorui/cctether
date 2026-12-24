@@ -599,8 +599,9 @@ class TabSession {
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
    * own: the caller begins a navigation itself: a page still coming from the one before is left out. If it isn't
    * known which frame is the page's, the debugger's news of it may go by unseen: then the tab is asked from the start.
+   * to: the address it goes to, if known.
    */
-  navWatch({ fresh = false, own = false } = {}) {
+  navWatch({ fresh = false, own = false, to = null } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
       pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0, crashed: false,
@@ -610,7 +611,7 @@ class TabSession {
     let asked = false; // by the page; Chrome has not begun with it yet
     let loader = null; // of the navigation Chrome has begun with
     let byTab = null; // comingsOf when only the tab said that the page that is there had come
-    let goal = null; // where the tab is on its way to, if only the tab says so (expect)
+    let goal = to; // where the tab is on its way to, if only the caller or the tab says so (expect)
     let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
     let timer = null;
@@ -712,7 +713,7 @@ class TabSession {
     const within = (url = null) => {
       st.sameDoc = true;
       if (url !== null) st.url = url;
-      if (onlyHere()) news(null, null);
+      if (onlyHere() || (url === null && st.expected)) news(null, null);
       else if (st.pending && url !== null) st.pendingFrom++; // (the tab says that something has come then, too)
     };
     const off = this.on((m, p) => {
@@ -769,7 +770,7 @@ class TabSession {
           break;
         }
         case 'Page.navigatedWithinDocument':
-          if (!this.isMain(p.frameId)) return;
+          if (!this.isMain(p.frameId) && !(unsure && st.expected && p.url === goal)) return;
           within(p.url);
           break;
         case 'Page.domContentEventFired':
@@ -1339,7 +1340,7 @@ async function attach(tabId) {
     // The debugger's target has the id of the frame that the tab began with. (Only a page that Chrome had
     // prepared in advance brings a frame of its own, and then no frame has that id any more.)
     const targets = await chrome.debugger.getTargets().catch(() => []);
-    s.likelyFrame = targets.find((t) => t.tabId === tabId)?.id ?? null;
+    s.likelyFrame = targets.find((t) => t.tabId === tabId && t.type === 'page')?.id ?? null;
   }
   if (s.closed) throw detachedError(tabId, s.endReason);
   s.ready = true;
