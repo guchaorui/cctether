@@ -4,7 +4,7 @@ import { ToolError, pausedError, tooLateError } from './errors.js';
 import { q, clip, normalizeUrl, withTimeout, localNote, PDF_NOTE } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
-  isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
+  isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import { existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 
@@ -76,6 +76,25 @@ export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
   });
 }
 
+/**
+ * For such a wait: a function to ask now and then whether the user has paused or taken the tab away
+ * since the call (ctx) began, as there is no session here that would end. (That a tab is out of the
+ * group it knows a moment later.)
+ */
+export function lostTab({ paused, since }, tabId) {
+  let seen = scopeEventCount();
+  let out = false;
+  return () => {
+    const n = scopeEventCount();
+    if (n !== seen) {
+      seen = n;
+      out = false;
+      chrome.tabs.get(tabId).then(isShared).then((shared) => { if (scopeEventCount() === n) out = !shared; }, () => {});
+    }
+    return paused() || out || cameBackSince(tabId, since);
+  };
+}
+
 // ---- list_tabs ---------------------------------------------------------------------------------
 
 export async function listTabs(_args, { sessionId = null } = {}) {
@@ -140,6 +159,7 @@ export async function openTab(args, ctx) {
   }
   const from = Date.now();
   const left = () => Math.max(0, Math.min(from + 30000, deadline) - Date.now());
+  const lost = lostTab(ctx, id);
   let loaded = false;
   let t;
   try {
@@ -148,7 +168,7 @@ export async function openTab(args, ctx) {
     // has let go of the tab (it does for a PDF), the tab's own state has to do.
     for (let hops = 0; ; hops++) {
       if (w && !s.closed) loaded = await w.until(arrived, left());
-      if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), () => paused() || s?.endReason === 'left_group');
+      if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), lost);
       if (w && s.closed) w.st.loaded = loaded;
       t = await (w ? arrivedSummary(w, id) : tabSummary(id));
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
@@ -201,19 +221,29 @@ function loadNote(st, loaded, waited, url, dialog) {
  * Closing such a tab once more closes it without an answer, and what was entered there is lost.
  * running: the close_tab call is still waiting; gone: settles when the tab is closed (null if an
  * earlier instance of the worker told Chrome to: the ids are kept for the next one).
- * @type {Map<number, { running: boolean, gone: Promise<void> | null }>}
+ * @type {Map<number, { running: boolean, gone?: Promise<void> | null }>}
  */
 const closing = new Map();
 const CLOSING_KEY = 'closingTabs'; // chrome.storage.session
-const closingLoaded = (async () => {
-  const s = await chrome.storage.session.get(CLOSING_KEY);
-  for (const id of s[CLOSING_KEY] ?? []) closing.set(id, { running: false, gone: null });
-})().catch(() => {});
+let closingLoaded = null;
+/** Before anything is closed: what an earlier instance told Chrome. Fails, and is tried anew next time, if that can't be read. */
+function loadClosing() {
+  closingLoaded ??= (async () => {
+    const s = await chrome.storage.session.get(CLOSING_KEY);
+    for (const id of s[CLOSING_KEY] ?? []) closing.set(id, { running: false, gone: null });
+  })().catch((e) => { closingLoaded = null; throw e; });
+  return closingLoaded;
+}
+/** Resolves once the next instance of the worker would know it too. */
 function setClosing(tabId, mark) {
   if (mark) closing.set(tabId, mark);
   else closing.delete(tabId);
-  chrome.storage.session.set({ [CLOSING_KEY]: [...closing.keys()] }).catch(() => {});
+  return chrome.storage.session.set({ [CLOSING_KEY]: [...closing.keys()] });
 }
+const notClosing = (tabId) => { setClosing(tabId, null).catch(() => {}); };
+chrome.tabs.onRemoved.addListener((tabId) => {
+  loadClosing().then(() => { if (closing.get(tabId)?.gone === null) notClosing(tabId); }, () => {});
+});
 /** For handle_dialog: settles when a tab that close_tab has asked to close is gone; null if none was. */
 export const closingTab = (tabId) => closing.get(tabId)?.gone ?? null;
 
@@ -237,7 +267,8 @@ export async function closeTab(args, ctx) {
 async function closeAsked(tab, ctx) {
   const { id } = tab;
   const { paused, deadline } = ctx;
-  await closingLoaded;
+  const cantNote = (e) => { throw new ToolError('internal', `Not done: Chrome's storage failed (${e?.message ?? e}), and without it a second close could skip a question of the page ("Leave site?") and lose what was entered. Try again, or ask the user to close the tab.`); };
+  await loadClosing().catch(cantNote);
   // Only an attached tab tells about its dialogs. Where that isn't possible (or takes too long),
   // close it without. (A discarded tab has no page to ask, and attaching would load it again.)
   if (!tab.discarded && !(await isRestrictedUrl(tab.pendingUrl || tab.url))) {
@@ -250,7 +281,7 @@ async function closeAsked(tab, ctx) {
     // isn't waiting for one any more.
     const mark = closing.get(id);
     const answers = s && await s.send('Runtime.evaluate', { expression: '1' }, { timeoutMs: 1000 }).then(() => true, () => false);
-    if (answers && closing.get(id) === mark) setClosing(id, null);
+    if (answers && closing.get(id) === mark) notClosing(id);
   }
   await stillAllowed(ctx, id);
   if (s?.dialog) throw dialogError(id, s.dialog);
@@ -258,14 +289,22 @@ async function closeAsked(tab, ctx) {
     throw new ToolError('busy', closing.get(id).running ? `Not done: another close_tab for tab ${id} is still under way.`
       : `Not done: Chrome was asked to close tab ${id} before, and it is still open: the page may be asking the user whether to leave. Closing it again would skip that question and lose what was entered. Ask the user to look at the tab.`);
   }
-  const mark = { running: true, gone: null };
-  setClosing(id, mark);
+  const mark = { running: true, gone: undefined };
   // Only while this close stands: once it was called off ("Cancel"), the tab closes some other day.
   const ended = () => {
     if (closing.get(id) !== mark) return false;
-    setClosing(id, null);
+    notClosing(id);
     return true;
   };
+  try {
+    await setClosing(id, mark).catch(cantNote);
+    // Once more, as that took a moment.
+    await stillAllowed(ctx, id);
+    if (s?.dialog) throw dialogError(id, s.dialog);
+  } catch (e) {
+    ended();
+    throw e;
+  }
   mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, ctx) : undefined), (e) => { ended(); throw e; });
   mark.gone.catch(() => {});
   const waitMs = Math.max(0, Math.min(s ? CLOSE_MS : CLOSE_BLIND_MS, deadline - Date.now()));
@@ -315,15 +354,15 @@ export function mutedBy(info, selfId = chrome.runtime.id) {
 /**
  * Right before a direct chrome.tabs / chrome.windows change made for a call (ctx): may it still be
  * made? Returns the tab as it is now, so the caller decides from it (mutedInfo too) and makes the
- * change with nothing awaited in between. Throws not_shared or no_tab if the tab left the group or
- * was closed, paused if the user paused cctether since the call began, timeout after its deadline,
- * and why the call's debugger session (ctx.s) is over, if it is.
+ * change with nothing awaited in between. Throws not_shared or no_tab if the tab left the group
+ * (since the call began: ctx.since) or was closed, paused if the user paused cctether since then,
+ * timeout after its deadline, and why the call's debugger session (ctx.s) is over, if it is.
  *
  * Read are the tab, its group, then the tab again (it may have left the group while the group was
  * read). If a tab or group event came in meanwhile (a rename keeps the group id), all of it again.
  * Chrome can't check and change in one step: what remains is the time of one call.
  */
-export async function stillAllowed({ paused = () => false, deadline = Infinity, s = null }, tabId) {
+export async function stillAllowed({ paused = () => false, deadline = Infinity, s = null, since = Infinity }, tabId) {
   const get = () => chrome.tabs.get(tabId).catch(() => { throw new ToolError('no_tab', `Tab ${tabId} was closed.`); });
   for (let i = 0; i < 5; i++) {
     const n = scopeEventCount();
@@ -333,13 +372,14 @@ export async function stillAllowed({ paused = () => false, deadline = Infinity, 
     if (paused()) throw pausedError();
     if (s?.closed) throw detachedError(tabId, s.endReason);
     if (!shared || again.groupId !== t.groupId) throw new ToolError('not_shared', `Tab ${tabId} left the cctether group, so cctether did not change it.`);
+    if (cameBackSince(tabId, since)) throw new ToolError('not_shared', `The user took tab ${tabId} out of the cctether group while this call was running, so cctether did not change it. It is shared again now.`);
     if (Date.now() > deadline) throw tooLateError();
     if (scopeEventCount() === n) return again;
   }
   throw new ToolError('busy', `Tab groups kept changing while cctether checked tab ${tabId}, so it did not change it. Try again in a moment.`);
 }
 
-/** open_tab stopped before loading the page: the tab stays on about:blank (unless it was closed). */
+/** open_tab stopped before loading the page: the tab stays as it is (unless it was closed). */
 const STOP_WHY = {
   no_tab: 'it was closed', not_shared: 'it left the cctether group', busy: 'tab groups kept changing while cctether checked it',
   paused: 'cctether was paused', timeout: 'the time for this call ran out',
@@ -348,8 +388,8 @@ const loadStop = (tabId, url) => (e) => { throw e.code in STOP_WHY ? notLoaded(t
 
 function notLoaded(tabId, url, why, code) {
   const closed = code === 'no_tab';
-  const e = new ToolError(code, `Opened tab ${tabId} but did not load ${clip(url, 300)}: ${why}.${closed ? '' : ' It shows about:blank.'}`);
-  e.tab = { id: tabId, title: '', url: closed ? '' : 'about:blank' };
+  const e = new ToolError(code, `Opened tab ${tabId} but did not load ${clip(url, 300)}: ${why}.${closed ? '' : ' cctether loaded nothing in it.'}`);
+  e.tab = { id: tabId, title: '', url: '' };
   return e;
 }
 

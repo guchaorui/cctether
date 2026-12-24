@@ -37,7 +37,7 @@ const PLAIN_NAMES = new Set([
   'sec-websocket-key', 'surrogate-key', 'cache-key', 'x-cache-key', 'idempotency-key', 'x-idempotency-key',
   'authentication-info', 'proxy-authentication-info', 'signature-input', 'signature-agent',
 ]);
-/** Shown too: the numbers of a rate limit ("x-ratelimit-remaining-tokens"). After "ratelimit" only these words, before it none for a secret. */
+/** Shown too: the numbers of a rate limit ("x-ratelimit-remaining-tokens"). After "ratelimit" only these words; what is before it must not say secret. */
 const RATE_LIMIT = /(^|[-_])rate[-_]?limit([-_](limit|remaining|reset|used|policy|tokens?|requests?|input|output|month|day|hour|minute|second))+$/;
 const RATE_NUMBER = /[-_](limit|remaining|reset|used|policy)([-_]|$)/;
 const SECRET_WORDS = new Set([
@@ -55,8 +55,8 @@ function secretHeader(name) {
   if (TOKEN_HEADERS.has(name)) return true;
   if (PLAIN_NAMES.has(name) || name.startsWith('access-control-')) return false;
   const rate = RATE_LIMIT.exec(name);
-  if (rate && RATE_NUMBER.test(name.replace(/^.*?rate[-_]?limit/, '')) && !secretWords(name.slice(0, rate.index).split(/[-_]/))) return false;
-  return secretWords(name.split(/[-_]/));
+  const numbers = rate && RATE_NUMBER.test(name.replace(/^.*?rate[-_]?limit/, ''));
+  return secretWords((numbers ? name.slice(0, rate.index) : name).split(/[-_]/));
 }
 
 /**

@@ -895,13 +895,13 @@ export function cctetherPageLib() {
     if (tag === 'img' || tag === 'area') return norm(el.alt || el.title || '');
     if (tag === 'iframe' || tag === 'frame') return norm(el.title || el.name || '');
     if (el.isContentEditable) return norm(el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder') || '');
-    let t = norm(own);
-    if (!t) { const img = el.querySelector('img[alt]'); if (img) t = norm(img.alt); }
-    if (!t) { const st = el.querySelector('svg title'); if (st) t = norm(st.textContent); }
-    if (!t) t = norm(el.getAttribute('title') || '');
+    let t = norm(own) || pictureName(el) || norm(el.getAttribute('title'));
     if (!t && inside && iconOnly(el)) t = labelsInside(el);
     return t;
   }
+
+  /** What the picture in a control says: names it, if it shows no text, before its own title does. */
+  const pictureName = (el) => norm(el.querySelector('img[alt]')?.alt) || norm(el.querySelector('svg title')?.textContent);
 
   /** The controls ARIA names by what is in them. Not text boxes, dropdowns, or boxes that only take focus or clicks. */
   const NAMED_BY_CONTENT = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
@@ -1109,8 +1109,9 @@ export function cctetherPageLib() {
     }
     // The weak ones last, labels in a picture and icon buttons named by such a label: what else says
     // the same is more likely what was meant, also when only they have the same upper and lower case.
-    const ownLabel = (el) => textOfIds(el, el.getAttribute('aria-labelledby') || '') || norm(el.getAttribute('aria-label'));
-    const byLabelInside = (el) => iconOnly(el) && !ownLabel(el) && (!!norm(el.textContent) || !accName(el, '', false));
+    const ownName = (el) => textOfIds(el, el.getAttribute('aria-labelledby') || '') || norm(el.getAttribute('aria-label'))
+      || (!pictureName(el) && norm(el.getAttribute('title')));
+    const byLabelInside = (el) => iconOnly(el) && !ownName(el) && (!!norm(el.textContent) || !accName(el, '', false));
     const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
     const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
     if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;

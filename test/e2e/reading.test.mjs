@@ -774,6 +774,13 @@ test('an icon button named only by its picture does not take a click from what s
   // Alone it is the one.
   assert.match(await ok('click', { tab, text: 'Print' }), /^Clicked button "Print"/);
   await close(tab);
+
+  // A button that says so itself is as good as any other, whatever is in it.
+  const own = await open(page(`<script>window.hits = []</script><button title="Delete" onclick="hits.push('own')"><span aria-label="bin"></span><span hidden>icon</span>&nbsp;</button>
+    <button onclick="hits.push('other')">delete</button>`, 'Own title'));
+  await ok('click', { tab: own, text: 'Delete' });
+  assert.deepEqual(JSON.parse(content(await inPage(own, 'hits'))), ['own']);
+  await close(own);
 });
 
 // ---- hidden things -----------------------------------------------------------------------------

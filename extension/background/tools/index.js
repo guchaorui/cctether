@@ -10,8 +10,10 @@
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
-import { resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage } from '../tabs.js';
-import { session, inTurn, dialogError, takeLostEmulation } from '../debugger.js';
+import {
+  resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
+} from '../tabs.js';
+import { session, inTurn, dialogError, detachedError, takeLostEmulation } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -140,7 +142,7 @@ const TOOLS = {
   },
   hover: { kind: 'page', lane: 'input', args: pointer, check: checkPointer, run: hover },
   drag: {
-    kind: 'page', waitMs: (a) => DEFAULT_WAIT_MS + (a.hold_ms ?? 0),
+    kind: 'page', lane: 'input', waitMs: (a) => DEFAULT_WAIT_MS + (a.hold_ms ?? 0),
     args: {
       from: obj(dragEnd), to: obj({ ...dragEnd, dx: num(), dy: num() }), screenshot: A.screenshot,
       steps: int(1, 100), hold_ms: int(0, 5000), modifiers: listOf(4, oneOf('Alt', 'Control', 'Meta', 'Shift')), tab: A.tab,
@@ -277,7 +279,7 @@ async function explained(e, { def, args, tab, s, paused, began }) {
 const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(args) : def.looks === true);
 
 async function runPageTool(def, args, ctx) {
-  const { paused, sessionId, deadline } = ctx;
+  const { paused, sessionId, deadline, since } = ctx;
   const tab = await resolveTab(args.tab, { sessionId, looks: looksOnly(def, args) });
   // Only a call that chose the tab sets it: one that just uses the session's tab must not undo
   // the choice of a call that started before it and is still under way.
@@ -317,6 +319,8 @@ async function runPageTool(def, args, ctx) {
     try {
       const run = () => {
         if (paused()) throw pausedError();
+        // (A session begun after that knows nothing of it.)
+        if (cameBackSince(tab.id, since)) throw detachedError(tab.id, 'left_group');
         // Attaching or waiting for its turn may have taken long, and a dialog have opened meanwhile.
         if (s?.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
         if (Date.now() > deadline) throw tooLateError();
@@ -358,12 +362,13 @@ let calls = 0;
  */
 export async function runTool(name, args, { paused = () => false, live = () => true, cancelled = () => false, sessionId = null, startedAt = Date.now() } = {}) {
   const order = ++calls;
+  const since = returnsSoFar(); // what the user takes away from now on is no longer this call's (tabs.js)
   const def = typeof name === 'string' && Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
   if (!def) throw new ToolError('bad_args', `Unknown tool ${JSON.stringify(String(name)).slice(0, 80)}. Tools: ${TOOL_NAMES.join(', ')}.`);
   try {
     const clean = checkArgs(name, args, def.args, def.required);
     def.check?.(clean);
-    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order };
+    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since };
     return def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
   } catch (e) {
     if (e instanceof ToolError) throw e;

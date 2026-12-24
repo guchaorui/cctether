@@ -132,6 +132,7 @@ test('headers named like a secret are hidden', () => {
     // Near the exceptions, but not them: those are full names, and a rate limit's own words.
     'x-surrogate-key', 'my-cache-key', 'sec-websocket-key2-key', 'x-ratelimit-token', 'x-ratelimit-api-key', 'ratelimited-token-limit',
     'X-Session-Token-RateLimit-Remaining', 'X-Secret-RateLimit-Policy', 'X-Api-Key-RateLimit-Reset',
+    'X-Key-RateLimit-Remaining', 'X-Auth-RateLimit-Reset', 'X-Nonce-RateLimit-Limit', 'my-ticket-ratelimit-used', 'pin-rate-limit-policy',
     // A login's session, proof, signature or one-time code.
     'Authentication', 'X-Authentication', 'Session-Id', 'X-Session-Id', 'X-SessionId', 'X-Session', 'X-SID', 'Mcp-Session-Id', 'X-Wp-Nonce', 'DPoP',
     'DPoP-Nonce', 'Signature', 'X-Signature', 'X-Hub-Signature-256', 'X-Credential', 'X-Credentials', 'X-Bearer', 'X-Ticket', 'X-Pass', 'X-Pin', 'X-Otp',

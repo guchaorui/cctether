@@ -13,7 +13,7 @@
 import { ToolError, pausedError, tooLateError } from './tools/errors.js';
 import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
-import { isShared, restrictedMessage, onTabReturned } from './tabs.js';
+import { isShared, restrictedMessage, onTabReturned, returnsSoFar, cameBackSince } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
 import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
@@ -264,7 +264,11 @@ class TabSession {
   async send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     while (this.scopeCheck) await this.scopeCheck;
     if (this.closed) throw detachedError(this.tabId, this.endReason);
-    const p = chrome.debugger.sendCommand(this.target, method, params).catch((e) => {
+    const p = chrome.debugger.sendCommand(this.target, method, params).then((answer) => {
+      // The user has paused, or taken the tab away, since: what the page says is not for this call any more.
+      if (this.closed && this.endReason !== 'chrome') throw detachedError(this.tabId, this.endReason);
+      return answer;
+    }, (e) => {
       const msg = chromeErrorText(e);
       if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId, this.endReason);
       throw new CdpError(method, msg);
@@ -296,33 +300,61 @@ class TabSession {
   /**
    * Send one whole input action: a click, a key press, a piece of text. events: [method, params]
    * each. It isn't begun when the time for the call is over (late(): the error for that) or a
-   * dialog is open. Once begun it goes out to its end, as half a click would leave the button down.
-   * If the page opens a dialog in the middle (it can on mousedown), the call hears of it at once:
-   * { dialog }. The rest follows when that is closed; until then it is no other call's turn (inTurn).
+   * dialog is open. Once begun it goes on to its end, unless the page opens a dialog in the middle
+   * (it can on mousedown), doesn't answer, or the time is over: then nothing more is pressed. But
+   * what is down is always let go of again; half a click would leave the button down.
+   *
+   * With a dialog the call hears of it at once: { dialog, cut }. What is down is let go of when that
+   * is closed; until then it is no other call's turn (inTurn). cut: something was still to be pressed.
    * maxMs: how long the page may take for one event. together: send all without waiting for that.
    */
   async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false } = {}) {
+    while (this.scopeCheck) await this.scopeCheck; // send() would wait for it, after what is checked here
     if (this.dialog) throw dialogError(this.tabId, this.dialog);
     if (Date.now() > deadline) throw late();
-    const all = this.sendInput(deadline, events, maxMs, together);
+    const how = { cut: false };
+    const all = this.sendInput(deadline, events, maxMs, together, how);
     this.inputRest = all.catch(() => {});
-    return this.raceDialog(all);
+    const r = await this.raceDialog(all);
+    return r.dialog ? { dialog: r.dialog, cut: how.cut } : r;
   }
 
-  async sendInput(deadline, events, maxMs, together) {
+  async sendInput(deadline, events, maxMs, together, how) {
     const answers = [];
+    const down = new Set(); // the button and the keys that are
+    let next = 0;
+    let dialog = false; // one has opened since this began
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
-    for (const [method, params] of events) {
-      const answer = this.send(method, params, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
-        if (!e.noAnswer) throw e;
-        if (this.dialog) return this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
-        unanswered ??= e;
-      });
-      answers.push(answer);
-      if (!together && !unanswered) await answer;
+    const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
+    const off = this.on((m) => {
+      if (m !== 'Page.javascriptDialogOpening' || dialog) return;
+      dialog = true;
+      how.cut = !events.slice(next).every(letsGo);
+    });
+    try {
+      for (const event of events) {
+        next++;
+        const [method, params] = event;
+        if (letsGo(event)) down.delete(params.button ?? (params.code || params.key));
+        else if (!together && (dialog || unanswered || (next > 1 && Date.now() > deadline))) {
+          how.cut = true;
+          continue;
+        } else if (params.type === 'mousePressed') down.add(params.button);
+        else if (params.type === 'keyDown' || params.type === 'rawKeyDown') down.add(params.code || params.key);
+        const answer = this.send(method, params, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
+          if (!e.noAnswer) throw e;
+          if (this.dialog) return this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
+          unanswered ??= e;
+        });
+        answers.push(answer);
+        if (!together && !unanswered) await answer;
+      }
+      await Promise.all(answers);
+    } finally {
+      off();
     }
-    await Promise.all(answers);
     if (unanswered) throw unanswered;
+    if (how.cut) throw new ToolError('timeout', 'The time for this call ran out before all of it was sent, as the page answers slowly. A key or button that was down has been let go of. Look at the page before you repeat it.');
   }
 
   on(fn) {
@@ -910,6 +942,7 @@ async function attachErrorFor(tabId, msg) {
 async function attach(tabId) {
   const target = { tabId };
   const began = epoch;
+  const since = returnsSoFar();
   try {
     await chrome.debugger.attach(target, PROTOCOL);
   } catch (e) {
@@ -926,10 +959,11 @@ async function attach(tabId) {
     }
     if (msg) throw await attachErrorFor(tabId, msg);
   }
-  // Every tab was let go of meanwhile (a pause): this one too, before anything is sent to it.
-  if (epoch !== began) {
+  // Every tab was let go of meanwhile (a pause), or the user took this one away for a moment: let
+  // go of it too, before anything is sent to it.
+  if (epoch !== began || cameBackSince(tabId, since)) {
     await chrome.debugger.detach(target).catch(() => {});
-    throw detachedError(tabId);
+    throw detachedError(tabId, epoch !== began ? undefined : 'left_group');
   }
   const s = new TabSession(tabId);
   sessions.set(tabId, s);
@@ -962,21 +996,23 @@ async function attach(tabId) {
 
 /**
  * Ensure the debugger is attached to the tab and return its session. Never for a call the user
- * has paused (ctx.paused), also when a newer call has attached again since.
+ * has paused (ctx.paused) or taken the tab from (ctx.since), also when a newer call has attached
+ * again since.
  */
-export async function session(tabId, { paused = () => false } = {}) {
+export async function session(tabId, { paused = () => false, since = Infinity } = {}) {
   for (;;) {
     if (paused()) throw pausedError();
+    if (cameBackSince(tabId, since)) throw detachedError(tabId, 'left_group');
     const existing = sessions.get(tabId);
     // A session still being set up (its scope check not done yet) is not handed out: wait for it.
     if (existing && !existing.closed && existing.ready) { existing.touch(); return existing; }
     const running = attaching.get(tabId);
     if (!running) break;
-    if (running.epoch === epoch) return running.p;
-    // Begun before every tab was let go of, so it will fail: attach anew once it has.
+    if (running.epoch === epoch && !cameBackSince(tabId, running.since)) return running.p;
+    // Begun before the tab was let go of, so it will fail: attach anew once it has.
     await running.p.catch(() => {});
   }
-  const mine = { epoch, p: attach(tabId).finally(() => attaching.delete(tabId)) };
+  const mine = { epoch, since: returnsSoFar(), p: attach(tabId).finally(() => attaching.delete(tabId)) };
   attaching.set(tabId, mine);
   return mine.p;
 }
@@ -1226,8 +1262,9 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') loadingAt.set(tabId, Date.now());
   if ('groupId' in info && sessions.has(tabId)) recheckScope([tabId]);
 });
-// Taken out and put back before the check could see it: what is running ends (a new session starts with the next call).
-onTabReturned((tabId) => { if (sessions.get(tabId)?.busy) detach(tabId, 'left_group'); });
+// Taken out and put back, perhaps before the check could see it: the session is over all the same,
+// with whatever is under way in it or still waits to be sent. The next call starts a new one.
+onTabReturned((tabId) => detach(tabId, 'left_group'));
 chrome.tabs.onAttached.addListener((tabId) => { if (sessions.has(tabId)) recheckScope([tabId]); });
 chrome.tabGroups.onUpdated.addListener(() => { if (sessions.size) recheckScope([...sessions.keys()]); });
 chrome.tabGroups.onRemoved.addListener(() => { if (sessions.size) recheckScope([...sessions.keys()]); });

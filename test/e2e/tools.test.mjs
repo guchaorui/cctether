@@ -3261,7 +3261,7 @@ test('open_tab muted: checked again right before loading; stops on about:blank',
     await armMuteWrite('await chrome.tabs.update(id, { muted: false });');
     let r = await call('open_tab', { url: `${base}/pages/sound.html?undone`, muted: true });
     assert.equal(r.code, 'internal', JSON.stringify(r));
-    assert.match(r.message, /^Opened tab (\d+) but did not load http:\/\/127\.0\.0\.1:\d+\/pages\/sound\.html\?undone: its mute was undone \(by an extension\) before the page loaded\. It shows about:blank\.$/);
+    assert.match(r.message, /^Opened tab (\d+) but did not load http:\/\/127\.0\.0\.1:\d+\/pages\/sound\.html\?undone: its mute was undone \(by an extension\) before the page loaded\. cctether loaded nothing in it\.$/);
     assert.equal(await urlOf(r.tab.id), 'about:blank');
     await ok('close_tab', { tab: r.tab.id });
 
@@ -3269,11 +3269,11 @@ test('open_tab muted: checked again right before loading; stops on about:blank',
     await armMuteWrite('await chrome.tabs.ungroup(id);');
     r = await call('open_tab', { url: `${base}/pages/sound.html?left`, muted: true });
     assert.equal(r.code, 'not_shared', JSON.stringify(r));
-    assert.match(r.message, /but did not load .*sound\.html\?left: it left the cctether group\. It shows about:blank\.$/);
+    assert.match(r.message, /but did not load .*sound\.html\?left: it left the cctether group\. cctether loaded nothing in it\.$/);
     assert.equal(await urlOf(r.tab.id), 'about:blank', 'a tab outside the group is not navigated');
     await swEval(`chrome.tabs.remove(${r.tab.id})`);
 
-    // It is closed: said so (not "it shows about:blank").
+    // It is closed: said so.
     await armMuteWrite('await chrome.tabs.remove(id);');
     r = await call('open_tab', { url: `${base}/pages/sound.html?closed`, muted: true });
     assert.equal(r.code, 'no_tab', JSON.stringify(r));
@@ -3285,7 +3285,7 @@ test('open_tab muted: checked again right before loading; stops on about:blank',
     r = await swEval('self.__pending');
     await swEval('self.__paused = false');
     assert.equal(r.code, 'paused', JSON.stringify(r));
-    assert.match(r.message, /did not load .*sound\.html\?paused: cctether was paused\. It shows about:blank\.$/);
+    assert.match(r.message, /did not load .*sound\.html\?paused: cctether was paused\. cctether loaded nothing in it\.$/);
     assert.equal(await tabIdFor('sound.html?paused'), null);
     await ok('close_tab', { tab: r.tab.id });
 

@@ -102,6 +102,8 @@ const MAX_SESSIONS = 100;
 const current = new Map();
 /** The session whose entry is the last one. */
 let latest = null;
+/** The new id of each tab that Chrome has given another one. */
+const replacedBy = new Map();
 /** Everything below waits for the entries of an earlier service-worker instance. */
 const currentLoaded = loadCurrent();
 
@@ -120,6 +122,7 @@ function saveCurrent() {
 
 /** Write a session's entry as the one used last. Saved if that, or its tab, is news. */
 function putCurrent(id, entry) {
+  while (replacedBy.has(entry.tabId)) entry.tabId = replacedBy.get(entry.tabId);
   const was = current.get(id);
   current.delete(id);
   current.set(id, entry);
@@ -296,7 +299,7 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
       else await addToGroup(tab, check);
       check();
     } catch (e) {
-      if (paused()) throw await leftOpen(tab.id, url);
+      if (paused()) throw await leftOpen(tab.id);
       await chrome.tabs.remove(tab.id).catch(() => {}); // rather than leave a blank tab behind
       throw groupError(e);
     }
@@ -306,12 +309,12 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
 }
 
 /** openSharedTab was stopped by a pause with the tab already there: what became of it. */
-async function leftOpen(tabId, url) {
+async function leftOpen(tabId) {
   const t = await chrome.tabs.get(tabId).catch(() => null);
-  const shared = await isShared(t);
-  const state = t ? `It was left as it is: it shows ${url} and is ${shared ? 'in the cctether group' : "not shared with cctether, so only the user can use or close it"}.` : 'It is closed by now.';
+  const state = !t ? 'It is closed by now.'
+    : `cctether loaded nothing in it and left it as it is: it is ${await isShared(t) ? 'in the cctether group' : 'not shared with cctether, so only the user can use or close it'}.`;
   const e = pausedError(`Opened tab ${tabId}, but then the user paused cctether. ${state}`);
-  e.tab = shared ? { id: tabId, title: '', url } : { id: tabId, title: '', url: '' };
+  e.tab = { id: tabId, title: '', url: '' };
   return e;
 }
 
@@ -346,13 +349,18 @@ const scopeChanged = () => { scopeEvents++; changed(); };
 
 // A tab that was taken out of its group and put back at once looks the same as before when cctether
 // gets to look at it. What was running on it is over all the same: the user has taken it away.
-// Only the events tell: it is in a group again and has stayed in its window. (When a whole group
-// moves to another window, each of its tabs leaves it and comes back too, but is detached from the
-// window in between. Then nothing was taken away.)
+// Only the events tell: it is in a group again, or in another one, and has stayed in its window.
+// (When a whole group moves to another window, each of its tabs leaves it and comes back too, but is
+// detached from the window in between. Then nothing was taken away.)
+/** The group each tab was in last, and whether it has left it since, as far as events told. */
+const lastGroup = new Map();
 const takenOut = new Set();
-const returns = new Map();
-/** How often a tab was taken out of its group and put back, by its id: compare before and after a wait. */
-export const timesReturned = (tabId) => returns.get(tabId) ?? 0;
+let returns = 0; // of all tabs together
+const returnedAt = new Map(); // by tab, the last one's number
+/** For cameBackSince: how many times tabs were taken out and put back until now. */
+export const returnsSoFar = () => returns;
+/** Was the tab taken out of its group and put back since returnsSoFar() was `since`? Whatever was begun before that must not go on. */
+export const cameBackSince = (tabId, since) => (returnedAt.get(tabId) ?? 0) > since;
 let returned = () => {};
 /** cb(tabId) is called when that happens. (There is one listener: debugger.js.) */
 export function onTabReturned(cb) { returned = cb; }
@@ -360,7 +368,8 @@ export function onTabReturned(cb) { returned = cb; }
 chrome.tabs.onCreated.addListener(changed);
 chrome.tabs.onRemoved.addListener((tabId) => {
   takenOut.delete(tabId);
-  returns.delete(tabId);
+  lastGroup.delete(tabId);
+  returnedAt.delete(tabId);
   scopeChanged();
 });
 chrome.tabs.onUpdated.addListener((tabId, info) => {
@@ -369,20 +378,27 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
     return;
   }
   if (info.groupId === NO_GROUP) takenOut.add(tabId);
-  else if (takenOut.delete(tabId)) {
-    returns.set(tabId, timesReturned(tabId) + 1);
-    returned(tabId);
+  else {
+    const was = lastGroup.get(tabId);
+    lastGroup.set(tabId, info.groupId);
+    if (takenOut.delete(tabId) || (was !== undefined && was !== info.groupId)) {
+      returnedAt.set(tabId, ++returns);
+      returned(tabId);
+    }
   }
   scopeChanged();
 });
 chrome.tabs.onAttached.addListener(scopeChanged);
 chrome.tabs.onDetached.addListener((tabId) => {
   takenOut.delete(tabId);
+  lastGroup.delete(tabId);
   scopeChanged();
 });
 chrome.tabs.onReplaced.addListener((tabId, oldId) => {
   scopeChanged();
-  // The same tab under a new id: still the current one of whoever used it.
+  // The same tab under a new id: still the current one of whoever used it, or is just finding it.
+  replacedBy.set(oldId, tabId);
+  replacedBy.delete(tabId);
   currentLoaded.then(() => {
     for (const e of current.values()) if (e.tabId === oldId) e.tabId = tabId;
     saveCurrent();

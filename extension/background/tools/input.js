@@ -26,8 +26,9 @@ function modifierBits(list) {
 /** One mouse event, for TabSession.input. */
 const mouse = (type, x, y, more) => ['Input.dispatchMouseEvent', { type, x, y, modifiers: 0, button: 'none', ...more }];
 
-function clickEvents(x, y, { button = 'left', clickCount = 1, modifiers = 0, move = true } = {}) {
-  const events = move ? [mouse('mouseMoved', x, y, { modifiers })] : [];
+/** The mouse has to be there already. */
+function clickEvents(x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
+  const events = [];
   for (let i = 1; i <= clickCount; i++) {
     events.push(mouse('mousePressed', x, y, { modifiers, button, buttons: BUTTON_BITS[button], clickCount: i }));
     events.push(mouse('mouseReleased', x, y, { modifiers, button, buttons: 0, clickCount: i }));
@@ -214,12 +215,10 @@ export async function click(ctx, args) {
   const w = s.navWatch();
   const newTabs = watchNewTabs(tab.id);
   try {
-    if (strict) {
-      // The last check comes after the bookkeeping above: nothing between it and the press.
-      const m = await moveAndRecheck(ctx, p, p.desc, modifiers);
-      if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}. ${dialogNote(tab.id, m.dialog)}`)] };
-    }
-    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers, move: !strict }));
+    // The last check comes after the bookkeeping above: nothing between it and the press.
+    const m = strict ? await moveAndRecheck(ctx, p, p.desc, modifiers) : await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
+    if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
+    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers }));
     const how = [
       clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
     ];
@@ -231,6 +230,7 @@ export async function click(ctx, args) {
     if (p.covered) lines.push(`Note: ${p.covered} was on top of it at that point, so that element got the click.`);
     if (r.dialog) {
       newTabs.stop();
+      if (r.cut) lines.push(`But not all ${clickCount} times: the dialog came first, and the rest was not sent.`);
       lines.push(dialogNote(tab.id, r.dialog));
     } else {
       const note = await settle(s, w, tab.id, before, { newTabs, beforeTitle });
@@ -283,7 +283,6 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
   const deadline = startedAt + DRAG_BUDGET_MS + (args.hold_ms ?? 0);
   const hard = deadline + DRAG_CLEANUP_MS;
   const left = () => Math.max(1, Math.min(10000, hard - Date.now()));
-  await s.inputRest; // what a dialog may have held up of a click before this one
   const before = (await tabSummary(tab.id)).url;
   const w = s.navWatch();
   const newTabs = watchNewTabs(tab.id);
@@ -644,9 +643,11 @@ async function pressKeys({ tab, s, deadline }, args) {
     while (done < repeat) {
       if (done && Date.now() > deadline - KEYS_REST_MS) break;
       const r = await s.input(deadline, comboEvents(combo));
-      done++;
+      if (!r.cut) done++;
       if (r.dialog) {
-        return { content: [text(`Pressed ${args.key}${done > 1 ? ` ${done} times` : ''}. ${dialogNote(tab.id, r.dialog)}`)] };
+        const lines = done ? [`Pressed ${args.key}${done > 1 ? ` ${done} times` : ''}.`] : [];
+        if (r.cut) lines.push(`${done ? 'The next time a' : `Did not press all of ${args.key}: a`} dialog opened as soon as the first of its keys was down, so the others were not pressed.`);
+        return { content: [text([...lines, dialogNote(tab.id, r.dialog)].join(' '))] };
       }
     }
     const lines = [done < repeat
@@ -724,7 +725,7 @@ export async function type(ctx, args) {
       if (p.covered) throw new ToolError('no_element', `Did not click ${p.desc} to focus it: ${p.covered} is on top of it at that point, so it would get the click. Close or move what covers it first.`);
       const m = await moveAndRecheck(ctx, p, `${p.desc} (to focus it)`);
       if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc} to focus it. ${dialogNote(tab.id, m.dialog)}`)] };
-      const r = await s.input(deadline, clickEvents(p.x, p.y, { move: false }));
+      const r = await s.input(deadline, clickEvents(p.x, p.y));
       if (r.dialog) return { content: [text(`Clicked ${p.desc} to focus it. ${dialogNote(tab.id, r.dialog)}`)] };
       const on = await s.lib('focusedOn', [{ ref: p.ref, doc: p.doc }]);
       if (!on.ok) {
@@ -836,7 +837,7 @@ async function clearFocused(t) {
   const nothing = late('Nothing was cleared or typed');
   if (kind !== 'field') {
     const r = await press(t, isMac() ? 'Meta+A' : 'Control+A', nothing);
-    if (r.dialog) return { dialog: r.dialog, did: `Pressed the select-all keys in ${desc} to clear it. Nothing was deleted.` };
+    if (r.dialog) return { dialog: r.dialog, did: `${r.cut ? 'Began to press' : 'Pressed'} the select-all keys in ${desc} to clear it. Nothing was deleted.` };
     await s.sleep(SELECTION_MS);
   }
   if ((await s.lib('clearReady', [o])).nothing) return empty;
@@ -1131,6 +1132,8 @@ async function pickCustom(ctx, t, value) {
   if (!t.list && !t.expanded) {
     const p = await bringIn(s, tab.id, 'point', { ref: t.ref, doc: t.doc });
     if (p.covered) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
+    const m = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
+    if (m.dialog) return { content: [text(`Moved the mouse onto ${t.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     const r = await s.input(deadline, clickEvents(p.x, p.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };
     opened = true;
@@ -1191,7 +1194,7 @@ async function pickCustom(ctx, t, value) {
   if (!fin.onTop) throw new ToolError('no_element', `Did not click the option ${q(o.label)}: ${fin.hit} is on top of it now.`);
   const w = s.navWatch();
   try {
-    const r = await s.input(deadline, clickEvents(p2.x, p2.y, { move: false }));
+    const r = await s.input(deadline, clickEvents(p2.x, p2.y));
     const head = `${opened ? `Opened ${t.desc} and clicked` : 'Clicked'} its option ${q(o.label)}.`;
     if (r.dialog) return { content: [text(`${head} ${dialogNote(tab.id, r.dialog)}`)] };
     const note = await settle(s, w, tab.id, before, { startMs: 150 });
