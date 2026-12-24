@@ -124,6 +124,8 @@ PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="
   <div id="list" role="listbox" style="height:200px;width:300px;overflow:auto;overflow-anchor:none">${Array.from({ length: 300 }, (_, i) => `<div class="part"><div role="option" id="o${i}" class="opt">Plan ${i}</div></div>`).join('')}</div>
   <script>list.addEventListener('click', (e) => { plan.textContent = e.target.textContent; plan.setAttribute('aria-expanded', 'false'); });</script>`,
 '.part { content-visibility: auto; contain-intrinsic-size: auto 10px } .opt { height: 90px }');
+PAGES['/go'] = page('Go', `<div id="where" role="combobox" tabindex="0" aria-haspopup="listbox" aria-expanded="true" aria-controls="places" aria-label="Go to">Here</div>
+  <div id="places" role="listbox"><div role="option">Here</div><div role="option" onclick="location.href = '/never'">There</div></div>`);
 
 before(async () => {
   server = http.createServer((req, res) => {
@@ -134,6 +136,7 @@ before(async () => {
       res.end('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 3000]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF');
       return;
     }
+    if (pathname === '/never') return;
     // A frame from another site: the page is opened as 127.0.0.1.
     if (pathname.startsWith('/frame')) {
       res.end(page('Frame', `<iframe id="f" title="Map" style="width:600px;height:200px;border:0" src="http://localhost:${server.address().port}/inner"></iframe>${pathname === '/frame-long' ? LONG : ''}
@@ -463,4 +466,11 @@ test('select_option picks an option in a part of the list that is drawn only whe
   await open('/late');
   assert.equal(await ok('select_option', { selector: '#plan', value: 'Plan 200' }), 'Clicked its option "Plan 200". It now shows "Plan 200".');
   assert.deepEqual(await got(), ['o200']);
+});
+
+test('select_option whose option goes to a page that does not answer comes back in time', async () => {
+  await open('/go');
+  const started = Date.now();
+  assert.match(await ok('select_option', { selector: '#where', value: 'There' }, 22_000), /^Clicked its option "There"\. The page is navigating to /);
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms, 6000 were left`);
 });

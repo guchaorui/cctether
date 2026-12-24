@@ -1261,7 +1261,7 @@ async function pickCustom(ctx, t, value) {
   if (p2.covered) throw new ToolError('no_element', `Did not click the option ${q(o.label)}: ${p2.covered} is on top of it.`);
   const m2 = await moveAndRecheck(ctx, p2, `the option ${q(o.label)}`);
   if (m2.dialog) return { content: [text(`Moved the mouse onto the option ${q(o.label)} of ${t.desc}. ${dialogNote(tab.id, m2.dialog)}`)] };
-  const before = (await tabSummary(tab.id)).url; // before the last check: nothing may come between it and the press
+  const before = await tabSummary(tab.id); // before the last check: nothing may come between it and the press
   // Last check, in one go right before pressing: the value still picks this same option, it is
   // still not selected if selecting again would deselect it, and it is on top at that point.
   const fin = await s.lib('ddFinal', [{ ref: t.ref, doc: t.doc, value, opt: o, x: p2.x, y: p2.y }]);
@@ -1277,7 +1277,7 @@ async function pickCustom(ctx, t, value) {
     const r = await s.input(deadline, clickEvents(p2.x, p2.y, { move: false }));
     const head = `${opened ? `Opened ${t.desc} and clicked` : 'Clicked'} its option ${q(o.label)}.`;
     if (r.dialog) return { content: [text(`${head} ${dialogNote(tab.id, r.dialog)}`)] };
-    const note = await settle(s, w, tab.id, before, { startMs: 150 });
+    const note = await settle(s, w, tab.id, before.url, { startMs: 150, ...settleFrom(before, deadline) });
     if (note) return { content: [text(`${head} ${note}`)] };
     // Read back what the dropdown shows, so a retry doesn't click again blindly; and wait for its
     // list to finish closing (a closing menu or backdrop would cover it for the next call).
