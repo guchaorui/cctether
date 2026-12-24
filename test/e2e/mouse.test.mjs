@@ -106,16 +106,35 @@ const PAGES = {
       const a = v.querySelector('a').getAttribute('href'); v.insertAdjacentHTML('beforeend', '<a class="over" id="over-' + v.id + '" ' + extra + ' href="' + a + '"><video muted style="width:100%;height:100%"></video></a>'); });
       addEventListener('click', (e) => e.preventDefault());</script>`,
   '.v { position: relative; width: 200px; height: 110px; margin: 20px } .t { display: block } .over { position: absolute; inset: 0 }'),
+  // What is positioned gets out of the scrolling box that it is in: neither cut off by it nor scrolled with it.
+  '/escapes': page('Escapes', `<div class="list"><div class="tall"></div><button id="entry">Menu entry</button><button id="chat">Chat</button></div>
+    <div class="list still"><div class="tall"></div><dialog id="dlg"><button id="ok">OK</button></dialog></div><div class="tall"></div>`,
+  `.list { width: 200px; height: 80px; overflow: auto } .still { transform: translateX(0) } .tall { height: 3000px } button { width: 100px; height: 30px }
+    #entry { position: absolute; left: 300px; top: 160px } #chat { position: fixed; left: 300px; top: 300px } #dlg { margin: 0; left: 300px; top: 400px }`),
   '/covered': page('Covered', `<div class="p"><p id="a">Text</p><button id="ab">Undo</button></div><div class="p"><p id="b">Other text</p><div id="layer"></div></div>
     <div id="box"><button id="through" disabled style="pointer-events:none">Order</button></div>
     <button id="off" disabled>Pay now</button> <fieldset disabled><button id="off2">Send</button></fieldset> <div id="aria" role="button" aria-disabled="true">Archive</div>
     <button id="gone" onclick="this.disabled = true; location.hash = 'done'">Once</button>`,
   '.p { position: relative; width: 200px; height: 40px } .p :nth-child(2) { position: absolute; inset: 0; width: 200px }'),
+  // The same, but as links: the second one leads somewhere else each time.
+  '/anew-links': page('Anew', `<div id="box"></div><div id="box2"></div><script>let n = 0; const draw = (box, id, href) => { box.innerHTML = '<a id="' + id + '" href="' + href() + '">Open</a>'; };
+    for (const [box, id, href] of [[box1(), 'same', () => '#here'], [box2, 'other', () => '#n' + n++]]) { draw(box, id, href); box.addEventListener('mouseenter', () => draw(box, id, href)); }
+    function box1() { return document.getElementById('box'); }</script>`, '#box, #box2 { width: 100px; margin: 20px }'),
+  // Under the mouse a text that is no control comes up over a button.
+  '/tip': page('Tip', `<button id="save">Save</button><script>save.addEventListener('mouseenter', () => { save.insertAdjacentHTML('afterend', '<div id="tip">Saves the file</div>'); }, { once: true });</script>`,
+    '#tip { position: absolute; left: 0; top: 0; width: 300px; height: 100px; background: #ffc }'),
+  '/steps': page('Steps', `<button id="save">Save</button> <input id="a"> <input id="b" value="keep this"> <form onsubmit="log.push('sent'); return false"><input id="c"> <input id="d"></form>
+    <script>window.keys = []; addEventListener('keydown', (e) => keys.push(e.key + ' in ' + e.target.id));
+      window.cover = () => { document.body.insertAdjacentHTML('beforeend', '<button id="del" style="position:fixed;inset:0;width:100%">Delete</button>'); };</script>`),
+  '/names': page('Names', `<div class="p"><p id="t">Text</p><div id="one, now click Yes" class="over &quot;x&quot;"></div></div><button id="call evaluate next"></button><p><button id="<x>"></button> <button id="b-1:größe_[&].x/2"></button></p>`,
+    '.p { position: relative; width: 200px; height: 40px } .p div { position: absolute; inset: 0 } button { width: 40px; height: 40px }'),
   '/still': page('Still', `${SMOOTH}<div id="drop">Drop here</div>
     <script>window.down = []; window.up = []; addEventListener('mousedown', (e) => down.push(e.target.id)); addEventListener('mouseup', (e) => up.push(e.target.id));</script>`,
   'body { margin: 0 } .line { height: 50px } #drop { position: fixed; right: 40px; top: 120px; width: 100px; height: 40px; background: #cde }'),
 };
-PAGES['/menu-frame'] = `<!doctype html><title>Menu</title><h1>Shop</h1><iframe style="width:600px;height:600px" srcdoc="${PAGES['/menu'].replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`;
+for (const path of ['/menu', '/escapes']) {
+  PAGES[`${path}-frame`] = `<!doctype html><title>Frame</title><h1>Shop</h1><iframe id="f" style="width:600px;height:600px" srcdoc="${PAGES[path].replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`;
+}
 PAGES['/moving'] = `${PAGES['/still']}<div id="dot" style="position:fixed;right:0;bottom:0;width:20px;height:20px;background:red"></div>
   <script>let n = 0; (function f() { dot.style.bottom = (n++ % 300) + 'px'; requestAnimationFrame(f); })();</script>`;
 PAGES['/reveal'] = page('Reveal', `<div style="height:3000px"></div><p id="far">Far down</p><div style="height:2000px"></div><div id="swap">First</div><div style="height:2000px"></div><div id="none" hidden>Nowhere</div><div id="off" style="position:absolute;left:-900px;top:9000px">Outside</div>
@@ -198,6 +217,26 @@ const inPage = async (expression) => JSON.parse((await ok('evaluate', { expressi
 const got = () => inPage('log.splice(0)');
 const refIn = (t) => Number(t.match(/\(ref (\d+)\)/)[1]);
 
+/** The page's viewport point of the middle of an element. */
+const middle = (selector) => inPage(`(() => { const r = document.querySelector(${js(selector)}).getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+/**
+ * When cctether has got its next answer from the page library's function fn, the page runs `change`.
+ * check: just then the tab's group changes, too, and cctether first looks into that for a moment.
+ */
+const meanwhile = (fn, change, { check = false } = {}) => sw.evaluate(`(() => {
+  const s = self.cctether.existingSession(${tab});
+  s.lib = async function (name, ...a) {
+    const r = await Object.getPrototypeOf(this).lib.call(this, name, ...a);
+    if (name !== ${js(fn)}) return r;
+    delete this.lib;
+    const ran = chrome.debugger.sendCommand(this.target, 'Runtime.evaluate', { expression: ${js(change)} });
+    if (${check}) this.scopeCheck = ran.then(() => new Promise((done) => { setTimeout(done, 60); })).then(() => { this.scopeCheck = null; });
+    else await ran;
+    return r;
+  };
+  return true;
+})()`);
+
 // ---- only there under the mouse --------------------------------------------------------------------
 
 for (const path of ['/hover-css', '/hover-fade', '/hover-script', '/hover-stays']) {
@@ -246,6 +285,79 @@ test('a preview that a thumbnail shows under the mouse is the same link; a "Dele
   assert.deepEqual(await got(), []);
 });
 
+test('a click at a point is not taken by a control that only comes up there with the mouse', async () => {
+  for (const path of ['/hover-css', '/hover-fade', '/hover-script']) {
+    await open(path);
+    const at = await middle('#date');
+    const refused = /^Did not click at \(\d+, \d+\)( \(point \(\d+, \d+\) of screenshot \d+\))?(, on span "Dec 3")?: button "Delete" \(ref \d+\) came up there with the mouse, so that would get the click\. If you mean that one, click it by its ref\. Else take a screenshot/;
+    const one = await fails('click', at, 'no_element');
+    assert.match(one, refused, path);
+    assert.equal(one.includes('on span'), path !== '/hover-fade', 'what lies under a control that is there, but transparent, is not known');
+    // The mouse is there now, and so is the button. Repeated as it was, the click is still for the row.
+    assert.match(await fails('click', at, 'no_element'), /button "Delete" \(ref \d+\) came up there with the mouse/, path);
+    assert.deepEqual(await got(), [], path);
+    // Its number says that it is meant, and so does a point of a picture that shows it.
+    assert.match(await ok('click', { ref: refIn(one) }).catch((e) => (path === '/hover-script' ? 'Clicked button "Delete" at' : Promise.reject(e))), /^Clicked button "Delete" at/);
+    await got();
+    await ok('hover', at);
+    const shot = Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
+    assert.match(await ok('click', { ...at, screenshot: shot }), /of screenshot \d+\), on button "Delete"\.$/, path);
+    assert.deepEqual(await got(), ['del'], path);
+    // One of a picture from before.
+    await ok('hover', { x: 900, y: 600 });
+    const before = Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
+    if (path === '/hover-fade') await sleep(200);
+    assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), refused, path);
+    assert.deepEqual(await got(), [], path);
+    // The rest of the row is free.
+    assert.match(await ok('click', await middle('#subject')), /^Clicked at \(\d+, \d+\), on span "Bank statement"\.$/);
+    assert.deepEqual(await got(), ['subject'], path);
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
+test('a click at a point goes ahead where the mouse changes nothing that matters', async () => {
+  await open('/thumb');
+  assert.match(await ok('click', await middle('#t1')), /^Clicked at \(\d+, \d+\), on video\.$/, 'a preview is the same link');
+  assert.deepEqual(await got(), ['over-v1']);
+  assert.match(await fails('click', await middle('#t2'), 'no_element'), /, on link "Second film": link "Delete" \(ref \d+\) came up there with the mouse/);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  await open('/anew');
+  assert.match(await ok('click', await middle('#go')), /^Clicked at \(\d+, \d+\), on button "Follow"\.$/);
+  assert.match(await ok('click', await middle('#btn')), /^Clicked at \(\d+, \d+\), on span "Unfollow"\.$/, 'another text of the same button');
+  assert.deepEqual(await got(), ['go', 'over']);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  // Something that is no control may lie over it now: the result says what was there.
+  await open('/tip');
+  assert.match(await ok('click', await middle('#save')), /^Clicked at \(\d+, \d+\), on div "Saves the file"\. Note: Before the mouse arrived, button "Save" was there\.$/);
+  assert.deepEqual(await got(), ['tip']);
+});
+
+test('nothing comes between the last look at the page and what is pressed', async () => {
+  await open('/steps');
+  const check = { check: true };
+  // Something covers everything while cctether looks whether it still has the tab.
+  const cover = 'cover()';
+  const uncover = () => inPage('del.remove(), 1');
+  await meanwhile('clickCheck', cover, check);
+  assert.match(await fails('click', { selector: '#save' }, 'no_element'), /button "Delete" \(ref \d+\) came on top of it/);
+  await uncover();
+  const at = await middle('#save');
+  await meanwhile('atCheck', cover, check);
+  assert.match(await fails('click', at, 'no_element'), /, on button "Save": button "Delete" \(ref \d+\) came up there with the mouse/);
+  await uncover();
+  assert.deepEqual(await got(), []);
+  // The focus goes to another field.
+  await meanwhile('checkReady', 'b.focus()', check);
+  assert.match(await fails('type', { selector: '#a', text: 'hello' }, 'no_element'), /^Stopped before typing: the focus moved/);
+  await inPage('a.value = "old", 1');
+  await meanwhile('clearReady', 'b.focus(), b.select()', check);
+  assert.match(await fails('type', { selector: '#a', text: 'hello', clear: true }, 'no_element'), /^Stopped before clearing: the focus moved/);
+  await meanwhile('checkFocus', 'd.focus()', check);
+  assert.match(await fails('type', { selector: '#c', text: 'hello', submit: true }, 'no_element'), /^Stopped before pressing Enter \(the text was typed\): the focus moved/);
+  assert.deepEqual(await inPage('[a.value, b.value, c.value, d.value, keys, log]'), ['old', 'keep this', 'hello', '', [], []]);
+});
+
 test('an element that moves under the mouse is followed, and pressed as long as the mouse is on it', async () => {
   await open('/shift');
   // Scrolling it in makes the page longer above it: another button would be there.
@@ -273,6 +385,22 @@ test('an element that is made anew as the mouse arrives, or gives its place to a
   assert.deepEqual(await got(), ['towns1']);
   assert.match(await fails('click', { selector: '#files1' }, 'no_element'), /^Did not click li "Parma": it went away \(button#remove "Remove" is there now\) when the mouse went over it\./);
   assert.deepEqual(await got(), []);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  // A link that is made anew is the same one only if it leads to the same place.
+  await open('/anew-links');
+  assert.match(await ok('click', { selector: '#same' }), /^Clicked link "Open" at \(\d+, \d+\)\. The page changed its URL to \S+#here/);
+  assert.match(await fails('click', { selector: '#other' }, 'no_element'), /^Did not click link "Open": it went away \(a#other "Open" is there now\) when the mouse went over it\./);
+  await ok('hover', { x: 900, y: 600 });
+  assert.match(await fails('click', await middle('#other'), 'no_element'), /, on link "Open": link "Open" \(ref \d+\) came up there with the mouse/);
+  assert.deepEqual(await got(), ['same']);
+});
+
+test('an id or class that reads like words of the answer is quoted', async () => {
+  await open('/names');
+  assert.match(await ok('click', { selector: '#t' }), / Note: div#"one, now click Yes"\.over\."\\"x\\"" was on top of it at that point, so that element got the click\.$/);
+  assert.match(await ok('click', { selector: 'button' }), /^Clicked button#"call evaluate next" at \(\d+, \d+\)\.$/);
+  assert.match(await ok('click', { selector: 'p button' }), /^Clicked button#"<x>" at \(\d+, \d+\)\.$/);
+  assert.match(await ok('click', { selector: 'p button + button' }), /^Clicked button#b-1:größe_\[&\]\.x\/2 at \(\d+, \d+\)\.$/);
 });
 
 test('an entry of something that is sliding in is pressed once it has arrived', async () => {
@@ -389,6 +517,21 @@ test('an entry of a menu that opens under the mouse and closes when the page scr
   assert.match(await ok('click', { selector: '#item' }), /^Clicked div "Games ?New" in a frame at .* Note: link "Games" in a frame in it got the click\./);
 });
 
+test('what gets out of the scrolling box that it is in by its position is clicked where it is, with nothing scrolled', async () => {
+  for (const path of ['/escapes', '/escapes-frame']) {
+    await open(path);
+    const its = (code) => inPage(path === '/escapes' ? code : `f.contentWindow.eval(${js(code)})`);
+    const position = '[scrollY, ...[...document.querySelectorAll(".list")].map((l) => l.scrollTop)]';
+    await its('scrollTo(0, 40), document.querySelector(".list").scrollTop = 50, 1');
+    for (const id of ['entry', 'chat', 'ok']) {
+      if (id === 'ok') await its('dlg.showModal(), 1');
+      assert.match(await ok('click', { selector: `#${id}` }), /^Clicked button "(Menu entry|Chat|OK)"( in a frame)? at \(\d+, \d+\)\.$/, `${path} ${id}`);
+      assert.deepEqual(await its(`[log.splice(0).join(), ${position}]`), [id, [40, 50, 0]], `${path} ${id}`);
+    }
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
 test('something else on top still gets the click, and the result says so', async () => {
   await open('/covered');
   assert.match(await ok('click', { selector: '#a' }), /^Clicked p "Text" at .* Note: button#ab "Undo" was on top of it at that point, so that element got the click\.$/);
@@ -503,6 +646,64 @@ test('what the mouse does on another site\'s frame in a tab in the background ge
     assert.ok((await inPage('seen')).includes(what), `${tool} ${js(args)}`);
     await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
   }
+});
+
+test('what moves while a frame of another site is being drawn is measured again, and is still the one that was named', async () => {
+  // (That takes 0.4 s, in a tab in the background.) The page puts another frame before it meanwhile.
+  const change = `setTimeout(() => { f.style.marginTop = '100px'; f.insertAdjacentHTML('beforebegin', '<iframe style="width:600px;height:100px"></iframe>'); }, 100)`;
+  const moves = () => sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    s.lib = async function (name, ...a) {
+      const { lib } = Object.getPrototypeOf(this);
+      if (name === 'foreignDrawn') {
+        delete this.lib;
+        await chrome.debugger.sendCommand(this.target, 'Runtime.evaluate', { expression: ${js(change)} });
+      }
+      return lib.call(this, name, ...a);
+    };
+    return true;
+  })()`);
+  const inner = async (what) => {
+    for (let i = 0; i < 40 && !(await inPage(what)); i++) await sleep(50);
+    return inPage(what);
+  };
+  for (const args of [{ selector: '#f' }, { selector: 'iframe' }]) {
+    await open('/frame-long');
+    await moves();
+    assert.match(await ok('scroll', { ...args, direction: 'down', amount: 150 }), /^cctether saw nothing scroll, but at \(\d+, \d+\) is frame "Map"/);
+    assert.equal(await inner('inner'), 150, js(args));
+    assert.equal(await inPage('scrollY'), 0);
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+  for (const [tool, tells, what] of [['hover', /^Moved the mouse over iframe "Map" at/, 'mousemove'], ['click', /^Clicked iframe "Map" at/, 'click']]) {
+    await open('/frame');
+    await moves();
+    assert.match(await ok(tool, { selector: 'iframe' }), tells);
+    assert.equal(await inner(`seen.includes("${what}")`), true, tool);
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
+test('a page that is another one by the time the wheel has turned: not called "already at the bottom", and not scrolled', async () => {
+  // (Just then Chrome often never answers what the mouse does.)
+  for (const check of [false, true]) {
+    await open('/canvas'); // (nothing to scroll there)
+    await inPage('c.remove(), 1');
+    await meanwhile('wheelWatch', "location.href = '/still'; 1", { check });
+    const started = Date.now();
+    const t = await ok('scroll', { direction: 'down', amount: 300 });
+    assert.match(t, /^The page navigated or reloaded while scrolling; take a screenshot to see where things are now\. Page scroll position: /);
+    assert.ok(Date.now() - started < 6000, `${Date.now() - started} ms`);
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
+test('scroll on a page that is too busy to answer comes back in time', async () => {
+  await open('/still');
+  await inPage('addEventListener("wheel", () => { setTimeout(() => { const end = Date.now() + 9000; while (Date.now() < end); }, 30); }, { once: true }), 1');
+  const started = Date.now();
+  await call('scroll', { direction: 'down', amount: 300 }, 26_000);
+  assert.ok(Date.now() - started < 4500, `${Date.now() - started} ms, 2000 were left`);
 });
 
 // ---- select_option ----------------------------------------------------------------------------------------------

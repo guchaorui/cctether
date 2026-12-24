@@ -23,6 +23,9 @@ function modifierBits(list) {
   return bits;
 }
 
+/** A last look at the page (a function of the page library), right before something is pressed: nothing is waited for in between. */
+const lastLook = ({ s, deadline }, fn, arg) => s.lastLook(deadline, () => s.lib(fn, [arg]));
+
 /** One mouse event, for TabSession.input. */
 const mouse = (type, x, y, more) => ['Input.dispatchMouseEvent', { type, x, y, modifiers: 0, button: 'none', ...more }];
 
@@ -60,8 +63,8 @@ async function targetPoint(s, tabId, args, where = 'point') {
   if (hasEl && hasXY) throw bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x` and `y`), not both.');
   if (hasXY) {
     const p = await pointArg(s, tabId, args);
-    const r = await s.lib('at', [{ x: p.x, y: p.y }]);
-    return { x: p.x, y: p.y, desc: r.desc, point: true, covered: null, from: p.from, off: r.off, foreign: r.foreign };
+    const { desc, off, foreign, was } = await s.lib('at', [{ x: p.x, y: p.y }]);
+    return { x: p.x, y: p.y, desc, point: true, covered: null, from: p.from, off, foreign, was };
   }
   if (!hasEl) throw bad('Pass `ref`, `selector` or `text` (or `x` and `y`) to say where.');
   return bringIn(s, tabId, where, { ref: args.ref, selector: args.selector, text: args.text });
@@ -73,10 +76,11 @@ async function targetPoint(s, tabId, args, where = 'point') {
  * was: hover effects can open a menu over it or move it. Returns {} (press at p, without moving
  * again), or { dialog } if the move opened a JS dialog. Throws if something changed.
  */
-async function moveAndRecheck({ s, deadline }, p, what, modifiers = 0, verb = 'click') {
+async function moveAndRecheck(ctx, p, what, modifiers = 0, verb = 'click') {
+  const { s, deadline } = ctx;
   const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
-  const { why } = await s.lib('pressCheck', [{ ref: p.ref, doc: p.doc, x: p.x, y: p.y, desc: p.desc }]);
+  const { why } = await lastLook(ctx, 'pressCheck', { ref: p.ref, doc: p.doc, x: p.x, y: p.y, desc: p.desc });
   if (why) throw new ToolError('no_element', `Did not ${verb} ${what}: ${why} when the mouse went over it. Take a screenshot and check before trying again.`);
   return {};
 }
@@ -221,7 +225,8 @@ const FOLLOW_MAX = 2;
  * at, { ...p, off } (with covered, if something lies over it that may get the click), or
  * { dialog } if the move opened one. Throws if the click would go to another control.
  */
-async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
+async function moveOnto(ctx, p, { strict, modifiers }) {
+  const { tab, s, deadline } = ctx;
   const over = (why, meant = '') => new ToolError('no_element', `Did not click ${p.desc}: ${why} when the mouse went over it${meant ? `, so that would get the click. ${meant} Else t` : '. T'}ake a screenshot and check before trying again.`);
   if (p.other?.near) {
     // Another control would get the click, and the mouse is there already. If that one is only there
@@ -247,7 +252,8 @@ async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
   for (let follow = 0; ; follow++) {
     const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
-    const c = await s.lib('clickCheck', [{ ref: p.ref, doc: p.doc, x: p.x, y: p.y, cx: p.cx, cy: p.cy, ctl: p.ctl, other: p.other, desc: p.desc, strict }]);
+    const { ref, doc, x, y, cx, cy, href, ctl: hits, other, desc } = p;
+    const c = await lastLook(ctx, 'clickCheck', { ref, doc, x, y, cx, cy, href, ctl: hits, other, desc, strict });
     if (c.why) throw over(c.why, c.meant);
     if (!c.moved) return { ...p, covered: c.covered, off: c.off };
     if (follow === FOLLOW_MAX) throw over('it moved away each time');
@@ -256,8 +262,41 @@ async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
   }
 }
 
-/** Before the mouse goes to a frame of another site (foreign) in a tab that whilePainting has just made draw. */
-const foreignDrawn = async (s, foreign) => !!foreign && s.painting > 0 && s.lib('foreignDrawn');
+/**
+ * The same for a point: move the mouse there and see whether a press is still for what was there. Returns
+ * the point with what is there now, or { dialog }. Throws if a control has only come up there with the mouse:
+ * then also when the call is repeated, until a new screenshot has shown it.
+ */
+async function moveToPoint(ctx, p, { modifiers }) {
+  const { s, deadline } = ctx;
+  const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
+  if (moved.dialog) return { dialog: moved.dialog };
+  const shot = [...s.shots.keys()].at(-1);
+  const not = s.cameUp?.doc === p.was.doc && s.cameUp.shot === shot ? s.cameUp.ref : null;
+  const c = await lastLook(ctx, 'atCheck', { x: p.x, y: p.y, was: p.was, not });
+  if (c.why) {
+    s.cameUp = { ref: c.new, doc: p.was.doc, shot };
+    const on = p.was.seen === false ? '' : `, on ${p.desc}`; // (that is what lies there transparent, not what can be seen)
+    throw new ToolError('no_element', `Did not click at (${r0(p.x)}, ${r0(p.y)})${p.from}${on}: ${c.why}, so that would get the click. ${c.meant} Else take a screenshot and check before trying again.`);
+  }
+  return { ...p, desc: c.desc, off: c.off, note: c.note };
+}
+
+/**
+ * Before the mouse goes to frames of other sites (their numbers, 0: none) in a tab that whilePainting
+ * has just made draw: wait until they are drawn. false: there is nothing to wait for.
+ */
+const foreignDrawn = async (s, ...frames) => frames.some(Boolean) && s.painting > 0 && s.lib('foreignDrawn', [{ frames: frames.filter(Boolean) }]);
+
+/** What look() finds, once the frame of another site that is there (its `foreign`) is drawn: that takes a moment, so it looks again. */
+async function lookDrawn(s, look) {
+  let r = await look();
+  for (let was = 0, i = 0; i < 3 && r.foreign !== was && await foreignDrawn(s, r.foreign); i++) {
+    was = r.foreign;
+    r = await look(r);
+  }
+  return r;
+}
 
 /** p (from clickPoint), if there may be a click at all. */
 function clickable(p, strict) {
@@ -274,9 +313,8 @@ export async function click(ctx, args) {
 
 async function clickNow(ctx, args) {
   const { tab, s, deadline } = ctx;
-  let p = await targetPoint(s, tab.id, args, 'clickPoint');
   // (An element is looked at once more below; a point on a screenshot is checked again here.)
-  if (await foreignDrawn(s, p.foreign) && p.point) p = await targetPoint(s, tab.id, args);
+  let p = await lookDrawn(s, (was) => (was && !was.point ? was : targetPoint(s, tab.id, args, 'clickPoint')));
   // Found by its text, or in a frame (where a point is worked out through the frame), the element
   // itself must be what gets the click. Otherwise (ref or selector in the page) something that is
   // no control of its own may lie over it: the click goes ahead and the result says what got it.
@@ -290,9 +328,9 @@ async function clickNow(ctx, args) {
   const newTabs = watchNewTabs(tab.id);
   try {
     // The last check comes after the bookkeeping above: nothing between it and the press.
-    const m = p.point ? await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]) : await moveOnto(ctx, p, { strict, modifiers });
+    const m = p.point ? await moveToPoint(ctx, p, { modifiers }) : await moveOnto(ctx, p, { strict, modifiers });
     if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
-    if (!p.point) p = m;
+    p = m;
     const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers }));
     const how = [
       r.cut ? `Began to ${clickCount === 2 ? 'double' : 'triple'}-click`
@@ -327,8 +365,7 @@ export async function hover(ctx, args) {
 }
 
 async function hoverNow({ tab, s, deadline }, args) {
-  let p = await targetPoint(s, tab.id, args);
-  if (await foreignDrawn(s, p.foreign)) p = await targetPoint(s, tab.id, args);
+  const p = await lookDrawn(s, (was) => (was && !was.point ? bringIn(s, tab.id, 'point', { ref: was.ref, doc: was.doc }) : targetPoint(s, tab.id, args)));
   const r = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
   const lines = [p.point ? `Moved the mouse to (${r0(p.x)}, ${r0(p.y)})${p.from}, over ${p.desc}.` : `Moved the mouse over ${p.desc} at (${r0(p.x)}, ${r0(p.y)}).`];
   if (p.covered) lines.push(`Note: ${p.covered} is on top of it at that point.`);
@@ -426,7 +463,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
     if (Math.hypot(b.x - a.x, b.y - a.y) < 2) throw bad('`from` and `to` are the same point: nothing to drag.');
 
     return await whilePainting(s, tab.id, async () => {
-      await foreignDrawn(s, a.foreign || b.foreign);
+      await foreignDrawn(s, a.foreign, b.foreign);
       await s.lib('dragWatch');
       let why = await halt();
       if (!why) {
@@ -888,7 +925,7 @@ async function typeInto(t, args) {
   const w = s.navWatch();
   try {
     // Right before the key: nothing between this check and Enter.
-    await s.lib('checkFocus', [{ pin, when: 'before pressing Enter (the text was typed)' }]);
+    await lastLook(t, 'checkFocus', { pin, when: 'before pressing Enter (the text was typed)' });
     const r = await press(t, 'Enter', late('The text was typed, but Enter was not pressed', 'Look at the page, then press it with press_key.'));
     lines.push('Pressed Enter.');
     if (r.dialog) return answer(r.dialog);
@@ -926,7 +963,7 @@ async function clearFocused(t) {
     if (r.dialog) return { dialog: r.dialog, did: `${r.cut ? 'Began to press' : 'Pressed'} the select-all keys in ${desc} to clear it. Nothing was deleted.` };
     await s.sleep(SELECTION_MS);
   }
-  if ((await s.lib('clearReady', [o])).nothing) return empty;
+  if ((await lastLook(t, 'clearReady', o)).nothing) return empty;
   const r = await press(t, 'Backspace', nothing);
   if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
   const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
@@ -966,7 +1003,7 @@ async function putText(t, args, cleared) {
   if (!args.text) return { lines: [`Typed ${size} into ${to}.`] };
   const manyLines = /[\r\n]/.test(args.text);
   if (kind === 'code') return putCode(t, args.text, o, nothing, t.monaco && manyLines);
-  await s.lib('checkReady', [o]);
+  await lastLook(t, 'checkReady', o);
   const r = await insertText(t, args.text, nothing);
   if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it holds once the dialog is closed.`] };
   const lines = [`Typed ${size} into ${to}.`];
@@ -1010,7 +1047,7 @@ async function putCode(t, value, o, tooLate, asPaste) {
     pasted = r.value.taken;
   }
   if (!pasted) {
-    await s.lib('codeBefore', [o]);
+    await lastLook(t, 'codeBefore', o);
     const r = await insertText(t, value, tooLate);
     if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it shows once the dialog is closed.`] };
   }
@@ -1055,15 +1092,13 @@ function terminalChars(value, desc) {
  * without waiting for each answer, up to the next line break and at most TERMINAL_BATCH at a time;
  * in between it is checked that they still go where they should.
  */
-async function pressText({ s, deadline, desc, kind, pin, chars }) {
+async function pressText(t) {
+  const { s, deadline, desc, kind, pin, chars } = t;
   let sent = 0;
   let batch = 0; // the last ones sent
   const total = chars.length;
   const soFar = () => `${sent} of ${plural(total, 'character')} had been sent as key presses`;
-  const check = async () => {
-    await s.lib('checkReady', [{ pin, kind, when: sent ? 'typing' : 'before typing' }]);
-    while (s.scopeCheck) await s.scopeCheck; // then all of a batch goes out in one go, or nothing
-  };
+  const check = () => lastLook(t, 'checkReady', { pin, kind, when: sent ? 'typing' : 'before typing' });
   try {
     while (sent < total) {
       await check();
@@ -1116,8 +1151,9 @@ export async function scroll(ctx, args) {
 
 /** Call a function of the page library that waits for the page to stand still. */
 const rest = ({ s, deadline }, fn, arg, max = REST_MS) => {
-  const ms = Math.max(0, Math.min(max, deadline - Date.now()));
-  return s.lib(fn, [{ ...arg, ms }], { timeoutMs: ms + 5000 });
+  const left = Math.max(0, deadline - Date.now());
+  const ms = Math.min(max, left);
+  return s.lib(fn, [{ ...arg, ms }], { timeoutMs: Math.min(ms + 5000, left + 1000) });
 };
 
 async function scrollNow(ctx, args) {
@@ -1141,22 +1177,26 @@ async function scrollNow(ctx, args) {
   const dir = args.direction ?? 'down';
   let x;
   let y;
-  if (hasEl) {
-    const p = await bringIn(s, tab.id, 'point', elTarget(args));
-    ({ x, y } = p);
-  } else if (args.x != null || args.y != null || args.screenshot != null) {
-    ({ x, y } = await pointArg(s, tab.id, args));
-    await s.lib('at', [{ x, y }]); // validates the point
-  } else {
-    const m = await s.lib('metrics');
-    x = Math.floor(m.vw / 2);
-    y = Math.floor(m.vh / 2);
-  }
-  // The scrolling areas at that point, found once: afterwards the same areas are read again (the
-  // content under the point moves, so asking the point again could name other areas).
-  const before = await s.lib('wheelWatch', [{ x, y }]);
+  let target = elTarget(args);
+  // Find the point, and the scrolling areas there. Those are found once: afterwards the same areas are
+  // read again (the content under the point moves, so asking the point again could name other areas).
+  const aim = async () => {
+    if (hasEl) {
+      const p = await bringIn(s, tab.id, 'point', target);
+      target = { ref: p.ref, doc: p.doc };
+      ({ x, y } = p);
+    } else if (args.x != null || args.y != null || args.screenshot != null) {
+      ({ x, y } = await pointArg(s, tab.id, args));
+      await s.lib('at', [{ x, y }]); // validates the point
+    } else {
+      const m = await s.lib('metrics');
+      x = Math.floor(m.vw / 2);
+      y = Math.floor(m.vh / 2);
+    }
+    return s.lib('wheelWatch', [{ x, y }]);
+  };
+  const before = await lookDrawn(s, aim);
   const again = { chain: before.chain.map((c) => c.ref), doc: before.doc };
-  await foreignDrawn(s, before.foreign);
   const vertical = dir === 'up' || dir === 'down';
   const amount = args.amount ?? Math.max(1, Math.round((vertical ? before.page.vh : before.page.vw) * 0.8));
   const dx = vertical ? 0 : dir === 'left' ? -amount : amount;
@@ -1169,11 +1209,15 @@ async function scrollNow(ctx, args) {
   const unseen = !after.lost && user && sameScroll(after, before); // that took the wheel, not what cctether can see
   // Nothing moved: scroll with script instead (not if an area is gone: what to move is unclear).
   if (!after.lost && !user && sameScroll(after, before) && Date.now() < deadline) {
-    if (await s.lib('scrollByJs', [{ ...again, dx, dy }])) after = await s.lib('scrollState', [again]);
+    const done = await s.lib('scrollByJs', [{ ...again, dx, dy }]);
+    after = await s.lib('scrollState', [again]);
+    if (!done) after.lost = true;
   }
   const lines = [];
   const inner = after.lost ? null : movedArea(after, before);
-  if (after.lost) {
+  if (after.doc !== before.doc) {
+    lines.push('The page navigated or reloaded while scrolling; take a screenshot to see where things are now.');
+  } else if (after.lost) {
     lines.push(`The scrolling area at (${r0(x)}, ${r0(y)}) changed or went away while scrolling; take a screenshot to see where things are now.`);
   } else if (unseen) {
     lines.push(`cctether saw nothing scroll, but at (${r0(x)}, ${r0(y)}) is ${user}: it may have reacted. Take a screenshot to see. To scroll the page itself, pass a point (x, y) next to it.`);
@@ -1298,7 +1342,7 @@ async function pickCustom(ctx, t, value) {
   const before = await tabSummary(tab.id); // before the last check: nothing may come between it and the press
   // Last check, in one go right before pressing: the value still picks this same option, it is
   // still not selected if selecting again would deselect it, and it is on top at that point.
-  const fin = await s.lib('ddFinal', [{ ref: t.ref, doc: t.doc, value, opt: o, x: p2.x, y: p2.y }]);
+  const fin = await lastLook(ctx, 'ddFinal', { ref: t.ref, doc: t.doc, value, opt: o, x: p2.x, y: p2.y });
   if (!fin.same) {
     throw new ToolError('no_element', `Did not click the option ${q(o.label)}: the list changed when the mouse went over it${fin.now ? ` (the value now picks ${q(fin.now.label)}${fin.now.disabled ? ', disabled' : ''})` : ''}. Take a screenshot and check before trying again.`);
   }

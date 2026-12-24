@@ -27,8 +27,13 @@ const CONSOLE_TEXT_MAX = 4000;
 const PREVIEW_VALUE_MAX = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const ENABLE_TIMEOUT_MS = 5000;
-/** How long letting go of a tab waits for a picture that Chrome is taking of it (detach). */
-const PICTURE_REST_MS = 2000;
+/** How long after the page has gone it may still answer the mouse or a key. */
+const INPUT_LOST_MS = 1000;
+/**
+ * How long letting go of a tab waits for a picture that Chrome is taking of it (detach). Nothing is
+ * sent to the tab in that time; only Chrome's bar stays that much longer.
+ */
+const PICTURE_REST_MS = 10_000;
 /** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
 const POST_DATA_KEEP = 20000;
 
@@ -254,8 +259,9 @@ class TabSession {
     this.emulationQueue = Promise.resolve();
     /** Screenshot captures in progress (tools/page.js capture()), which rely on a screencast. */
     this.capturing = 0;
-    /** Settles once Chrome has answered the Page.captureScreenshot it is working on (send); null: none. */
+    /** Settles once Chrome has answered the Page.captureScreenshot it is working on (send); null: none. pictureAt: when that was sent. */
     this.picture = null;
+    this.pictureAt = 0;
     /** Settles once the last picture is over and the tab has its size back (tools/page.js takePicture()). */
     this.pictureRest = Promise.resolve();
     /** The session before ended in the middle of a picture (unsettled): the tab may have a wrong size. */
@@ -268,6 +274,8 @@ class TabSession {
     this.screencast = false;
     /** Recent screenshots by number, to turn image points into viewport points (tools/page.js). */
     this.shots = new Map();
+    /** The control that a click at a point was refused for last, as it only came up with the mouse: { ref, doc, shot } (tools/input.js). */
+    this.cameUp = null;
     this.newDialogSignal();
   }
 
@@ -305,6 +313,7 @@ class TabSession {
       const over = () => { if (this.picture === answered) this.picture = null; };
       // (Cut off by the end of the debugging, also when Chrome or the user ended it: see dropSession.)
       const answered = this.picture = p.then(over, (e) => { if (!e.detached) over(); });
+      this.pictureAt = Date.now();
     }
     // The session can end some time before Chrome detaches (detach): what waits here ends with it.
     let off;
@@ -354,6 +363,19 @@ class TabSession {
   }
 
   /**
+   * What `look`, the last look at the page before something is pressed, says of it. If a check of the
+   * tab's sharing has begun by then, input() waits for that first, and the page can change meanwhile:
+   * so it looks again.
+   */
+  async lastLook(deadline, look) {
+    for (;;) {
+      const r = await look();
+      if (!this.scopeCheck || Date.now() > deadline) return r;
+      await this.scopeCheck;
+    }
+  }
+
+  /**
    * Send one whole input action: a click, a key press, a piece of text. events: [method, params]
    * each. It isn't begun when the time for the call is over (late(): the error for that) or a
    * dialog is open. Once begun it goes on to its end, unless the page opens a dialog in the middle
@@ -383,7 +405,10 @@ class TabSession {
     let past = this.dialogs; // how many the page has come out of
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
     const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
-    const off = this.on((m) => {
+    let pageGone; // what was on its way to the page then often never gets an answer
+    const gone = new Promise((resolve) => { pageGone = resolve; });
+    const off = this.on((m, p) => {
+      if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(pageGone, INPUT_LOST_MS);
       if (m !== 'Page.javascriptDialogOpening' || dialog) return;
       dialog = true;
       how.cut = !events.slice(next).every(letsGo);
@@ -409,8 +434,8 @@ class TabSession {
           if (this.dialog) return this.pastDialogs().then((n) => { past = n; });
           unanswered ??= e;
         });
-        answers.push(answer);
-        if (!together && !unanswered) await answer;
+        answers.push(Promise.race([answer, gone]));
+        if (!together && !unanswered) await answers.at(-1);
       }
       await Promise.all(answers);
     } finally {

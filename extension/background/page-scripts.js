@@ -437,18 +437,39 @@ export function cctetherPageLib() {
     return node.shadowRoot ? [...node.shadowRoot.children, ...node.children] : [...node.children];
   }
 
+  /** In the browser's top layer: over everything, and held by nothing around it. */
+  const ON_TOP = ':modal, :popover-open, :fullscreen';
+
+  /** Does an element with style cs hold everything in it, also what is position: fixed? */
+  const holdsAll = (cs) => [cs.transform, cs.translate, cs.scale, cs.rotate, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
+    || /transform|translate|scale|rotate|perspective|filter/.test(cs.willChange) || /paint|layout|strict|content/.test(cs.contain) || cs.contentVisibility === 'auto';
+
+  /**
+   * The boxes that hold el as the page is laid out, innermost first, each with its style: only these can cut
+   * it off, or move it when they scroll. Something positioned (a menu, a floating button) gets out of others.
+   */
+  function* holders(el) {
+    let { position } = getComputedStyle(el);
+    for (let p = el, i = 0; i < 500 && !p.matches(ON_TOP); i++) {
+      p = flatParent(p);
+      if (!p || isRootEl(p)) return;
+      const cs = getComputedStyle(p);
+      if (cs.display === 'contents') continue; // (it has no box)
+      if (/fixed|absolute/.test(position) && !(position === 'absolute' && cs.position !== 'static') && !holdsAll(cs)) continue;
+      ({ position } = cs);
+      yield [p, cs];
+    }
+  }
+
   const SCROLLS = /(auto|scroll|overlay|hidden)/;
 
-  /** Ancestors that scroll (or clip and can be scrolled by script) in either direction. */
+  /** The boxes around el that scroll it (or clip it and can be scrolled by script) in either direction. */
   function scrollers(el) {
     const out = [];
-    for (let p = parentOf(el), i = 0; p && i < 60; p = parentOf(p), i++) {
-      if (isRootEl(p)) break;
-      const cs = getComputedStyle(p);
+    for (const [p, cs] of holders(el)) {
       const y = SCROLLS.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 1;
       const x = SCROLLS.test(cs.overflowX) && p.scrollWidth > p.clientWidth + 1;
       if (x || y) out.push({ el: p, x, y });
-      if (cs.position === 'fixed') break;
     }
     return out;
   }
@@ -527,24 +548,30 @@ export function cctetherPageLib() {
     return h;
   }
 
-  /** "div#pane.main" (no text): for big elements, whose text says nothing in particular. */
+  /** Letters, digits and signs, without spaces (nor what looks like one or like nothing), quotes and < >. */
+  const ONE_WORD = /^(?:(?!\p{DI})[\p{L}\p{N}\p{M}!#-&(-;=?-_a-~…])*$/u;
+  /** An id or a class, as the page wrote it. What could be read as words of cctether's own is quoted, like all text of a page. */
+  function idText(v) {
+    const t = clip(norm(v), 30);
+    return ONE_WORD.test(t) ? t : JSON.stringify(t);
+  }
+  /** "div#pane.main" */
+  const tagOf = (el) => [
+    el.localName || '#node',
+    ...(el.id ? [`#${idText(el.id)}`] : []),
+    ...[...(el.classList || [])].slice(0, 2).map((c) => `.${idText(c)}`),
+  ].join('');
+
+  /** An element without its text: for big ones, whose text says nothing in particular. */
   function tagDesc(el) {
-    let s = el.localName || '#node';
-    if (el.id) s += `#${clip(norm(el.id), 30)}`;
-    const cls = [...(el.classList || [])].slice(0, 2).map((c) => clip(c, 30));
-    if (cls.length) s += `.${cls.join('.')}`;
     const name = norm(el.getAttribute('aria-label') || '');
-    return name ? `${s} ${JSON.stringify(clip(name, 40))}` : s;
+    return tagOf(el) + (name ? ` ${JSON.stringify(clip(name, 40))}` : '');
   }
 
   function shortDesc(el) {
     if (!el) return 'nothing';
-    let s = el.localName || '#node';
-    if (el.id) s += `#${clip(norm(el.id), 30)}`;
-    const cls = [...(el.classList || [])].slice(0, 2).map((c) => clip(c, 30));
-    if (cls.length) s += `.${cls.join('.')}`;
     const t = clip(norm(textOf(el) || el.textContent || ''), 40);
-    return t ? `${s} ${JSON.stringify(t)}` : s;
+    return tagOf(el) + (t ? ` ${JSON.stringify(t)}` : '');
   }
 
   // ---- visible text, shadow DOM included (SPEC §5.2) ---------------------------------------------
@@ -954,7 +981,7 @@ export function cctetherPageLib() {
   function label(el) {
     const kind = kindOf(el) || el.localName;
     const name = clip((isSvgText(el) && drawnText(el)[0]) || accName(el), 60);
-    return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${clip(el.id, 30)}` : kind);
+    return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${idText(el.id)}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
   const labelIn = (el) => label(el) + inFrame(el);
@@ -1654,7 +1681,7 @@ export function cctetherPageLib() {
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
     const { hit, box, ...p } = measure(el);
-    return { ...p, foreign: isFrameEl(hit) };
+    return { ...p, foreign: foreignFrame(hit) };
   }
 
   /** pointOf(), with what is on top there (hit) and the part of el that can be seen (box). */
@@ -1854,7 +1881,7 @@ export function cctetherPageLib() {
     for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) {
       if (n.nodeType !== 1) continue;
       if (composedContains(n, el)) break;
-      const onTop = n.matches(':modal, :popover-open, :fullscreen');
+      const onTop = n.matches(ON_TOP);
       if (onTop || n.getAttribute('aria-modal') === 'true') mayClear = false;
       if (onTop || isDialog(n) || /fixed|sticky/.test(getComputedStyle(n).position)) bar = n;
     }
@@ -1894,6 +1921,7 @@ export function cctetherPageLib() {
     while (n && !(n.localName === 'a' && n.hasAttribute('href'))) n = parentOf(n);
     return n;
   }
+  const hrefOf = (el) => linkAround(el)?.href ?? null;
 
   /** el and what is around it (as shown), up to something that takes up half of the viewport. */
   function* nearby(el) {
@@ -1912,15 +1940,24 @@ export function cctetherPageLib() {
   const fades = (c) => [...nearby(c)].some((n) => n.getAnimations().some((a) => a.transitionProperty === 'opacity' || a.animationName));
 
   /**
-   * Wait until a frame of another site is drawn. A tab in the background has to begin drawing
-   * first: until then Chrome doesn't know what is where in it, and what the mouse does there gets
-   * lost. (Measured with a window: right after loading all of it is lost with 0.15 s, none with 0.35 s.)
+   * Wait until the frames o.frames of other sites are drawn where they are. A tab in the background has
+   * to begin drawing first: until then Chrome doesn't know what is where in it, and what the mouse does
+   * there gets lost. (Measured with a window: right after loading all of it is lost with 0.15 s, none
+   * with 0.35 s.) If the page moves one meanwhile, that much longer again, but no more than 1.5 s in all.
    */
-  async function foreignDrawn() {
-    const t0 = performance.now();
-    for (let i = 0; i < 5 || performance.now() - t0 < 400; i++) await nextFrame();
+  async function foreignDrawn(o) {
+    const places = () => o.frames.map((n) => refEl(n)?.getBoundingClientRect()).map((r) => r && [r.x, r.y, r.width, r.height]).join('|');
+    const end = performance.now() + 1500;
+    let was = null;
+    for (let i = 0, since = 0; (i < 5 || performance.now() - since < 400) && performance.now() < end; i++) {
+      const now = places();
+      if (now !== was) [was, i, since] = [now, 0, performance.now()];
+      await nextFrame();
+    }
     return true;
   }
+  /** For foreignDrawn: the number of the frame that el is, if cctether can't look into it (else el would be something in it). */
+  const foreignFrame = (el) => (isFrameEl(el) ? ref(el) : 0);
 
   /** The next frame, or 200 ms without one. By then a page's scripts have done what they do when the mouse arrives. */
   const nextFrame = () => new Promise((r) => {
@@ -1984,7 +2021,7 @@ export function cctetherPageLib() {
    * - other: what is known of that other one: { seen, near, back }: whether it
    *   can be seen, whether the mouse is there already (so it may be there only because of that), and
    *   where to put the mouse to have things as they are now;
-   * - cx, cy: el's middle, to tell whether it has moved;
+   * - cx, cy: el's middle, to tell whether it has moved; href: where a link there leads;
    * - note: what the result has to add;
    * - off: covered only names what is around it, as it is disabled and lets clicks through.
    */
@@ -2006,7 +2043,7 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '', off: false, foreign: isFrameEl(hit) };
+    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, href: hrefOf(el), refuse: null, note: '', off: false, foreign: foreignFrame(hit) };
     const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
       out.off = letsThrough(el, hit);
@@ -2045,15 +2082,16 @@ export function cctetherPageLib() {
   }
 
   /**
-   * The element at hit that el, which has gone, was made anew as: at the same place, and described
-   * the same (o.cx, o.cy, o.desc). Some pages make a button or a list anew when the mouse arrives.
+   * The element at hit that el, which has gone, was made anew as: at the same place, described the
+   * same, and if it is a link, to the same address (o.cx, o.cy, o.desc, o.href). Some pages make a
+   * button or a list anew when the mouse arrives.
    */
   function madeAnew(o, hit) {
     for (let n = hit, i = 0; n && i < 50 && !isRootEl(n); n = parentX(n), i++) {
       const r = topRect(n);
       if (Math.abs((r.left + r.right) / 2 - o.cx) > 2 && Math.abs((r.top + r.bottom) / 2 - o.cy) > 2) continue; // (a quick look first)
       const now = labelIn(n) === o.desc ? measure(n) : null;
-      if (now && !now.__error && Math.abs(now.x - o.cx) <= 2 && Math.abs(now.y - o.cy) <= 2) return n;
+      if (now && !now.__error && Math.abs(now.x - o.cx) <= 2 && Math.abs(now.y - o.cy) <= 2 && hrefOf(n) === (o.href ?? null)) return n;
     }
     return null;
   }
@@ -2145,7 +2183,7 @@ export function cctetherPageLib() {
     return st && { start: st.start, drop: st.drop, ended: st.ended, effect: st.effect };
   }
 
-  /** What is at a viewport point. */
+  /** What is at a viewport point. was: what atCheck has to know of the control that a press there goes to. */
   function at(o) {
     const W = vw();
     const H = vh();
@@ -2154,8 +2192,59 @@ export function cctetherPageLib() {
     }
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
-    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl), foreign: isFrameEl(hit) };
+    const was = { doc: docToken };
+    if (ctl) {
+      const { x: cx, y: cy } = measure(ctl);
+      Object.assign(was, { ctl: ref(ctl), seen: shownNow(ctl), desc: labelIn(ctl), cx, cy, href: hrefOf(ctl) });
+    }
+    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl), foreign: foreignFrame(hit), was };
   }
+
+  /**
+   * After the mouse went to the point o.x, o.y and right before a press there: is that still for what
+   * at() found (o.was)? { why, new } if a control has come up there with the mouse, as a row's "Delete" does:
+   * nobody can have meant that one. o.not: the number of one that this was said of before. Else what is
+   * there now, as from at(), and note: which control has given way to something that is none.
+   */
+  async function atCheck(o) {
+    await nextFrame();
+    const { was } = o;
+    if (was.doc !== docToken) return ERR('stale_ref', 'The page navigated or reloaded in the meantime, so cctether did not click. Take a screenshot first.');
+    const now = at(o);
+    if (now.__error) return now;
+    const hit = deepElementFromPoint(o.x, o.y);
+    const ctl = controlAt(hit);
+    if (!ctl) return { ...now, note: was.ctl ? `Before the mouse arrived, ${was.desc} was there.` : '' };
+    const old = refEl(was.ctl);
+    const same = () => {
+      if (ref(ctl) === o.not) return false;
+      if (ctl === old) return was.seen || !shownNow(ctl);
+      if (!old || !rendered(old)) return madeAnew(was, hit) === ctl;
+      const m = measure(old);
+      return !m.__error && previews(ctl, linkAround(old), old, m.box, hit);
+    };
+    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: ref(ctl) };
+  }
+
+  /**
+   * The boxes around el that nothing of el is drawn outside of, innermost first, for clipBy: x and y say in
+   * which direction. scrolls: whether the user can scroll it there, too. (Unlike scrollers() this is about
+   * what can be seen: also boxes that never scroll.)
+   */
+  function cutters(el) {
+    const out = [];
+    for (const [p, cs] of holders(el)) {
+      if (/^(inline|table-(row|column|\w+-group))$/.test(cs.display)) continue;
+      const all = /paint|strict|content/.test(cs.contain) || cs.contentVisibility === 'auto';
+      const [x, y] = [all || cs.overflowX !== 'visible', all || cs.overflowY !== 'visible'];
+      if (!x && !y) continue;
+      const scrolls = (overflow, inner, room) => SCROLLS_AUTO.test(overflow) && inner > room + 1;
+      out.push({ el: p, x, y, scrolls: { x: scrolls(cs.overflowX, p.scrollWidth, p.clientWidth), y: scrolls(cs.overflowY, p.scrollHeight, p.clientHeight) } });
+    }
+    return out;
+  }
+  /** Does the part c of rect r have anything to see in it? */
+  const visiblePart = (c, r) => c.right - c.left >= Math.min(1, r.right - r.left) && c.bottom - c.top >= Math.min(1, r.bottom - r.top);
 
   /**
    * The box that el scrolls in, if that hides a part of el: { ref, desc, y: whether of its height, x: of
@@ -2165,9 +2254,8 @@ export function cctetherPageLib() {
   function cutByBox(el) {
     const r = el.getBoundingClientRect();
     let best = null;
-    for (const b of scrollers(el)) {
-      const cs = getComputedStyle(b.el);
-      const c = clipBy([{ el: b.el, x: b.x && SCROLLS_AUTO.test(cs.overflowX), y: b.y && SCROLLS_AUTO.test(cs.overflowY) }], r);
+    for (const b of cutters(el)) {
+      const c = clipBy([{ el: b.el, ...b.scrolls }], r);
       const x = c.left > r.left + 8 || c.right < r.right - 8;
       const y = c.top > r.top + 8 || c.bottom < r.bottom - 8;
       if (y || (x && !best)) best = { el: b.el, x, y };
@@ -2176,21 +2264,32 @@ export function cctetherPageLib() {
     return best && { ref: ref(best.el), desc: tagDesc(best.el), x: best.x, y: best.y, frame: el.ownerDocument !== document };
   }
 
+  /**
+   * Scroll el to where a picture can show all of it. If the box that it scrolls in has no room for
+   * that: what can be seen of it there now, if that is a good part, else its beginning.
+   */
+  function intoPicture(el) {
+    const r = el.getBoundingClientRect();
+    const boxes = cutters(el).map((b) => ({ el: b.el, ...b.scrolls }));
+    const small = boxes.find((b) => (b.x && r.width > b.el.clientWidth + 1) || (b.y && r.height > b.el.clientHeight + 1));
+    if (small) {
+      const c = clipBy([small], r);
+      const most = Math.min(r.width, small.el.clientWidth) * Math.min(r.height, small.el.clientHeight);
+      if (!visiblePart(c, r) || (c.right - c.left) * (c.bottom - c.top) < most / 2) scrollIntoViewCentered(el, 'start');
+      intoPicture(small.el);
+    } else if (!fullyVisible(el) || cutOff(clipBy(boxes, r), r)) {
+      const v = el.ownerDocument === document ? viewport() : docClip(el.ownerDocument);
+      scrollIntoViewCentered(el, r.height > v.bottom - v.top || r.width > v.right - v.left ? 'start' : 'center');
+    }
+  }
+
   function elementRect(o) {
     const el = resolve(o);
     if (el.__error) return el;
     const d = el.ownerDocument;
     if (!plainDoc(d)) return transformedError(el);
     const late = isLate(el);
-    if (!fullyVisible(el)) {
-      const v = d === document ? viewport() : docClip(d);
-      const r0 = el.getBoundingClientRect();
-      if (r0.height > v.bottom - v.top || r0.width > v.right - v.left) {
-        scrollIntoViewCentered(el, 'start');
-      } else {
-        scrollIntoViewCentered(el);
-      }
-    }
+    intoPicture(el);
     let r = topRect(el);
     if (!(r.width > 0 && r.height > 0)) {
       return ERR('no_element', `${labelIn(el)} has no size (it is hidden or empty), so there is nothing to screenshot.`);
@@ -2201,9 +2300,19 @@ export function cctetherPageLib() {
       const m = meet(r, docClip(d));
       if (!(m.right > m.left && m.bottom > m.top)) return ERR('no_element', `${labelIn(el)} can't be seen through its frame (scrolled away or cut off), so there is nothing to screenshot.`);
       cut = m.left > r.left + 0.5 || m.top > r.top + 0.5 || m.right < r.right - 0.5 || m.bottom < r.bottom - 0.5;
-      r = { left: m.left, top: m.top, width: m.right - m.left, height: m.bottom - m.top };
+      r = m;
     }
-    return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, box: cutByBox(el), ...(late && { late, ref: ref(el), doc: docToken }) };
+    // Where the boxes around it cut it off, the page shows something else.
+    const boxes = cutters(el);
+    const part = (list) => meet(r, shift(clipBy(list, INF), docOffset(d)));
+    const shown = part(boxes);
+    let hidden = null; // the box that hides all of it
+    if (visiblePart(shown, r)) r = shown;
+    else {
+      const hit = deepElementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+      if (hit && !composedContains(el, hit)) hidden = tagDesc((boxes.find((b) => !visiblePart(part([b]), r)) ?? boxes[0]).el);
+    }
+    return { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, desc: labelIn(el), vw: vw(), vh: vh(), cut, box: cutByBox(el), hidden, ...(late && { late, ref: ref(el), doc: docToken }) };
   }
 
   /**
@@ -2311,6 +2420,30 @@ export function cctetherPageLib() {
   };
   const sameRect = (a, b) => Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2 && Math.abs(a.w - b.w) <= 2 && Math.abs(a.h - b.h) <= 2;
 
+  /** As many of the things that stick out of one fixed or sticky box are recorded. */
+  const OUTSIDE_MAX = 50;
+  /**
+   * What can be seen of a fixed or sticky element beside it: a box of no size often holds the button of a
+   * chat, or a bar its open menu. Only the outermost of such things, each with its own place.
+   */
+  function outside(bar, end) {
+    if (!bar.checkVisibility()) return [];
+    const out = [];
+    const known = [bar.getBoundingClientRect()];
+    const isKnown = (a) => known.some((b) => a.left >= b.left - 1 && a.top >= b.top - 1 && a.right <= b.right + 1 && a.bottom <= b.bottom + 1);
+    let n = 0;
+    for (const el of allInside(bar)) {
+      if (++n % 50 === 0 && performance.now() > end) break;
+      const r = el.getBoundingClientRect();
+      if (!(r.width >= 1 && r.height >= 1) || isKnown(r) || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const seen = clipBy(cutters(el), r); // (not what is only scrolled away in it)
+      if (!visiblePart(seen, r) || isKnown(seen)) continue;
+      known.push(seen);
+      if (out.push(el) === OUTSIDE_MAX) break;
+    }
+    return out;
+  }
+
   /** As big as the window, or nearly so? */
   const pageWide = (r) => r.w * r.h >= vw() * vh() * 0.9;
 
@@ -2321,15 +2454,19 @@ export function cctetherPageLib() {
    * a big box that shows only something in a corner (`parts`: the places of what was met in it).
    * What is outside the window can't be looked up: it counts as on top. So do the biggest ones if
    * looking takes long: on a page with very many of them, one point alone can take milliseconds.
+   * What sticks out of one of them is listed by itself.
    */
-  function barsShown(els) {
+  function barsShown(bars) {
     const end = performance.now() + 200;
+    const els = new Set(bars);
+    for (const bar of bars) for (const el of outside(bar, end - 100)) els.add(el);
     const [sx, sy, W, H] = [window.scrollX, window.scrollY, vw(), vh()];
     let looking = true;
-    return els.map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
-      .filter(({ r }) => r.w >= 1 && r.h >= 1)
+    return [...els].map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
       .sort((a, b) => a.r.w * a.r.h - b.r.w * b.r.h)
       .map(({ el, r }) => {
+        // Nothing of it itself to see: only noted where it was.
+        if (!(r.w >= 1 && r.h >= 1)) return { el, r, step: 8, cols: 1, rows: 1, seen: [false], parts: [] };
         const step = Math.max(8, Math.sqrt((r.w * r.h) / 500));
         const cols = Math.ceil(r.w / step) + 1;
         const rows = Math.ceil(r.h / step) + 1;
@@ -3392,13 +3529,19 @@ export function cctetherPageLib() {
   function scrollDesc(sc) {
     const d = sc.ownerDocument;
     if (d !== document && sc === (d.scrollingElement || d.documentElement)) return frameName(hostFrame(d));
-    return shortDesc(sc).split(' ')[0] + inFrame(sc);
+    return tagOf(sc) + inFrame(sc);
+  }
+
+  /** The scrolling areas o.chain (their numbers) of the document o.doc, or null if that or one of them is gone. */
+  function watched(o) {
+    const els = o.doc === docToken ? o.chain.map(refEl) : [null];
+    return els.every(Boolean) ? els : null;
   }
 
   /**
    * The page's scroll position, and those of the areas around a point: with x, y, found there
    * now; with chain (their numbers, from an earlier call), the same areas again (lost: one of
-   * them is gone).
+   * them is gone, or the page is another).
    */
   function scrollState(o) {
     const se = document.scrollingElement || document.documentElement;
@@ -3413,11 +3556,8 @@ export function cctetherPageLib() {
     };
     let els = [];
     if (o && o.chain) {
-      for (const n of o.chain) {
-        const el = o.doc === docToken ? refEl(n) : null;
-        if (!el) return { ...out, lost: true };
-        els.push(el);
-      }
+      els = watched(o);
+      if (!els) return { ...out, lost: true };
     } else if (o && o.x != null) els = scrollChainAt(o.x, o.y);
     out.from = positions(els);
     out.chain = els.map((sc) => ({
@@ -3454,7 +3594,7 @@ export function cctetherPageLib() {
     }
     st.timer = setTimeout(() => { if (wheel === st) wheelUnwatch(); }, 20_000); // nobody came to ask
     wheel = st;
-    return { ...scrollState(o), foreign: isFrameEl(deepElementFromPoint(o.x, o.y)) };
+    return { ...scrollState(o), foreign: foreignFrame(deepElementFromPoint(o.x, o.y)) };
   }
 
   function wheelUnwatch() {
@@ -3495,8 +3635,7 @@ export function cctetherPageLib() {
    * the page is one, and shows no position at all.
    */
   async function wheelRest(o) {
-    const els = () => o.chain.map((n) => (o.doc === docToken ? refEl(n) : null)).filter(Boolean);
-    const still = await standstill(() => positions(els()), o.from, o.ms);
+    const still = await standstill(() => positions(watched(o) ?? []), o.from, o.ms);
     const taken = wheel?.events.some((e) => e.defaultPrevented) ? 'something in the page that uses the wheel itself, as maps do to zoom' : null;
     const user = wheel?.user ?? taken;
     wheelUnwatch();
@@ -3532,15 +3671,11 @@ export function cctetherPageLib() {
   /**
    * Fallback when a synthetic wheel event did not scroll anything: scroll the first of the areas
    * (o.chain, from scrollState) that can still move that way, else the page. Not done (false) if
-   * one of them is gone: then cctether can't tell what the wheel would have moved.
+   * one of them is gone, or the page: then cctether can't tell what the wheel would have moved.
    */
   function scrollByJs(o) {
-    const els = [];
-    for (const n of o.chain || []) {
-      const el = o.doc === docToken ? refEl(n) : null;
-      if (!el) return false;
-      els.push(el);
-    }
+    const els = watched(o);
+    if (!els) return false;
     const can = (sc) => (o.dy > 0 ? sc.scrollTop < sc.scrollHeight - sc.clientHeight - 1 : o.dy < 0 ? sc.scrollTop > 0
       : o.dx > 0 ? sc.scrollLeft < sc.scrollWidth - sc.clientWidth - 1 : sc.scrollLeft > 0);
     const target = els.find(can) || document.scrollingElement || document.documentElement;
@@ -3742,7 +3877,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

@@ -463,6 +463,22 @@ const PICTURE_LOST_MS = 1000;
 /** How long after the end of its call a picture may still keep others waiting (longer while a dialog is open). */
 const PICTURE_STUCK_MS = 30000;
 
+/** Milliseconds until `end`, at most `max` (as long as a command may take), and never none. */
+const upTo = (end, max = 10_000) => Math.max(1, Math.min(max, end - Date.now()));
+
+/**
+ * Wait (until `end`) for a picture that an earlier call has given up on: Chrome can still be at it, and
+ * then no other may begin, nor may the size of the tab change (see takePicture). One that has had no
+ * answer for long is forgotten after that, or it would be in the way for ever.
+ */
+async function pictureOver(s, end) {
+  if (!s.picture) return;
+  await Promise.race([s.picture, s.sleep(upTo(end, 60_000))]);
+  if (!s.picture || s.closed) return;
+  if (Date.now() - s.pictureAt > PICTURE_STUCK_MS && !s.dialog) s.picture = null;
+  throw new ToolError('timeout', 'Not done: Chrome was still busy with an earlier picture of the tab. Try again.');
+}
+
 /**
  * Page.captureScreenshot. While Chrome takes a picture of a part of the page, the tab has another
  * size, and afterwards it gets the size back that it had at the start. Whatever else changes the
@@ -492,15 +508,13 @@ function takePicture(ctx, params, timeoutMs) {
   chrome.tabs.onActivated.addListener(noteShown);
   let size = null;
   const answer = (async () => {
-    // One that fitTab has given up waiting for can still be under way.
     const end = Date.now() + timeoutMs;
-    if (s.picture) await Promise.race([s.picture, s.sleep(timeoutMs)]);
+    await pictureOver(s, end);
     size = await tabSize(tabId);
     const zoom = hold && await pageZoom(tabId);
     if (s.dialog) throw dialogError(tabId, s.dialog);
-    if (Date.now() >= end) throw new ToolError('timeout', 'Not done: Chrome was still busy with an earlier picture of the tab. Try again.');
     if (hold) sendViewport(s, hold, zoom).catch(() => {});
-    const r = await s.send('Page.captureScreenshot', params, { timeoutMs: end - Date.now() });
+    const r = await s.send('Page.captureScreenshot', params, { timeoutMs: upTo(end, timeoutMs) });
     // Of which page it is can't be told then, nor whether that one had drawn anything yet.
     if (s.docGen !== docGen) navigated();
     return r;
@@ -518,7 +532,7 @@ function takePicture(ctx, params, timeoutMs) {
     if (gone) s.picture = null;
     const resized = size && now && (now.width !== size.width || now.height !== size.height);
     ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
-    if (gone || resized) await fitTab(s, tabId);
+    if (gone || resized) await fitTab(s, tabId, Date.now() + 10_000);
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
@@ -528,22 +542,32 @@ function takePicture(ctx, params, timeoutMs) {
  * Give the tab the size it should have, wherever Chrome has it now. With a viewport override, that
  * is set again. Without one there is no command for it, but a picture does it: it puts back the size
  * it found, so one is taken while the tab is held at the right size by an override, which ends in the
- * middle of it. The page sees no more than one px less for a moment.
+ * middle of it. The page sees no more than one px less for a moment. If that is not done by `end`, or
+ * Chrome is still busy with the picture (the page doesn't answer), the next picture has to see to it.
  */
-async function fitTab(s, tabId) {
-  s.unsettled = false;
+async function fitTab(s, tabId, end) {
+  s.unsettled = true; // until it is done
+  await pictureOver(s, end);
   const zoom = await pageZoom(tabId);
-  if (s.viewport) return sendViewport(s, s.viewport, zoom);
+  if (s.viewport) {
+    await sendViewport(s, s.viewport, zoom, upTo(end));
+    s.unsettled = false;
+    return;
+  }
   let size = await tabSize(tabId);
-  for (let i = 0; size && i < 5; i++) {
+  for (let i = 0; size && i < 5 && Date.now() < end; i++) {
     await Promise.allSettled([
-      s.send('Emulation.setDeviceMetricsOverride', { ...size, deviceScaleFactor: 0, mobile: false }),
-      s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: size.width, height: size.height - 1, scale: 1 } }, { timeoutMs: 3000 }),
-      s.send('Emulation.clearDeviceMetricsOverride'),
+      s.send('Emulation.setDeviceMetricsOverride', { ...size, deviceScaleFactor: 0, mobile: false }, { timeoutMs: upTo(end) }),
+      s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: size.width, height: size.height - 1, scale: 1 } }, { timeoutMs: upTo(end, 3000) }),
+      s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(end) }),
     ]);
-    await s.send('Emulation.clearDeviceMetricsOverride');
+    if (s.picture) return;
+    await s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(end) });
     const now = await tabSize(tabId);
-    if (now?.width === size.width && now.height === size.height) return;
+    if (now?.width === size.width && now.height === size.height) {
+      s.unsettled = false;
+      return;
+    }
     size = now; // changed again meanwhile (the user is resizing the window)
   }
 }
@@ -577,7 +601,8 @@ async function capture(ctx, params, hidden) {
       await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
     }
     const r = await picture;
-    await s.pictureRest;
+    // Until the tab has its own size again: but what is late then is only the end of that.
+    await Promise.race([s.pictureRest, sleep(upTo(deadline, 60_000))]);
     // Then it isn't a picture of what was asked for: Chrome fills it with copies of what is in the window.
     if (ctx.disturbed) {
       const e = new ToolError('busy', 'The tab was resized, or brought to the front, each time its picture was being taken, so there is no good one. Take the screenshot again.');
@@ -667,8 +692,8 @@ async function barIsIn(s, tabId) {
 const RETAKES = 2;
 
 export async function screenshot(ctx, args) {
-  const { tab, s } = ctx;
-  if (s.unsettled) await whilePainting(s, tab.id, () => fitTab(s, tab.id));
+  const { tab, s, deadline = Infinity } = ctx;
+  if (s.unsettled) await whilePainting(s, tab.id, () => fitTab(s, tab.id, deadline));
   const shoot = args.full_page && (args.ref != null || args.selector != null) ? scrollerShot : pageShot;
   for (let i = 0; ; i++) {
     await barIsIn(s, tab.id);
@@ -708,6 +733,7 @@ async function pageShot(ctx, args) {
     if (clip.height > FULL_PAGE_MAX_HEIGHT) { clip.height = FULL_PAGE_MAX_HEIGHT; cut = ` Cut at ${FULL_PAGE_MAX_HEIGHT} CSS px tall.`; }
     if (r.cut) cut += ' Only the part that can be seen through its frame (iframe) is in the image.';
     if (r.box) cut += ` Not all of it is in the image: ${boxNote(r.box)}`;
+    if (r.hidden) cut += ` It is not in the image: it lies outside ${r.hidden}, which hides what sticks out of it. The image shows what is in its place.`;
     mode = `element ${r.desc}`;
   } else if (args.full_page) {
     await measure();
@@ -992,10 +1018,11 @@ const POLL_MS = 75;
  * Run the emulation tools on one tab one after another (one queue for both): two width-only
  * calls must not race, and every call sees the state the previous one left.
  */
-function queued(s, fn) {
+function queued({ s, deadline = Infinity }, fn) {
   const run = s.emulationQueue.then(async () => {
     // The records of an earlier worker instance must be in place before a call changes them.
     await emulationsReady();
+    if (Date.now() > deadline) throw tooLateError();
     return fn();
   });
   s.emulationQueue = run.catch(() => {}); // a failed call must not block the next one
@@ -1044,18 +1071,19 @@ export async function resizeViewport(ctx, args) {
   const sized = args.width != null || args.height != null;
   if (reset && sized) throw new ToolError('bad_args', 'Pass either reset: true, or width/height, not both.');
   if (!reset && !sized) throw new ToolError('bad_args', 'Pass width and/or height, or reset: true.');
-  return queued(ctx.s, () => (reset ? resetViewport(ctx) : setViewport(ctx, args)));
+  return queued(ctx, () => (reset ? resetViewport(ctx) : setViewport(ctx, args)));
 }
 
 /** Chrome takes the size before page zoom. Both dimensions are always sent: 0 ("keep") is unreliable in background tabs. */
-function sendViewport(s, { width, height }, zoom) {
+function sendViewport(s, { width, height }, zoom, timeoutMs) {
   return s.send('Emulation.setDeviceMetricsOverride', {
     width: Math.round(width * zoom), height: Math.round(height * zoom), deviceScaleFactor: 0, mobile: false,
-  });
+  }, { timeoutMs });
 }
 
-async function setViewport({ tab, s }, args) {
-  const before = await s.lib('metrics');
+async function setViewport({ tab, s, deadline = Infinity }, args) {
+  await pictureOver(s, deadline);
+  const before = await s.lib('metrics', [], { timeoutMs: upTo(deadline) });
   // An omitted dimension keeps its size at the time of the call (and from then on).
   const pick = (dim, measured) => {
     if (args[dim] != null) return args[dim];
@@ -1075,7 +1103,7 @@ async function setViewport({ tab, s }, args) {
   s.viewport = { width, height };
   saveEmulations();
   try {
-    await sendViewport(s, s.viewport, zoom);
+    await sendViewport(s, s.viewport, zoom, upTo(deadline));
   } catch (e) {
     // Chrome refused it, so nothing changed: put the previous state back. (After a timeout it may
     // have been applied; and once the session is closed, what dropSession() recorded stands.)
@@ -1090,7 +1118,7 @@ async function setViewport({ tab, s }, args) {
   if (s.closed) throw detachedError(tab.id, s.endReason);
   clearLostEmulation(tab.id, 'viewport');
   const near = (m) => Math.abs(m.vw - width) <= 1 && Math.abs(m.vh - height) <= 1;
-  const now = await pollMetrics(s, near, SET_SETTLE_MS);
+  const now = await pollMetrics(s, near, upTo(deadline, SET_SETTLE_MS));
   // Ended during the wait: say so rather than "remains active"; dropSession() recorded it.
   if (s.closed) throw detachedError(tab.id, s.endReason);
   let msg;
@@ -1106,14 +1134,15 @@ async function setViewport({ tab, s }, args) {
   return { content: [text(msg)] };
 }
 
-async function resetViewport({ tab, s }) {
-  const before = await s.lib('metrics');
+async function resetViewport({ tab, s, deadline = Infinity }) {
+  await pictureOver(s, deadline);
+  const before = await s.lib('metrics', [], { timeoutMs: upTo(deadline) });
   const had = s.viewport;
   // Sent even without a known override: harmless, and it clears one left by an earlier
   // service-worker instance. Only the size override is cleared: set_color_scheme's stays.
   // If this fails, the record stays (also the lost one dropSession() makes if the session ends
   // meanwhile).
-  await s.send('Emulation.clearDeviceMetricsOverride');
+  await s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(deadline) });
   // The session ended while the command was on its way: what dropSession() recorded stands, and
   // a newer session on this tab is not this call's business.
   if (s.closed) throw detachedError(tab.id, s.endReason);
@@ -1129,13 +1158,13 @@ async function resetViewport({ tab, s }) {
     ? (m) => Math.abs(m.vw - real.vw) <= 1 && Math.abs(m.vh - real.vh) <= 1
     : had ? (m) => m.vw !== before.vw || m.vh !== before.vh : () => true;
   const now = await whilePainting(s, tab.id, async () => {
-    const m = await pollMetrics(s, back, RESET_SETTLE_MS);
+    const m = await pollMetrics(s, back, upTo(deadline, RESET_SETTLE_MS));
     real &&= await realViewport(tab.id) ?? real; // (it changes while Chrome's bar slides in, see barIsIn)
     // Chrome may have kept the tab at a wrong size (see takePicture), also from before cctether's
     // time on the tab.
-    if (s.closed || !real || (m && back(m) && !s.unsettled && await drawnWhole(s, tab.id, m))) return m;
-    await fitTab(s, tab.id);
-    return await pollMetrics(s, back, RESET_SETTLE_MS) ?? m;
+    if (s.closed || !real || (m && back(m) && !s.unsettled && await drawnWhole(s, tab.id, m, deadline))) return m;
+    await fitTab(s, tab.id, deadline);
+    return await pollMetrics(s, back, upTo(deadline, RESET_SETTLE_MS)) ?? m;
   });
   if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "back at" report
   let msg;
@@ -1167,9 +1196,9 @@ async function realViewport(tabId) {
  * Does what Chrome draws fill the tab? The page doesn't always notice when it doesn't, but a picture
  * of no particular part shows what there is (that one doesn't change the size). m: the page's metrics.
  */
-async function drawnWhole(s, tabId, m) {
+async function drawnWhole(s, tabId, m, end) {
   const [size, zoom] = await Promise.all([tabSize(tabId), pageZoom(tabId)]);
-  const r = await s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }, { timeoutMs: 3000 }).catch(() => null);
+  const r = await s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }, { timeoutMs: upTo(end, 3000) }).catch(() => null);
   const px = r && imageSize(r.data);
   if (!px || !size) return true; // not known
   const off = (a, b) => Math.abs(a - (b * m.dpr) / zoom) > 2;
@@ -1232,27 +1261,27 @@ const mediaConfig = (s) => ({ colorScheme: s.colorScheme });
  * re-apply an override that ended), and any future media emulation (reduced motion, print) must
  * be added to mediaConfig and sent from here.
  */
-function sendMedia(s, config) {
+function sendMedia(s, config, timeoutMs) {
   return s.send('Emulation.setEmulatedMedia', {
     features: [{ name: 'prefers-color-scheme', value: config.colorScheme ?? '' }],
-  });
+  }, { timeoutMs });
 }
 
 const schemeOf = (m) => (m.dark ? 'dark' : 'light');
 
 export async function setColorScheme(ctx, args) {
-  return queued(ctx.s, () => (args.scheme === 'system' ? removeColorScheme(ctx) : applyColorScheme(ctx, args.scheme)));
+  return queued(ctx, () => (args.scheme === 'system' ? removeColorScheme(ctx) : applyColorScheme(ctx, args.scheme)));
 }
 
-async function applyColorScheme({ tab, s }, scheme) {
-  const before = await s.lib('metrics');
+async function applyColorScheme({ tab, s, deadline = Infinity }, scheme) {
+  const before = await s.lib('metrics', [], { timeoutMs: upTo(deadline) });
   // Record first, then send, as setViewport does.
   if (s.closed) throw detachedError(tab.id, s.endReason);
   const prev = s.colorScheme;
   s.colorScheme = scheme;
   saveEmulations();
   try {
-    await sendMedia(s, mediaConfig(s));
+    await sendMedia(s, mediaConfig(s), upTo(deadline));
   } catch (e) {
     if (e instanceof CdpError && !s.closed) {
       s.colorScheme = prev;
@@ -1262,7 +1291,7 @@ async function applyColorScheme({ tab, s }, scheme) {
   }
   if (s.closed) throw detachedError(tab.id, s.endReason);
   clearLostEmulation(tab.id, 'scheme');
-  const now = await pollMetrics(s, (m) => schemeOf(m) === scheme, SCHEME_SETTLE_MS);
+  const now = await pollMetrics(s, (m) => schemeOf(m) === scheme, upTo(deadline, SCHEME_SETTLE_MS));
   if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "remains active" report
   let msg;
   if (!now) {
@@ -1278,16 +1307,16 @@ async function applyColorScheme({ tab, s }, scheme) {
   return { content: [text(msg)] };
 }
 
-async function removeColorScheme({ tab, s }) {
+async function removeColorScheme({ tab, s, deadline = Infinity }) {
   const had = s.colorScheme;
   // Sent even without a known override (harmless; clears one an earlier worker instance left).
-  await sendMedia(s, { ...mediaConfig(s), colorScheme: null });
+  await sendMedia(s, { ...mediaConfig(s), colorScheme: null }, upTo(deadline));
   if (s.closed) throw detachedError(tab.id, s.endReason); // what dropSession() recorded stands
   s.colorScheme = null;
   clearLostEmulation(tab.id, 'scheme');
   // Read once, without waiting for a change: when the override equaled the browser's own scheme,
   // nothing changes. (Retried only while the read itself fails, e.g. during a navigation.)
-  const now = await pollMetrics(s, () => true, READ_MS);
+  const now = await pollMetrics(s, () => true, upTo(deadline, READ_MS));
   if (s.closed) throw detachedError(tab.id, s.endReason);
   const what = had
     ? `Removed the ${had} color scheme override from tab ${tab.id}`

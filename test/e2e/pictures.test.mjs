@@ -64,6 +64,8 @@ const PAGES = {
       table { position: absolute; left: 260px; top: 600px; width: 240px; border-spacing: 0 } th { position: sticky; top: 40px; height: 40px; padding: 0; background: #fc6 } td { height: 40px; padding: 0 }
       #column { position: absolute; left: 540px; top: 600px; width: 120px; height: 2000px; background: #ddd } #menu { position: sticky; top: 60px; height: 100px; background: #a6f }</style>
     <div id="back"></div><div id="top"></div><div id="bottom"></div><div id="toasts"><div id="help"></div></div>
+    <div id="chat" style="position: fixed; right: 100px; bottom: 100px; z-index: 6"><button id="ask" style="left: auto; right: 0; bottom: 0; width: 40px; height: 40px"></button></div>
+    <div style="position: absolute; left: 700px; top: 1700px; width: 40px; height: 900px"><div style="position: sticky; top: 60px; height: 0"><button id="flag" style="left: 0; top: 0; width: 40px; height: 40px"></button></div></div>
     <div id="column"><div id="menu"></div></div><button id="dot" style="left: 700px; top: 205px; width: 8px; height: 8px; padding: 0; border: 0"></button>
     <script>
       let hit = null;
@@ -83,6 +85,9 @@ const PAGES = {
     <div class="box" id="flat" style="top: 0; left: 320px; overflow: auto"><div id="wide" style="width: 900px; height: 100px"></div></div>
     <div class="box" id="shut" style="top: 220px; left: 0; overflow: hidden"><div id="hidden" style="height: 900px"></div></div>
     <div class="box" id="fits" style="top: 220px; left: 320px; overflow: auto"><div id="part" style="height: 150px"></div><div style="height: 700px"></div></div>
+    <div class="box" id="list" style="top: 0; left: 640px; width: 100px; height: 100px; overflow: auto"><div style="height: 400px"></div><div id="last" style="height: 50px; background: #f00"></div></div>
+    <div style="margin: 760px 0 0; width: 200px; height: 100px; overflow: auto"><div style="height: 300px; background: #0ff"></div><div id="escapes" style="position: absolute; top: 760px; left: 100px; width: 180px; height: 150px; background: #f0f"></div></div>
+    <div class="box" id="slides" style="top: 760px; left: 320px; width: 200px; height: 100px; overflow: hidden"><div id="next" style="position: absolute; left: 260px; top: 0; width: 100px; height: 100px; background: #000"></div></div>
     <iframe id="frame" style="position: absolute; top: 440px; left: 0; width: 400px; height: 300px" srcdoc="<body style='margin: 0'><div id='inbox' style='height: 200px; overflow: auto'><div id='inner' style='height: 900px; background: #0f0'>x</div></div>"></iframe>`),
 };
 
@@ -198,8 +203,9 @@ async function pageOf(tab, { still = false } = {}) {
 
 /**
  * In the worker: notes every picture cctether asks Chrome for, and can make one take long: `busy`
- * keeps the page busy for so many ms, so that the next picture is not done before that, and `next` is what the page does then. deaf: Chrome
- * doesn't answer until the tab is in front. lost: so many pictures are never answered.
+ * keeps the page busy for so many ms, so that the next picture is not done before that (a list: the next
+ * ones), and `next` is what the page does then. deaf: Chrome doesn't answer until the tab is in front.
+ * lost: so many pictures are never answered.
  */
 const SPY = `(() => {
   const t = self.spy = { busy: 0, next: '', lost: 0, deaf: false, calls: [], pictures: [], attached: new Set() };
@@ -215,8 +221,9 @@ const SPY = `(() => {
     const p = { at: Date.now(), clip: a[0].clip, over: false };
     t.pictures.push(p);
     if (t.lost > 0) { t.lost--; return new Promise(() => {}); }
-    const { busy, next } = t;
-    Object.assign(t, { busy: 0, next: '' });
+    const { next } = t;
+    const [busy = 0, ...later] = [t.busy].flat();
+    Object.assign(t, { busy: later, next: '' });
     if (busy) real.call(chrome.debugger, target, 'Runtime.evaluate', { expression: '{ setTimeout(() => { ' + next + ' }, 0); const e = performance.now() + ' + busy + '; while (performance.now() < e); }' }).catch(() => {});
     const inFront = async () => { while (t.deaf && !(await chrome.tabs.get(target.tabId)).active) await new Promise((r) => { setTimeout(r, 20); }); };
     const send = () => real.call(chrome.debugger, target, method, ...a);
@@ -361,9 +368,21 @@ test('letting go of a tab in the middle of a picture: the call ends at once, the
   await closeTabs(tab);
 });
 
-test('a picture that Chrome does not get done: the debugger lets go after 2 s, and the tab is put right with the next picture', async () => {
+test('a picture that Chrome does not get done: the debugger lets go all the same, and the tab is put right with the next picture', async () => {
   const tab = await newTab('/blocks');
   const page = await pageOf(tab);
+  // One that takes 3 s is waited for.
+  await ok('screenshot', { tab });
+  await spy('busy = 3000');
+  const late = call('screenshot', { tab, selector: '#a' });
+  await inPicture();
+  await setPaused(true);
+  assert.equal((await late).code, 'paused');
+  await until(async () => !(await attached(tab)), 'the debugger to let go');
+  await looksRight(tab, page, 'after 3 s');
+  await setPaused(false);
+  // It would wait 10 s: here 2.
+  await shorterWaits((ms) => (ms === 10_000 ? 2000 : ms));
   for (const next of [['screenshot', { selector: '#b' }], ['resize_viewport', { reset: true }]]) {
     await spy('busy = 6000');
     const running = call('screenshot', { tab, selector: '#a' });
@@ -449,6 +468,56 @@ test('a page that goes away in the middle of a picture: said soon, and the next 
     await looksRight(tab, page, 'the new page');
     await closeTabs(tab);
   }
+});
+
+test('no size is set while Chrome is still at a picture that nobody waits for any more', async () => {
+  const tab = await newTab('/blocks');
+  // The page goes away in the middle of a picture. The one that then gives the tab its size back takes long.
+  await spy('busy = [1500, 5000]');
+  const running = call('screenshot', { tab, selector: '#b' });
+  await inPicture();
+  await ui.evaluate(`chrome.tabs.update(${tab}, { url: 'http://localhost:${port}/blocks' }).then(() => 1)`);
+  assert.equal((await running).code, 'navigated');
+  await ok('resize_viewport', { tab, width: 440, height: 600 });
+  const [, slow] = await spy('pictures');
+  assert.ok(slow.over, js(slow));
+  const page = await pageOf(tab);
+  assert.equal(await page.evaluate('innerWidth + "×" + innerHeight'), '440×600');
+  assert.equal((await drawn(page)).size, '440×600');
+  await ok('resize_viewport', { tab, reset: true });
+  await looksRight(tab, page, 'after the reset');
+  // Nor does one that Chrome never answers stand in the way for ever.
+  await sw.evaluate('Object.assign(self.spy, { busy: [1500], lost: 0, pictures: [] }), true');
+  const again = call('screenshot', { tab, selector: '#b' });
+  await inPicture();
+  await spy('lost = 1');
+  await ui.evaluate(`chrome.tabs.update(${tab}, { url: '${base}/blocks?again' }).then(() => 1)`);
+  assert.equal((await again).code, 'navigated');
+  await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).lanes.size`), 'the tab to be free');
+  await shorterWaits((ms) => ms / 10); // (it would take the whole time of a call, and 30 s)
+  await sw.evaluate(`self.cctether.existingSession(${tab}).pictureAt -= 40_000`);
+  assert.match(await fails('screenshot', { tab }, 'timeout'), /^Not done: Chrome was still busy with an earlier picture of the tab\. Try again\.$/);
+  await shorterWaits(null);
+  const { image } = await ok('screenshot', { tab, format: 'png' });
+  assert.equal(pngSize(image.data).join('×'), await ownSize(tab));
+  await looksRight(tab, await pageOf(tab), 'after one without an answer');
+  await closeTabs(tab);
+});
+
+test('a viewport call on a page that does not answer comes back in time', async () => {
+  const tab = await newTab('/blocks');
+  await ok('resize_viewport', { tab, width: 440, height: 600 });
+  const page = await pageOf(tab);
+  for (const args of [{ width: 500, height: 600 }, { reset: true }]) {
+    page.evaluate('{ const e = performance.now() + 5000; while (performance.now() < e); }').catch(() => {});
+    await sleep(100);
+    const t0 = Date.now();
+    // (As if it had waited for its turn until 1.5 s before its end.)
+    await sw.evaluate(`self.cctether.runTool('resize_viewport', ${js({ tab, ...args })}, { startedAt: Date.now() - 26_500 }).catch(() => {}).then(() => 1)`);
+    assert.ok(Date.now() - t0 < 3000, `${js(args)}: ${Date.now() - t0} ms, 1500 were left`);
+    await until(() => Promise.race([page.evaluate('true'), sleep(50)]), 'the page to answer');
+  }
+  await closeTabs(tab);
 });
 
 test('the window resized in the middle of a picture', async () => {
@@ -774,6 +843,9 @@ test('a point of a full-page picture, with the page scrolled since: not where a 
   await click(900, at(400, 20), 'top'); // (scrolled back to the top, where it is again)
   await click(900, at(400, vh - 20), /that point of screenshot \d+ is on div#bottom, which does not scroll with the page, and the page has scrolled since\./);
   await click(100, at(...help), /is on div#toasts, which does not scroll/);
+  // A button that sticks out of a fixed box of no size; one that sticks out of a sticky box, which is where it was.
+  await click(100, at(help[0] - 95, help[1] - 55), /is on button#ask, which does not scroll/);
+  await click(900, at(720, 1720), 'flag');
   await click(100, at(120, 225), 'b210');
   await click(900, at(240, 1125), 'back'); // (only the background)
   await click(900, at(120, 1125), 'b1110');
@@ -832,5 +904,45 @@ test('an element that the box it scrolls in cuts off: the answer says so, and ho
   const inner = await ok('find', { tab, selector: '#inner' });
   const { text } = await ok('screenshot', { tab, ref: Number(/\[(\d+)\]/.exec(inner.text)[1]) });
   assert.match(text, / it is cut off by \[(\d+)\] div#inbox, the box it scrolls in\. Scroll that with scroll \(ref: \1, direction "down"\) and take more screenshots\.$/);
+  await closeTabs(tab);
+});
+
+test('an element that a box around it cuts off: only what can be seen of it is in the image, not what is beside the box', async () => {
+  const tab = await newTab('/boxes');
+  const page = await pageOf(tab);
+  const shot = async (selector) => {
+    const { text, image } = await ok('screenshot', { tab, selector, format: 'png' });
+    const [w, h] = pngSize(image.data);
+    return { text, size: `${w}×${h}`, px: await pixels(image.data, [[3, 3], [w - 4, 3], [3, h - 4], [w - 4, h - 4]]) };
+  };
+  const bars = await page.evaluate("[document.querySelector('#tall').clientWidth, document.querySelector('#flat').clientHeight]");
+  // (Its blue comes only further down.)
+  let r = await shot('#long');
+  assert.equal(r.size, `${bars[0] * 2}×400`, r.text);
+  assert.ok(r.px.slice(2).every(([red, , blue]) => red < 210 && blue > 250), js(r.px));
+  r = await shot('#wide');
+  assert.equal(r.size, '600×200', r.text);
+  assert.ok(r.px[3][0] < 180, js(r.px));
+  r = await shot('#hidden');
+  assert.equal(r.size, '600×400', r.text);
+  assert.ok(r.px.slice(2).every(([red]) => red < 210), js(r.px));
+  // Scrolled out of its box: scrolled in. The page itself stays where it is.
+  r = await shot('#last');
+  assert.match(r.size, /^\d+×100$/, r.text);
+  assert.ok(r.px.every((p) => like(p, [255, 0, 0])), js(r.px));
+  assert.doesNotMatch(r.text, /cut off/);
+  assert.equal(await page.evaluate('scrollY'), 0);
+  // What is scrolled into view already stays as it is.
+  await page.evaluate("document.querySelector('#tall').scrollTop = 500");
+  r = await shot('#long');
+  assert.ok(r.px.every(([red]) => red < 140), js(r.px));
+  assert.equal(await page.evaluate("document.querySelector('#tall').scrollTop"), 500);
+  // Its place on the page is not up to the box it is in: nothing of it is cut off.
+  r = await shot('#escapes');
+  assert.equal(r.size, '360×300', r.text);
+  assert.ok(r.px.every((p) => like(p, [255, 0, 255])), js(r.px));
+  // Nothing of it can be seen.
+  r = await shot('#next');
+  assert.match(r.text, / It is not in the image: it lies outside div#slides\.box, which hides what sticks out of it\. The image shows what is in its place\.$/);
   await closeTabs(tab);
 });
