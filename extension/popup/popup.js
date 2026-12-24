@@ -198,7 +198,7 @@ function renderTab(t) {
   const shared = !!tabInfo?.shared && !restricted;
   const host = hostOf(tab.url);
   const title = tab.title || host || t('tabs.untitled');
-  const file = tab.url?.startsWith('file:') && pathOf(tab.url);
+  const where = tab.url?.startsWith('file:') ? fileOf(tab.url, title) : host;
 
   const button = restricted
     ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: true }, t('tabs.share'))
@@ -213,7 +213,7 @@ function renderTab(t) {
       h('div', { class: 'tab-sub' },
         shared
           ? h('span', { class: 'shared-flag' }, icon('check', { size: 12 }), t('tabs.shared'))
-          : h('span', { class: 'tab-host', title: tab.url ?? '' }, file || host || tab.url || ''),
+          : h('span', { class: 'tab-host', title: tab.url ?? '' }, where || tab.url || ''),
       ),
     ),
     button,
@@ -265,10 +265,15 @@ function hostOf(url) {
   }
 }
 
-/** "/home/me/report.html" for the address of a local file. */
-function pathOf(url) {
+/**
+ * Which local file it is: its name. A path is cut off at its end, where the name is, so it is only
+ * shown when the title is the name (a page without a title of its own).
+ */
+function fileOf(url, title) {
   try {
-    return decodeURIComponent(new URL(url).pathname).replace(/^\/(?=[A-Za-z]:)/, '');
+    const path = decodeURIComponent(new URL(url).pathname).replace(/^\/(?=[A-Za-z]:)/, '');
+    const name = path.split('/').pop();
+    return name && name !== title ? name : path;
   } catch {
     return '';
   }

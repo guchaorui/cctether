@@ -511,7 +511,15 @@ test('on a local file the popup names the switch, on other closed pages it does 
     await open(POPUP, { tab: await tabOf('file:') });
     assert.match(await say(), /open chrome:\/\/extensions, click “Details” under cctether and turn on “Allow access to file URLs”/);
     assert.equal(await page.evaluate(`document.querySelector('.tab-card .btn').disabled`), true);
-    assert.match(await page.evaluate(`document.querySelector('.tab-host').textContent`), /[/\\]report\.html$/); // where it is, in place of a site
+    // Which file it is, in place of a site: its name, or its path if the title is the name.
+    const which = () => page.evaluate(`document.querySelector('.tab-host').textContent`);
+    assert.equal(await which(), 'report.html');
+    const plain = join(dir, 'plain.html');
+    await writeFile(plain, '<!doctype html>');
+    await (await openTab(browser)).goto(pathToFileURL(plain).href);
+    await open(POPUP, { tab: await tabOf(pathToFileURL(plain).href) });
+    assert.equal(await page.evaluate(`document.querySelector('.tab-title').textContent`), 'plain.html');
+    assert.match(await which(), /[/\\]plain\.html$/);
     await open(POPUP, { tab: await tabOf('chrome://version') });
     assert.equal(await say(), 'Chrome doesn’t let extensions use this kind of page.');
   } finally {
