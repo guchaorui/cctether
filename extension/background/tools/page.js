@@ -11,7 +11,7 @@ import {
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, arrivedSummary, waitTabComplete, lostTab, stillAllowed } from './browser.js';
+import { tabSummary, arrivedSummary, stateAt, waitTabComplete, lostTab, stillAllowed } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -20,12 +20,15 @@ const text = (t) => ({ type: 'text', text: t });
 /** " (HTTP 200)", as far as it is known how the page came. */
 const howText = (st) => (st?.status ? ` (HTTP ${st.status})` : st?.bfcache ? ' (restored from the back/forward cache)' : '');
 
-/** What came of a navigation. ok: it has come to an end (debugger.js arrived); st: what was seen of it, null without the debugger. */
-function loadedText(t, st, ok, timeoutMs) {
+/**
+ * What came of a navigation. ok: it has come to an end (debugger.js arrived); st: what was seen of
+ * it, null without the debugger; to: where it goes, if not to the page that is there (t).
+ */
+function loadedText(t, st, ok, timeoutMs, to = t.url) {
   const title = q(t.title || '(no title)', 100);
   const pdf = st?.mime === 'application/pdf' ? ` ${PDF_NOTE}` : '';
   if (!ok) {
-    if (st && !st.committed) return `Still loading after ${timeoutMs} ms: there is no answer yet${t.url && ` from ${t.url}`}, so the tab still shows the page from before. Use wait_for to wait for something that only the new page has.`;
+    if (st && (st.pending || !st.committed)) return `Still loading after ${timeoutMs} ms: there is no answer yet${to && ` from ${to}`}, so the tab still shows the page from before. Use wait_for to wait for something that only the new page has.`;
     return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
   }
   if (st?.stopped) return `No new page came: the server may have sent a download or an empty response. The tab shows ${t.url}.`;
@@ -86,6 +89,7 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
     // for Claude to see, and cctether doesn't attach.
     return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
   }
+  st = st?.committed ? stateAt(st, t.url, ok) : null; // (it had only seen that a page was asked for, if at all)
   let msg = loadedText(t, st, ok, timeoutMs);
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
@@ -157,6 +161,8 @@ export async function navigate(ctx, args) {
   const over = (st) => failed() || arrived(st);
   try {
     let t;
+    let st;
+    let to;
     let wait = null; // what waiting for wait_for has come to while the page was loading
     for (let hops = 0; ; hops++) {
       if (args.wait_for) wait = await metWhileLoading(s, w, args.wait_for, end, failed);
@@ -169,15 +175,14 @@ export async function navigate(ctx, args) {
         w.st.loaded = await tabLoaded(ctx, left());
         return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), () => false, w.st);
       }
-      t = await arrivedSummary(w, tab.id);
-      if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
-      if (wait?.met || s.dialog || arrived(w.st) || !left()) break;
+      ({ t, st, to } = await arrivedSummary(s, w, tab.id));
+      if (!t.shared) throw detachedError(tab.id, s.closed && s.endReason !== 'chrome' ? s.endReason : 'left_group');
+      if (wait?.met && (wait.doc !== st.commits || st.pending)) wait = { met: false, looked: false }; // in a page that is being left
+      if (wait?.met || s.dialog || arrived(st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
       // refresh of 0 s), and that one is meant. But not for ever.
-      if (w.st.loaded && hops >= HOPS_MAX) break;
+      if (st.loaded && hops >= HOPS_MAX) break;
     }
-    // Taken right away: a further commit after this is another page.
-    const { st } = w;
     const { commits } = st;
     s.resetWorld();
     const title = q(t.title || '(no title)', 100);
@@ -188,7 +193,7 @@ export async function navigate(ctx, args) {
       return { content: [text(msg)], tab: t };
     }
     if (st.error) throw notLoaded(t.url, st.error, st.status);
-    msg = loadedText(t, st, st.loaded || arrived(st), timeoutMs);
+    msg = loadedText(t, st, st.loaded || arrived(st), timeoutMs, to);
     if (!args.wait_for) return { content: [text(msg)], tab: t };
     const what = waitWhat(args.wait_for);
     if (wait.met) msg = `${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
@@ -1253,7 +1258,7 @@ async function metWhileLoading(s, w, c, deadline, refused) {
       }
       if (doc !== st.commits || st.pending) { found = null; continue; } // it may have been another one
       if (r) looked = true;
-      if (r?.found && found) return { ...r, met: true, first: false, ms: found.at - since };
+      if (r?.found && found) return { ...r, met: true, first: false, ms: found.at - since, doc };
       found = r?.found ? { at: Date.now() } : null;
       if (!found && left() <= 0) return { met: false, looked };
       await w.until(() => over() || st.pending || doc !== st.commits, Math.min(found ? STILL_MET_MS : LOOK_MS, Math.max(0, left())));

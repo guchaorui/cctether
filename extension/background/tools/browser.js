@@ -1,12 +1,14 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
-import { q, clip, normalizeUrl, withTimeout, localNote, PDF_NOTE } from './util.js';
+import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
-import { existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
+import {
+  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay,
+} from '../debugger.js';
 
 const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '', shared: true });
 
@@ -15,33 +17,49 @@ const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl ||
  * is told: what the user does in it then is not Claude's to see. (An empty address alone doesn't
  * say that: a tab whose first load never gave a page, e.g. HTTP 204, has none.)
  */
-export async function tabSummary(tabId) {
-  const t = await chrome.tabs.get(tabId).catch(() => null);
+export async function tabSummary(tabId, tab = undefined) {
+  const t = tab === undefined ? await chrome.tabs.get(tabId).catch(() => null) : tab;
   return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '', shared: false };
 }
 
 const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
 
 /**
- * tabSummary once w (navWatch) says that the tab has arrived somewhere. Chrome can know a moment
- * before the debugger tells that a further page is on its way, or even there: then this waits for
- * that news. So the caller sees that it goes on (arrived(w.st) is false), or gets a summary that
- * belongs to what w.st says, not the address of one page with the title or status of another.
+ * What is known of the page at an address: st (navWatch), if that is the page it tells of, else that
+ * there is one more page than it tells of. loaded: whether that one has loaded, as the tab says.
  */
-export async function arrivedSummary(w, tabId) {
-  let end = null;
+export function stateAt(st, url, loaded) {
+  if (st.url === null || samePage(url, st.url)) return st;
+  return {
+    ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
+    pending: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
+  };
+}
+
+/** How long Chrome and the debugger may differ about where a tab is. */
+const AGREE_MS = 1000;
+
+/**
+ * tabSummary, and what the debugger tells of that page (the state of w, navWatch of session s).
+ * Each of the two can know a moment before the other that a further page is on its way, or there:
+ * then this waits for the other, so that the address and title of one page don't come with the
+ * status of another. Returns { t, st, to }: to is the address the tab is at, or goes to. (Before
+ * the first document has come, t has that one as well.)
+ */
+export async function arrivedSummary(s, w, tabId) {
+  const end = Date.now() + AGREE_MS;
   for (;;) {
     const { commits } = w.st;
-    const t = await tabSummary(tabId);
-    if (!t.shared || !arrived(w.st)) return t;
-    if (w.st.commits !== commits) continue; // another page has come meanwhile
-    const elsewhere = (st) => st.url !== null && !samePage(t.url, st.url);
-    const there = elsewhere(w.st);
-    const further = there || await chrome.tabs.get(tabId).then((x) => !!x.pendingUrl, () => false);
-    if (!further) return t;
-    end ??= Date.now() + 300;
-    const news = await w.until((st) => !arrived(st) || st.commits !== commits || (there && !elsewhere(st)), end - Date.now());
-    if (!news || !arrived(w.st)) return t;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const t = await tabSummary(tabId, tab);
+    const st = { ...w.st };
+    const to = t.url;
+    if (!t.shared || !(st.committed || arrived(st))) return { t, st, to };
+    if (tab.url) t.url = tab.url;
+    if (st.pending && !s.closed) return { t, st, to };
+    const now = stateAt(st, t.url, tab.status === 'complete');
+    if ((now === st && st.commits === commits && !underWay(tab)) || s.closed || Date.now() > end) return { t, st: now, to };
+    await sleep(30);
   }
 }
 
@@ -175,6 +193,7 @@ export async function openTab(args, ctx) {
   const lost = lostTab(ctx, id);
   let loaded = false;
   let t;
+  let st = null; // without the debugger
   try {
     if (!blank) await chrome.tabs.update(id, { url });
     // The debugger tells how the loading goes (debugger.js navWatch); without it, and once Chrome
@@ -183,9 +202,11 @@ export async function openTab(args, ctx) {
       if (w && !s.closed) loaded = await w.until(arrived, left());
       if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), lost);
       if (w && s.closed) w.st.loaded = loaded;
-      t = await (w ? arrivedSummary(w, id) : tabSummary(id));
+      if (!w) { t = await tabSummary(id); break; }
+      ({ t, st } = await arrivedSummary(s, w, id));
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
-      if (!w || !loaded || s.closed || s.dialog || arrived(w.st) || hops === 5) break;
+      if (!loaded || s.closed || s.dialog || arrived(st)) break;
+      if (hops === 5) { loaded = false; break; }
     }
   } finally {
     w?.stop();
@@ -209,7 +230,7 @@ export async function openTab(args, ctx) {
   // A call that started later may have chosen another tab meanwhile.
   const current = (await currentTab(sessionId)) === id;
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `. ${loadNote(w?.st, loaded, waited, t.url, existingSession(id)?.dialog)}`
+    + `. ${loadNote(st, loaded, waited, t.url, existingSession(id)?.dialog)}`
     + (current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
 }

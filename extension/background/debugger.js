@@ -104,14 +104,16 @@ export function detachedError(tabId, endReason = null) {
   return e;
 }
 
-/** Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab. */
-export function endedWhy(s) {
+/**
+ * Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab.
+ * shared: false if the tab is known to be out of the group (Chrome may have let go of it before).
+ */
+export function endedWhy(s, { shared = true } = {}) {
   if (s.released) return 'the user paused cctether';
   if (s.takenBack) return 'the user took it out of the cctether group';
-  return {
-    left_group: 'it left the cctether group',
-    tab_closed: 'it was closed',
-  }[s.endReason] ?? "it crashed, or went to a page extensions can't control";
+  if (s.endReason === 'tab_closed') return 'it was closed';
+  if (s.endReason === 'left_group' || !shared) return 'it left the cctether group';
+  return "it crashed, or went to a page extensions can't control";
 }
 
 /** "a JavaScript confirm dialog saying "…"" */
@@ -185,6 +187,9 @@ const CALLED_OFF_MS = 500;
  */
 export const arrived = (st) => !st.pending && (st.loaded || st.stopped || (st.sameDoc && (st.interactive || !st.committed)));
 
+/** Whether a further page is on its way to a tab. (An address that led nowhere can stay there as pending.) */
+export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
+
 class TabSession {
   /** since: returnsSoFar() when cctether began to attach. */
   constructor(tabId, since) {
@@ -223,7 +228,12 @@ class TabSession {
     this.extra = new ExtraInfoMatcher({ applyRequest: applyRequestInfo, applyResponse: applyResponseInfo });
     this.nextNetId = 1;
     this.dialog = null;
+    /** How many dialogs the page has shown, and the wait for it to come out of them (pastDialogs). */
+    this.dialogs = 0;
+    this.passing = null;
     this.contexts = new Map();
+    /** The contexts were cleared, and what page has come is not told yet (activated). */
+    this.cleared = false;
     this.worldCtx = null;
     this.worldPromise = null;
     this.listeners = new Set();
@@ -302,14 +312,21 @@ class TabSession {
   }
 
   /**
-   * Wait until no dialog is open: while one is, Chrome drops all input, and answers that it was
-   * sent. A page can open the next one at once, so it must have answered after the last was closed.
+   * Wait until the page has come out of its dialogs: while one is open, Chrome drops all input, and
+   * answers that it was sent. A page can open the next one at once, so it must have answered since
+   * the last was closed. (One that shows none and doesn't answer is busy: Chrome keeps the input for
+   * it.) Resolves to the number of dialogs the page has shown by then (this.dialogs).
    */
-  async pastDialogs() {
-    while (this.dialog && !this.closed) {
-      await this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
-      if (!this.dialog) await this.raceDialog(this.send('Runtime.evaluate', { expression: '1' })).catch(() => {});
-    }
+  pastDialogs() {
+    this.passing ??= (async () => {
+      for (;;) {
+        while (this.dialog && !this.closed) await this.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1);
+        const n = this.dialogs;
+        if (!this.closed) await this.raceDialog(this.send('Runtime.evaluate', { expression: '1' })).catch(() => {});
+        if (this.closed || n === this.dialogs) return n;
+      }
+    })().finally(() => { this.passing = null; });
+    return this.passing;
   }
 
   /**
@@ -339,6 +356,7 @@ class TabSession {
     const down = new Set(); // the button and the keys that are
     let next = 0;
     let dialog = false; // one has opened since this began
+    let past = this.dialogs; // how many the page has come out of
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
     const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
     const off = this.on((m) => {
@@ -350,7 +368,11 @@ class TabSession {
       for (const event of events) {
         const [method, params] = event;
         // send() would wait for that check too, but after what is looked at here.
-        while (!together && !this.closed && (this.scopeCheck || (this.dialog && letsGo(event)))) await (this.scopeCheck ?? this.pastDialogs());
+        while (!together && !this.closed) {
+          if (this.scopeCheck) await this.scopeCheck;
+          else if (letsGo(event) && past !== this.dialogs) past = await this.pastDialogs();
+          else break;
+        }
         next++;
         if (letsGo(event)) down.delete(params.button ?? (params.code || params.key));
         else if (!together && (dialog || unanswered || (next > 1 && Date.now() > deadline))) {
@@ -455,14 +477,16 @@ class TabSession {
     let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
     let timer = null;
+    let turn = 0; // of the last calledOff(); another one if something has happened since
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
     const ask = () => {
       asked = true;
-      clearTimeout(timer); // (that was about the one before)
+      turn++; // (that was about the one before)
     };
     const begun = (id) => {
       asked = false;
       loader = id;
+      turn++;
       st.requested = true;
       st.stopped = false;
     };
@@ -477,10 +501,14 @@ class TabSession {
     // Not at once: another navigation may be taking its place, or the document come after all (one
     // from the back/forward cache is reported only after the loading has stopped).
     const calledOff = () => {
-      const was = loader;
+      const mine = ++turn;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (loader !== was) return;
+      timer = setTimeout(async () => {
+        if (turn !== mine) return;
+        // It may have been the page before that stopped loading, just when this one began.
+        const goesOn = await chrome.tabs.get(this.tabId).then(underWay, () => false);
+        if (turn !== mine) return;
+        if (goesOn) { calledOff(); return; }
         nothingCame();
         look();
       }, CALLED_OFF_MS);
@@ -535,6 +563,7 @@ class TabSession {
           answers = new Map();
           asked = false;
           loader = null;
+          turn++;
           st.requested = st.committed = true;
           st.commits++;
           st.loaded = st.interactive = st.bfcache = bfcache;
@@ -587,7 +616,7 @@ class TabSession {
         if (over()) { clearTimeout(time); notify = null; resolve(!!pred(st)); }
       };
     });
-    const stop = () => { clearTimeout(timer); off(); };
+    const stop = () => { turn++; clearTimeout(timer); off(); };
     const statusOf = (id) => answers.get(id)?.status ?? null;
     return { st, until, look, calledOff, statusOf, stop };
   }
@@ -681,6 +710,10 @@ class TabSession {
       case 'Runtime.executionContextCreated': {
         const c = p.context;
         this.contexts.set(c.id, { uniqueId: c.uniqueId, name: c.name, origin: c.origin, isDefault: !!c.auxData?.isDefault, type: c.auxData?.type, frameId: c.auxData?.frameId });
+        if (this.cleared && c.auxData?.isDefault) {
+          this.cleared = false;
+          if (c.auxData.frameId !== this.mainFrameId) this.activated().catch(() => {});
+        }
         break;
       }
       case 'Runtime.executionContextDestroyed':
@@ -690,6 +723,7 @@ class TabSession {
       case 'Runtime.executionContextsCleared':
         this.contexts.clear();
         this.worldCtx = null;
+        this.cleared = true;
         break;
       case 'Runtime.consoleAPICalled': {
         const entry = { t: p.timestamp, level: consoleLevel(p.type), source: this.sourceLabel(p.executionContextId), text: consoleText(p.type, p.args), where: location('', null, p.stackTrace) };
@@ -711,6 +745,7 @@ class TabSession {
         break;
       }
       case 'Page.javascriptDialogOpening': {
+        this.dialogs++;
         this.dialog = { type: p.type, message: p.message ?? '', url: p.url, defaultPrompt: p.defaultPrompt ?? '', since: Date.now() };
         const resolve = this.resolveDialog;
         this.newDialogSignal();
@@ -725,6 +760,7 @@ class TabSession {
         break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
+          this.cleared = false;
           this.mainFrameId = p.frame.id;
           this.docGen++;
           this.docSince = Date.now();
@@ -806,6 +842,21 @@ class TabSession {
     for (const fn of [...this.listeners]) {
       try { fn(method, p); } catch (e) { console.error('cctether: event listener failed', e); }
     }
+  }
+
+  /**
+   * Chrome can have a page ready in advance, in a frame of its own (a site's speculation rules ask
+   * for it). When it takes the tab's place, only its scripts' contexts are told: this tells the rest.
+   */
+  async activated() {
+    const { docGen, mainFrameId } = this;
+    const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
+    if (this.docGen !== docGen || frame.id === mainFrameId) return;
+    this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });
+    const { result } = await this.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, { timeoutMs: ENABLE_TIMEOUT_MS });
+    if (this.docGen !== docGen + 1) return; // what follows was about another page
+    if (result.value !== 'loading') this.handleEvent('Page.domContentEventFired', {});
+    if (result.value === 'complete') this.handleEvent('Page.loadEventFired', {});
   }
 
   /** Remember a background job that console_messages should wait for. */

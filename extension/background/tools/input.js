@@ -137,45 +137,54 @@ const HOPS_MAX = 3;
  * the call has to be over: it waits no longer than that.
  */
 export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 10000, newTabs = null, quiet = null, beforeTitle = null, deadline = Infinity } = {}) {
-  const started = await w.until((st) => st.requested || st.sameDoc || st.committed, Math.min(startMs, deadline - Date.now()));
+  const begun = (now) => now.requested || now.sameDoc || now.committed;
+  let started = await w.until(begun, Math.min(startMs, deadline - Date.now()));
   const from = Date.now();
   const end = Math.min(from + loadMs, deadline);
   let loading = false;
   let t;
+  let st;
+  let to;
   for (let hops = 0; ; hops++) {
     if (started) loading = !(await w.until(arrived, end - Date.now()));
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
-    t = await arrivedSummary(w, tabId);
-    if (!started || loading || arrived(w.st) || s.closed || s.dialog || hops === HOPS_MAX) break;
+    ({ t, st, to } = await arrivedSummary(s, w, tabId));
+    if (!started && t.shared && to !== beforeUrl) { // it begins only now: Chrome can know that first
+      started = await w.until(begun, 300);
+      if (started) continue;
+    }
+    if (!started || loading || arrived(st) || s.closed || s.dialog) break;
+    if (hops === HOPS_MAX) { loading = true; break; }
   }
-  if (w.st.committed) s.resetWorld();
+  if (st.committed) s.resetWorld();
   const notes = [];
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
   if (!t.shared || s.taken) {
     newTabs?.stop();
-    if (s.endReason === 'tab_closed') return 'The tab was closed.';
-    return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;
+    if (s.endReason === 'tab_closed' || (!s.taken && !(await chrome.tabs.get(tabId).then(() => true, () => false)))) return 'The tab was closed.';
+    return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s, t)})` : ''}.`;
   }
-  if (t.url !== beforeUrl || w.st.committed) {
-    const status = w.st.status ? ` (HTTP ${w.st.status})` : '';
-    let where = t.url;
+  if (to !== beforeUrl || st.committed) {
+    const another = st.committed || s.closed; // page (Chrome lets go of a tab only for one)
+    const status = st.status ? ` (HTTP ${st.status})` : '';
+    let where = loading ? to : t.url;
     if (quiet) {
       let same = false;
-      try { same = new URL(t.url).origin === quiet.origin; } catch { /* not a web address */ }
+      try { same = new URL(where).origin === quiet.origin; } catch { /* not a web address */ }
       where = same ? `another address on ${quiet.origin}` : 'another site (list_tabs shows which)';
     }
     if (loading) {
       notes.push(`The page is navigating to ${where} (still loading${s.dialog ? '' : ` after ${Math.round((Date.now() - from) / 1000)} s`}).`);
-    } else if (w.st.error) {
-      notes.push(`The page went to ${where}, but that could not be loaded: ${w.st.error}${status}.${quiet ? '' : localNote(t.url)}`);
+    } else if (st.error) {
+      notes.push(`The page went to ${where}, but that could not be loaded: ${st.error}${status}.${quiet ? '' : localNote(t.url)}`);
     } else {
-      notes.push(`The page ${w.st.committed ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
+      notes.push(`The page ${another ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
     }
-    if (w.st.mime === 'application/pdf') notes.push(PDF_NOTE);
+    if (st.mime === 'application/pdf') notes.push(PDF_NOTE);
     // Pages with a router change the address first, and then what they show.
-    if (!w.st.committed && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
+    if (!another && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
       notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
     }
   }

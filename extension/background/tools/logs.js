@@ -92,7 +92,8 @@ function statusOf(e) {
 }
 
 function durationOf(e) {
-  return e.endTs != null && e.startTs != null ? `${Math.round((e.endTs - e.startTs) * 1000)} ms` : '';
+  // (What Chrome had loaded in advance ended before it was asked for.)
+  return e.endTs != null && e.startTs != null ? `${Math.max(0, Math.round((e.endTs - e.startTs) * 1000))} ms` : '';
 }
 
 function listLine(e) {

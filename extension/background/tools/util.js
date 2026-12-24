@@ -78,7 +78,8 @@ export const PDF_NOTE = "It is a PDF, whose text cctether can't read: take a scr
 
 /**
  * Normalise a user/Claude-supplied URL. "example.com" → "https://example.com",
- * "localhost:3000" → "http://localhost:3000". Rejects javascript: URLs.
+ * "localhost:3000" → "http://localhost:3000". Rejects javascript: URLs, and data: URLs, which
+ * Chrome lets an extension open only as a new tab of their own.
  */
 export function normalizeUrl(input) {
   let s = String(input ?? '').trim();
@@ -95,6 +96,9 @@ export function normalizeUrl(input) {
   }
   if (u.protocol === 'javascript:') {
     throw new ToolError('bad_args', 'javascript: URLs are not allowed. Use evaluate to run JavaScript in the page.');
+  }
+  if (u.protocol === 'data:') {
+    throw new ToolError('bad_args', 'Chrome does not let cctether open data: URLs. To show HTML of your own, open about:blank and write it there with evaluate: document.write("...").');
   }
   return u.href;
 }

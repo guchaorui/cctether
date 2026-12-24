@@ -1096,6 +1096,38 @@ test('a dialog in the middle of a click or a key press: the rest of it comes whe
   await ok('press_key', { tab, key: 'z' }, S(10));
   assert.equal(await seen(), 'keydown Control, keydown k, keyup k, keyup Control, keydown z, keyup z');
 
+  // The page opens the next dialog as soon as one is closed, and Chrome tells of it late. While one
+  // is open, Chrome drops input and answers as if it had been sent.
+  await page.evaluate("go.onmousedown = () => { if (!asked) { asked = true; confirm('One?'); confirm('Two?'); } }, asked = false, 1");
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    const { send, handleEvent } = s;
+    let n = 0;
+    s.send = function (m, p, o) {
+      if (p?.type !== 'mousePressed') return send.call(s, m, p, o);
+      s.send = send;
+      send.call(s, m, p, o).catch(() => {});
+      return new Promise((r) => { self.answered = r; });
+    };
+    s.handleEvent = function (m, p) {
+      if (m === 'Page.javascriptDialogOpening' && ++n === 2) { delete s.handleEvent; setTimeout(() => s.handleEvent(m, p), 500); } else handleEvent.call(s, m, p);
+    };
+    return true;
+  })()`);
+  assert.match(await ok('click', { tab, selector: '#go' }, S(10)), /"One\?"/);
+  await ok('handle_dialog', { tab, accept: true }, S(10));
+  await sleep(100);
+  await sw.evaluate('self.answered({}), true');
+  await until(() => sw.evaluate(`/Two/.test(self.cctether.existingSession(${tab}).dialog?.message)`), 'the second dialog');
+  // However many wait for the page to come out of its dialogs, it is asked once.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); self.trace.calls = []; self.passed = Promise.all(Array.from({ length: 50 }, () => s.pastDialogs())); return true; })()`);
+  await ok('handle_dialog', { tab, accept: true }, S(10));
+  await sw.evaluate('self.passed.then(() => true)');
+  assert.equal((await sw.evaluate('self.trace.calls')).filter((c) => /Runtime\.evaluate/.test(c)).length, 1);
+  await ok('press_key', { tab, key: 'z' }, S(10));
+  assert.equal(await seen(), 'mousedown go, mouseup go, click go, keydown z, keyup z');
+  await page.evaluate("go.onmousedown = () => { if (!window.asked) { window.asked = true; confirm('Now?'); } }, 1");
+
   // Nothing more is pressed once a dialog has opened, only what is down is let go of, and the answer
   // says what was not done.
   await page.evaluate("document.onkeydown = (e) => { if (e.key === 'Control') confirm('Key?'); }, 1");
