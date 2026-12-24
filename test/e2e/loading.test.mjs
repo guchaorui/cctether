@@ -238,6 +238,23 @@ test('navigate says how it ended', async () => {
     + 'The page is frozen until it is closed: call handle_dialog first (accept: true or false).');
 });
 
+test('a page that was just coming when the next navigation began is not taken for what was asked for', async () => {
+  const tab = await newTab('/plain?start');
+  await ok('find', { tab, selector: 'p' });
+  const refused = `http://localhost:${closed}/`;
+  const session = `self.cctether.existingSession(${tab})`;
+  for (let i = 0; i < 5; i++) {
+    // Chrome answers once the loading has failed. Its own page about that is only coming then.
+    const text = await sw.evaluate(`${session}.send('Page.navigate', { url: ${js(refused)} })
+      .then(() => self.cctether.onCall('navigate', { tab: ${tab}, url: ${js(`${base}/late?ms=300`)} }, {})).then((r) => (r.ok ? r.data.content[0].text : r.error.message))`);
+    assert.equal(text.replaceAll(base, ''), 'Loaded /late?ms=300 (HTTP 200): "Late"');
+  }
+  // So the answer to a navigation that failed comes when that page is there.
+  await call('navigate', { tab, url: refused });
+  const { entries, currentIndex } = await sw.evaluate(`${session}.send('Page.getNavigationHistory')`);
+  assert.equal(entries[currentIndex].url, refused);
+});
+
 test('navigate: reload, back and forward end in the same ways', async () => {
   const tab = await newTab('/plain?1');
   await ok('navigate', { tab, url: `${base}/other` });

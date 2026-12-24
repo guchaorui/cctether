@@ -57,8 +57,8 @@ const PAGES = {
       hint.addEventListener('input', () => { if (hint.textContent.replace('Write a comment', '')) placeholder.remove(); else hint.prepend(placeholder); });
       stubborn.addEventListener('beforeinput', (e) => { if (e.inputType.startsWith('delete')) e.preventDefault(); });
       let cells = 9; // what the page behind "Takes" does with the keys
-      takes.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key === 'a') { e.preventDefault(); takes.dataset.all = 1; } if (e.key === 'Backspace') { e.preventDefault(); cells = takes.dataset.all ? 0 : cells - 1; } });
-      moves.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key === 'a') getSelection().selectAllChildren(plain); if (e.ctrlKey && e.key === 'a') e.preventDefault(); });
+      takes.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') { e.preventDefault(); takes.dataset.all = 1; } if (e.key === 'Backspace') { e.preventDefault(); cells = takes.dataset.all ? 0 : cells - 1; } });
+      moves.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') getSelection().selectAllChildren(plain); if ((e.ctrlKey || e.metaKey) && e.key === 'a') e.preventDefault(); });
     </script>`),
   '/framed': page('Framed', `<iframe id="f" title="Mail" src="/mail" style="width:400px;height:120px"></iframe>`),
   '/mail': '<!doctype html><title>Mail</title><body contenteditable>Dear all</body>',
@@ -68,7 +68,7 @@ const PAGES = {
     <ul id="list" role="listbox" tabindex="0" aria-label="Files"><li>one</li><li>two</li></ul>
     <script>const all = {}; for (const [box, parts] of [[grid, 'td'], [list, 'li']]) box.addEventListener('keydown', (e) => {
       const items = [...box.querySelectorAll(parts)];
-      if (e.ctrlKey && e.key === 'a') { all[box.id] = true; e.preventDefault(); }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'a') { all[box.id] = true; e.preventDefault(); }
       if (e.key === 'Backspace') for (const x of all[box.id] ? items : items.slice(0, 1)) x.textContent = '';
     });</script>`),
   // Editors of their own make, on the browser's EditContext: one draws its text into the page, one on a canvas.
@@ -81,7 +81,7 @@ const PAGES = {
         const show = (t) => { if (el === dom) dom.textContent = t; else texts.can = t; };
         const get = () => (el === dom ? dom.textContent : texts.can);
         c.addEventListener('textupdate', (e) => { show(all ? e.text : get() + e.text); all = false; });
-        el.addEventListener('keydown', (e) => { keys.push(el.id + ':' + e.key); if (e.ctrlKey && e.key === 'a') all = true; if (e.key === 'Backspace') { show(all ? '' : get().slice(0, -1)); all = false; } });
+        el.addEventListener('keydown', (e) => { keys.push(el.id + ':' + e.key); if ((e.ctrlKey || e.metaKey) && e.key === 'a') all = true; if (e.key === 'Backspace') { show(all ? '' : get().slice(0, -1)); all = false; } });
       }</script>`),
   '/password': page('Password', `
     <label>Old <input id="old" type="password" value="hunter2-old"></label>

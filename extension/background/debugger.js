@@ -193,6 +193,8 @@ class TabSession {
     /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
     this.endReason = null;
     this.mainFrameId = null;
+    /** The loader of the navigation of the main frame that Chrome began with last. */
+    this.begun = null;
     /** Main-frame navigations that committed since cctether attached, and when the last one did. */
     this.docGen = 0;
     this.docSince = 0;
@@ -417,6 +419,7 @@ class TabSession {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
       pending: false, interactive: false, mime: '', error: null,
     };
+    const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
     let loader = null; // of the navigation Chrome has begun with
     let answers = new Map(); // loader -> { status, error, aborted }
@@ -494,6 +497,9 @@ class TabSession {
           return;
         case 'Page.frameNavigated': {
           if (p.frame.parentId || (fresh && p.frame.url === 'about:blank')) return;
+          // The page of the navigation before (Chrome's error page, for one) was just coming when
+          // this one began, which takes its place in a moment.
+          if (loader != null && loader !== before && p.frame.loaderId === before) return;
           const a = answers.get(p.frame.loaderId);
           answers = new Map();
           asked = false;
@@ -682,6 +688,9 @@ class TabSession {
       case 'Page.javascriptDialogClosed':
         this.dialog = null;
         break;
+      case 'Page.frameStartedNavigating':
+        if (p.frameId === this.mainFrameId && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
+        break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
           this.mainFrameId = p.frame.id;
@@ -690,7 +699,10 @@ class TabSession {
           this.addConsole({ t: Date.now(), level: 'info', source: 'cctether', text: `--- navigated to ${p.frame.url} ---`, where: '' });
         }
         break;
-      case 'Network.requestWillBeSent': this.netRequest(p); break;
+      case 'Network.requestWillBeSent':
+        if (p.type === 'Document' && p.frameId === this.mainFrameId && p.requestId === p.loaderId) this.begun = p.loaderId; // (Chrome before 132)
+        this.netRequest(p);
+        break;
       case 'Network.responseReceived': this.netResponse(p); break;
       case 'Network.loadingFinished': this.netFinished(p); break;
       case 'Network.loadingFailed': this.netFailed(p); break;

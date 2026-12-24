@@ -10,12 +10,15 @@ import { CDP } from './cdp.js';
 
 export async function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const base = join(homedir(), '.cache', 'ms-playwright');
+  const mac = process.platform === 'darwin';
+  const base = mac ? join(homedir(), 'Library', 'Caches', 'ms-playwright') : join(homedir(), '.cache', 'ms-playwright');
+  const inside = mac ? [`chrome-mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}`, 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing']
+    : ['chrome-linux64', 'chrome'];
   if (existsSync(base)) {
     const dirs = (await readdir(base)).filter((d) => /^chromium-\d+$/.test(d))
       .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
     for (const d of dirs) {
-      const p = join(base, d, 'chrome-linux64', 'chrome');
+      const p = join(base, d, ...inside);
       if (existsSync(p)) return p;
     }
   }

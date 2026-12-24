@@ -145,8 +145,12 @@ export async function navigate(ctx, args) {
     if (url == null) return s.send('Page.reload', { ignoreCache: false }, wait);
     const { errorText, loaderId } = await s.send('Page.navigate', { url, transitionType: 'typed' }, wait);
     if (errorText === 'net::ERR_ABORTED') w.calledOff();
-    else if (errorText) refused = notLoaded(url, errorText, w.statusOf(loaderId));
-    else if (!loaderId) w.st.sameDoc = true; // only the #hash changed
+    else if (errorText) {
+      const e = notLoaded(url, errorText, w.statusOf(loaderId));
+      // Chrome's own page about it comes a moment later. It belongs to this call, not to the next one.
+      if (!w.st.error) await s.waitFor((m, p) => m === 'Page.frameNavigated' && p.frame.loaderId === loaderId, 1000);
+      refused = e;
+    } else if (!loaderId) w.st.sameDoc = true; // only the #hash changed
   };
   command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => w.look());
   const over = (st) => refused || arrived(st);

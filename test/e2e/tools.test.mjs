@@ -434,7 +434,8 @@ test('type: clear on input, textarea and contenteditable; submit', async () => {
 test('press_key: shortcuts, modifiers and named keys', async () => {
   await ok('type', { selector: '#email', text: 'xyz', clear: true });
   await pageEval(formTab, 'window.keys = []; true');
-  await ok('press_key', { key: 'Control+A' });
+  const mac = process.platform === 'darwin';
+  await ok('press_key', { key: mac ? 'Meta+A' : 'Control+A' });
   await ok('press_key', { key: 'Backspace' });
   assert.equal(await pageEval(formTab, 'document.getElementById("email").value'), '');
   const tabbed = await ok('press_key', { key: 'Tab' });
@@ -443,8 +444,8 @@ test('press_key: shortcuts, modifiers and named keys', async () => {
   assert.match(back.text, /Focus is on textbox "Email"/);
   await ok('press_key', { key: 'ArrowDown', repeat: 2 });
   const keys = await pageEval(formTab, 'window.keys');
-  assert.ok(keys.includes('a,KeyA,true,false,false,false'), JSON.stringify(keys));
-  assert.ok(keys.includes('Control,ControlLeft,true,false,false,false'), JSON.stringify(keys));
+  assert.ok(keys.includes(mac ? 'a,KeyA,false,false,false,true' : 'a,KeyA,true,false,false,false'), JSON.stringify(keys));
+  assert.ok(keys.includes(mac ? 'Meta,MetaLeft,false,false,false,true' : 'Control,ControlLeft,true,false,false,false'), JSON.stringify(keys));
   assert.ok(keys.includes('Tab,Tab,false,true,false,false'), JSON.stringify(keys));
   assert.equal(keys.filter((k) => k.startsWith('ArrowDown,')).length, 2);
   await fails('press_key', { key: 'Hyper+Q' }, 'bad_args');
