@@ -1,7 +1,7 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
-import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE } from './util.js';
+import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE, OTHER_PROGRAM } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
@@ -10,7 +10,10 @@ import {
   existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay,
 } from '../debugger.js';
 
-const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '', shared: true });
+/** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
+const addressOf = (t) => (underWay(t) ? t.pendingUrl : t.url || t.pendingUrl) || '';
+
+const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: addressOf(t), shared: true });
 
 /**
  * A tab's id, title and address. shared: false = it is closed or not shared any more, and neither
@@ -24,17 +27,17 @@ export async function tabSummary(tabId, tab = undefined) {
 
 const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
 
-/**
- * What is known of the page at an address: st (navWatch), if that is the page it tells of, else that
- * there is one more page than it tells of. loaded: whether that one has loaded, as the tab says.
- */
-export function stateAt(st, url, loaded) {
-  if (st.url === null || samePage(url, st.url)) return st;
-  return {
-    ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
-    pending: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
-  };
-}
+/** Does st (navWatch) tell of the page at this address, if it tells of any? */
+const tellsOf = (st, url) => st.url === null || samePage(url, st.url);
+
+/** The page at url is one more than st tells of. Only the tab says how far it is. */
+const oneMore = (st, url, loaded) => ({
+  ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
+  pending: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
+});
+
+/** What is known of the page a tab is at, once the debugger tells no more. */
+export const lastKnown = (st, url, loaded) => (tellsOf(st, url) ? st : oneMore(st, url, loaded));
 
 /** How long Chrome and the debugger may differ about where a tab is. */
 const AGREE_MS = 1000;
@@ -44,24 +47,32 @@ const AGREE_MS = 1000;
  * session s): { t, st, to }. t is like tabSummary, but always with the address of the page that is
  * there; to is the one the tab goes to, or the same. Each of the two can know a moment before the
  * other that a further page is on its way, or there: then this waits for the other, so that the
- * address and title of one page don't come with the status of another.
+ * address and title of one page don't come with the status of another. If the debugger doesn't
+ * tell in time, st says what the tab does: another page, on its way to the next one (pending).
  */
 export async function arrivedSummary(s, w, tabId) {
   let end = null;
   for (let looks = 1; ; looks++) {
-    const { told } = w.st;
+    const st = { ...w.st };
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const t = await tabSummary(tabId, tab);
-    const st = { ...w.st };
     const to = t.url;
     if (t.shared) t.url = tab.url || '';
-    if (!t.shared || !(st.committed || arrived(st))) return { t, st, to };
-    const now = stateAt(st, t.url, tab.status === 'complete');
-    // What was told while the tab was asked can be newer than its answer: look again. (Of a page
-    // that goes on and on there is always news.)
-    const agree = now === st && (st.told === told || looks > 3) && (st.pending || !underWay(tab));
+    const now = w.st;
+    const goesOn = t.shared && underWay(tab);
+    if (!t.shared || !(now.committed || arrived(now))) { // nothing to compare
+      if (goesOn && !s.closed) w.expect();
+      return { t, st: { ...now }, to };
+    }
+    // The tab was at the page of st, unless another document has come to the same address meanwhile.
+    const same = tellsOf(st, t.url) && (now.commits === st.commits || (now.commits === st.commits + 1 && !samePage(now.url, t.url)));
+    // News can be newer than the tab's answer: look again. (Of a page that goes on and on there is always news.)
+    if (same && (st.pending || !goesOn) && (now.told === st.told || looks > 3)) return { t, st, to };
     end ??= Date.now() + AGREE_MS;
-    if (agree || s.closed || Date.now() > end) return { t, st: now, to };
+    if (s.closed || Date.now() > end) {
+      if (goesOn && !s.closed) w.expect();
+      return { t, st: { ...(same ? st : oneMore(st, t.url, tab.status === 'complete')), pending: goesOn }, to };
+    }
     await sleep(30);
   }
 }
@@ -100,13 +111,15 @@ export function waitTabComplete(tabId, timeoutMs, stop = () => false) {
       if (id === tabId && info.status === 'complete' && !tab.pendingUrl) finish(true);
     };
     const onRemoved = (id) => { if (id === tabId) finish(false); };
+    const look = () => chrome.tabs.get(tabId).then((t) => {
+      if (t.status === 'complete' && !t.pendingUrl && t.url) finish(true);
+    }, () => finish(false));
     const timer = setTimeout(() => finish(false), timeoutMs);
-    const poll = setInterval(() => { if (stop()) finish(false); }, 100);
+    // (Not every end has an event: when another program takes the address, the tab just stops loading.)
+    const poll = setInterval(() => { if (stop()) finish(false); else look(); }, 100);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
-    chrome.tabs.get(tabId).then((t) => {
-      if (t.status === 'complete' && !t.pendingUrl && t.url && t.url !== '') finish(true);
-    }, () => finish(false));
+    look();
   });
 }
 
@@ -160,8 +173,8 @@ export async function listTabs(_args, { sessionId = null } = {}) {
       const by = mutedBy(t.mutedInfo);
       if (by !== undefined) flags.push(by === 'cctether' ? 'muted' : `muted ${MUTED_BY[by]}`);
       if (t.audible) flags.push('playing sound');
-      if (await isRestrictedUrl(t.pendingUrl || t.url)) flags.push('restricted page, navigate it first');
-      lines.push(`- tab ${t.id}: ${q(t.title || '(no title)', 100)} ${clip(t.pendingUrl || t.url || '', 300)}${flags.length ? ` (${flags.join(', ')})` : ''}`);
+      if (await isRestrictedUrl(addressOf(t))) flags.push('restricted page, navigate it first');
+      lines.push(`- tab ${t.id}: ${q(t.title || '(no title)', 100)} ${clip(addressOf(t), 300)}${flags.length ? ` (${flags.join(', ')})` : ''}`);
     }
   }
   lines.push(`Browser: ${await browserVersion()}. cctether extension ${chrome.runtime.getManifest().version}.`);
@@ -245,6 +258,7 @@ function loadNote(st, loaded, waited, url, dialog) {
   if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
   if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
   if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
+  if (loaded && st && !st.committed && url === 'about:blank') return `But no page came: ${OTHER_PROGRAM} `;
   const notes = [];
   if (st?.status >= 400) notes.push(`But the server answered with HTTP ${st.status}.${localNote(url)}`);
   if (st?.mime === 'application/pdf') notes.push(PDF_NOTE);

@@ -2758,7 +2758,9 @@ export function cctetherPageLib() {
     // As for find, any white space is like any other: a no-break space, a line break, the tab
     // between the cells of a table. (Text that is nothing else is looked for as it is.)
     const want = norm(o.text);
-    const holds = (t) => t.includes(o.text) || (want !== '' && norm(t).includes(want));
+    // (A word has no white space in it, so it tells quickly that a long page doesn't have the text.)
+    const word = want.split(' ').reduce((a, b) => (b.length > a.length ? b : a));
+    const holds = (t) => t.includes(o.text) || (want !== '' && t.includes(word) && norm(t).includes(want));
     if (o.selector) {
       outer: for (const d of allDocs()) {
         const list = queryAll(d, o.selector);

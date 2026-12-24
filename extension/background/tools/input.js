@@ -2,7 +2,7 @@
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
 import { ToolError, tooLateError } from './errors.js';
-import { q, untrusted, sleep, localNote, PDF_NOTE } from './util.js';
+import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac } from './browser.js';
@@ -120,12 +120,6 @@ async function openedTabs(w, newTabs) {
   return out;
 }
 
-/** Does only the part after # differ, and name a place in the page rather than a page of an app ("#/inbox")? */
-function onlyHash(from, to) {
-  const [a, b] = [from.split('#'), to.split('#')];
-  return a[0] === b[0] && ![a[1], b[1]].some((h) => /^!?\//.test(h));
-}
-
 /** How many further pages settle follows that a page goes on to by itself after it has loaded. */
 const HOPS_MAX = 3;
 
@@ -152,25 +146,31 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
     ({ t, st, to } = await arrivedSummary(s, w, tabId));
     if (!started && t.shared && to !== beforeUrl) { // it begins only now: Chrome can know that first
-      started = await w.until(begun, 300) || to !== t.url;
+      started = await w.until(begun, 300);
       if (started) continue;
     }
     if (!started || loading || arrived(st) || s.closed || s.dialog) break;
     if (hops === HOPS_MAX) { loading = true; break; }
   }
   if (st.committed) s.resetWorld();
-  const opened = newTabs ? await openedTabs(w, newTabs) : [];
-  newTabs?.stop();
+  let opened = [];
+  let { shared } = t;
+  if (newTabs) {
+    opened = await openedTabs(w, newTabs);
+    newTabs.stop();
+    // (That can take a moment. Without the debugger nothing else tells that the tab was taken away.)
+    if (shared) shared = await chrome.tabs.get(tabId).then(isShared, () => false);
+  }
   // From here on nothing is waited for: what is told is told as of now.
   const notes = [];
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
-  if (!t.shared || s.taken) {
+  if (!shared || s.taken) {
     if (s.endReason === 'tab_closed' || (!s.taken && !(await chrome.tabs.get(tabId).then(() => true, () => false)))) return 'The tab was closed.';
-    return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s, t)})` : ''}.`;
+    return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s, { shared })})` : ''}.`;
   }
   if (to !== beforeUrl || st.committed) {
-    const another = st.committed || s.closed; // page: Chrome lets go of a tab only for one
+    const another = st.committed || (s.closed && !st.sameDoc); // page: Chrome can let go of the tab before it tells of one
     const how = another ? 'The page navigated to' : st.sameDoc ? 'The page changed its URL to' : 'The tab is now at'; // (the debugger told nothing)
     const status = st.status ? ` (HTTP ${st.status})` : '';
     let where = loading ? to : t.url;
@@ -189,11 +189,11 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (st.mime === 'application/pdf') notes.push(PDF_NOTE);
     // Pages with a router change the address first, and then what they show.
     if (!another && st.sameDoc && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
-      notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
+      notes.push(`Its title is still the one from before, so the ${MAY_CHANGE}`);
     }
-  }
-  for (const { tab: nt, asked, shared } of opened) {
-    if (shared) {
+  } else if (s.closed && st.requested && !loading) notes.push(`No new page came: ${OTHER_PROGRAM}`);
+  for (const { tab: nt, asked, shared: usable } of opened) {
+    if (usable) {
       notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
     } else { // where that tab is by now is not for Claude to see, only what this page asked for
       notes.push(`It opened a new tab ${nt.id}${asked ? ` (${asked})` : ''}; that tab is not shared with cctether, so to use it, ${asked ? 'open its URL with open_tab' : 'ask the user to share it'}.`);

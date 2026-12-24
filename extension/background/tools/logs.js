@@ -4,7 +4,7 @@
 import { ToolError } from './errors.js';
 import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
 import { CdpError, detachedError, describeDialog, dialogHint, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
-import { tabSummary, closingTab } from './browser.js';
+import { closingTab } from './browser.js';
 import { settle } from './input.js';
 import { safeHeaders, fmtExpiry, readableBody } from '../netinfo.js';
 
@@ -302,7 +302,7 @@ export async function handleDialog({ tab, s }, args) {
       + 'If the page seems frozen, one may have opened while cctether was not attached to the tab: the user can close it in Chrome.');
   }
   const what = `the ${d.type} dialog${d.message ? ` ${q(d.message, 200)}` : ''}`;
-  const before = (await tabSummary(tab.id)).url;
+  const before = tab.url; // of the page that asks, not of the one it may be left for
   const params = { accept: args.accept };
   if (args.accept && args.text != null) params.promptText = args.text;
   const closes = args.accept && d.type === 'beforeunload' ? closingTab(tab.id) : null;

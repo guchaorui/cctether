@@ -234,6 +234,8 @@ class TabSession {
     this.contexts = new Map();
     /** The contexts were cleared, and what page has come is not told yet (activated). */
     this.cleared = false;
+    /** The loader of the page that refreshFrame has just passed on as a navigation. */
+    this.passedOn = null;
     this.worldCtx = null;
     this.worldPromise = null;
     this.listeners = new Set();
@@ -462,8 +464,9 @@ class TabSession {
    * told counts the news, so that one that came meanwhile is noticed.
    *
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
-   * or the time is over. look(): something else that pred depends on has changed. calledOff():
-   * Chrome says that what is under way came to nothing. statusOf(loader): before its document is there.
+   * or the time is over. look(): something else that pred depends on has changed. expect(): the tab
+   * is on its way to a page the debugger has told nothing of yet. calledOff(): Chrome says that what
+   * is under way came to nothing. statusOf(loader): before its document is there.
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
    * own: the caller begins a navigation itself: a page still coming from the one before is left out.
    */
@@ -520,6 +523,14 @@ class TabSession {
       st.told++;
       st.pending = asked || loader != null;
       notify?.();
+    };
+    const expect = () => {
+      if (!live || st.pending) return;
+      st.requested = true;
+      st.stopped = false;
+      ask();
+      look();
+      calledOff(); // unless the tab is still on its way then
     };
     const off = this.on((m, p) => {
       switch (m) {
@@ -622,7 +633,7 @@ class TabSession {
     });
     const stop = () => { live = false; turn++; clearTimeout(timer); off(); };
     const statusOf = (id) => answers.get(id)?.status ?? null;
-    return { st, until, look, calledOff, statusOf, stop };
+    return { st, until, look, expect, calledOff, statusOf, stop };
   }
 
   /** The page's own script context in the main frame: { id, uniqueId }, or null if there is none now. */
@@ -633,9 +644,25 @@ class TabSession {
     return found;
   }
 
+  /**
+   * Ask which frame is the main one. A tab keeps it from page to page, except when Chrome shows a
+   * page it had made ready in advance (a site's speculation rules ask for that): it has a frame of
+   * its own, and Chrome tells only of its scripts' contexts. For everybody who follows the tab it
+   * is a navigation like any other, so it is passed on as one.
+   */
   async refreshFrame() {
-    const r = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
-    this.mainFrameId = r.frameTree.frame.id;
+    const { docGen } = this;
+    const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
+    if (this.closed || this.docGen !== docGen || frame.id === this.mainFrameId) return;
+    if (!this.mainFrameId) { this.mainFrameId = frame.id; return; }
+    this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });
+    this.passedOn = frame.loaderId;
+    // It may have loaded long ago, and then doesn't say so again.
+    this.send('Runtime.evaluate', { expression: 'document.readyState' }, { timeoutMs: ENABLE_TIMEOUT_MS }).then(({ result }) => {
+      if (this.closed || this.docGen !== docGen + 1) return; // it was about another page
+      if (result.value !== 'loading') this.handleEvent('Page.domContentEventFired', {});
+      if (result.value === 'complete') this.handleEvent('Page.loadEventFired', {});
+    }).catch(() => {});
   }
 
   /** Execution context id of the 'cctether' isolated world in the main frame (created on demand). */
@@ -710,6 +737,11 @@ class TabSession {
   // ---- events ------------------------------------------------------------------------------
 
   handleEvent(method, p) {
+    if (method === 'Page.frameNavigated' && !p.frame.parentId) {
+      const known = this.passedOn === p.frame.loaderId; // Chrome does tell it, after refreshFrame has
+      this.passedOn = null;
+      if (known) return;
+    }
     switch (method) {
       case 'Runtime.executionContextCreated': {
         const c = p.context;
@@ -849,21 +881,14 @@ class TabSession {
   }
 
   /**
-   * Chrome can have a page ready in advance, in a frame of its own (a site's speculation rules ask
-   * for it). When it takes the tab's place, only its scripts' contexts are told: this tells the rest.
+   * All scripts' contexts are gone, and the first new one belongs to another frame than the main
+   * one: a page that was ready in advance (refreshFrame), or one from the back/forward cache, which
+   * can have a frame of its own, too, and of which Chrome tells a moment later.
    */
   async activated() {
-    const { docGen, mainFrameId } = this;
-    // (Of a page from the back/forward cache, which can have another frame too, Chrome tells a moment later.)
+    const { docGen } = this;
     await this.waitFor((m, p) => m === 'Page.frameNavigated' && !p.frame.parentId, 100);
-    if (this.docGen !== docGen) return;
-    const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
-    if (this.docGen !== docGen || frame.id === mainFrameId) return;
-    this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });
-    const { result } = await this.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, { timeoutMs: ENABLE_TIMEOUT_MS });
-    if (this.docGen !== docGen + 1) return; // what follows was about another page
-    if (result.value !== 'loading') this.handleEvent('Page.domContentEventFired', {});
-    if (result.value === 'complete') this.handleEvent('Page.loadEventFired', {});
+    if (this.docGen === docGen) await this.refreshFrame();
   }
 
   /** Remember a background job that console_messages should wait for. */

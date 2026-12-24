@@ -3,7 +3,7 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError } from './errors.js';
-import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE } from './util.js';
+import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
@@ -11,7 +11,7 @@ import {
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, arrivedSummary, stateAt, waitTabComplete, lostTab, stillAllowed } from './browser.js';
+import { tabSummary, arrivedSummary, lastKnown, waitTabComplete, lostTab, stillAllowed } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -33,7 +33,7 @@ function loadedText(t, st, ok, timeoutMs, to = t.url) {
     return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
   }
   if (st?.stopped) return `No new page came: the server may have sent a download or an empty response. The tab shows ${t.url}.`;
-  if (st && !st.committed) return `Went to ${t.url} within the same page (nothing was loaded): ${title}`;
+  if (st && !st.committed) return `Went to ${t.url} within the same page (no new page was loaded): ${title}`;
   if (st && !st.loaded) return stillLoading(t, st);
   return `Loaded ${t.url}${howText(st)}: ${title}${pdf && `.${pdf}`}`;
 }
@@ -94,15 +94,18 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   }
   const to = t.url;
   t.url = now.url || t.url;
-  // (Before a first page had come, the debugger had only seen that it was asked for, if at all.)
-  const st = !ok && underWay(now) ? { pending: true } : seen?.committed ? stateAt(seen, t.url, ok) : null;
-  let msg = loadedText(t, st, ok, timeoutMs, to);
+  // Chrome can let go of the tab before the debugger tells of a page: extensions can't control it, or
+  // none came, as for an address that another program opens. The tab's own address tells which.
+  const none = ok && seen && !seen.committed && args.url != null && now.url === tab.url && normalizeUrl(args.url) !== tab.url;
+  const known = seen?.committed ? lastKnown(seen, t.url, ok) : null;
+  const st = !ok && underWay(now) ? { ...known, pending: true } : known;
+  let msg = none ? `No new page came: ${OTHER_PROGRAM} The tab shows ${t.url}.` : loadedText(t, st, ok, timeoutMs, to);
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
       msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
-    } else if (st?.mime === 'application/pdf') {
+    } else if (none || st?.mime === 'application/pdf') {
       msg += ` So it did not wait for ${what}.`;
     } else {
       const s = await session(tab.id, ctx);
@@ -188,7 +191,7 @@ export async function navigate(ctx, args) {
       if (wait?.met || s.dialog || arrived(st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
       // refresh of 0 s), and that one is meant. But not for ever.
-      endless = st.loaded && hops >= HOPS_MAX;
+      endless = hops >= HOPS_MAX;
       if (endless) break;
     }
     const { commits } = st;
@@ -202,7 +205,11 @@ export async function navigate(ctx, args) {
     }
     if (st.error) throw notLoaded(t.url, st.error, st.status);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
-    if (!args.wait_for) return { content: [text(msg)], tab: t };
+    if (!args.wait_for) {
+      // (The title tells nothing here: when going back, Chrome puts in the one it knows from then.)
+      if (st.sameDoc && !st.committed && arrived(st) && !onlyHash(tab.url, t.url)) msg += `. The ${MAY_CHANGE}`;
+      return { content: [text(msg)], tab: t };
+    }
     const what = waitWhat(args.wait_for);
     if (wait.met) msg = `${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
     else if (st.stopped) msg += ` So it did not wait for ${what}.`;
@@ -1079,13 +1086,21 @@ const CONTEXT_MS = 1000;
  */
 async function scriptContext({ tab, s, startedAt }, world) {
   const gen = s.docGen;
+  if (tab.discarded && s.attachedAt >= startedAt) {
+    throw new ToolError('navigated', 'Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now. Wait for something on the page (wait_for), then run the script again.');
+  }
   if (s.docSince >= startedAt) throw await documentGone(tab.id);
   // Nobody was watching the tab until cctether attached to it: go by what Chrome tells of any tab.
   if (s.attachedAt >= startedAt) {
     const now = await chrome.tabs.get(tab.id).catch(() => null);
     if (now?.url !== tab.url || cameToPageAt(tab.id) >= startedAt) throw await documentGone(tab.id);
   }
-  if (!s.mainContext()) await s.waitFor(() => s.docGen !== gen || s.mainContext(), CONTEXT_MS);
+  if (!s.mainContext()) {
+    // Which frame is the page's may not be known: a page that is busy while cctether attaches can't say.
+    const until = Date.now() + CONTEXT_MS;
+    await Promise.race([s.refreshFrame().catch(() => {}), s.sleep(CONTEXT_MS)]);
+    if (s.docGen === gen && !s.mainContext()) await s.waitFor(() => s.docGen !== gen || s.mainContext(), until - Date.now());
+  }
   const main = s.mainContext();
   if (s.closed) throw detachedError(tab.id, s.endReason);
   if (s.docGen !== gen) throw await documentGone(tab.id);
@@ -1127,19 +1142,24 @@ export async function evaluate(ctx, args) {
     timeout: timeoutMs,
     objectGroup: group,
   };
-  const timeoutError = () => new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
+  const timeoutError = async () => {
+    const next = await chrome.tabs.get(tab.id).then((t) => underWay(t) && t.pendingUrl, () => null);
+    // Chrome may hold everything for the page back then (see scriptContext).
+    if (next) return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page (${q(next, 300)}), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
+    return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
+  };
   let r;
   const t0 = Date.now();
   try {
     r = await s.raceDialog(s.send('Runtime.evaluate', params, { timeoutMs: timeoutMs + 500 }));
   } catch (e) {
-    if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
+    if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
     // Refused before anything ran. (A script cut off by a navigation gets "Inspected target
     // navigated or closed" instead.)
     if (e instanceof CdpError && /Cannot find context|uniqueContextId not found/i.test(e.cdpMessage)) throw await documentGone(tab.id);
     if (isContextGone(e)) throw navigatedError();
     // A script stopped by Runtime.evaluate's own `timeout` ends with a bare "Internal error".
-    if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw timeoutError();
+    if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw await timeoutError();
     throw e;
   }
   const dialogResult = (d) => ({
@@ -1153,12 +1173,12 @@ export async function evaluate(ctx, args) {
     // expression (an async function's result) comes back as is. Wait for it within the same time.
     if (!res.exceptionDetails && res.result?.subtype === 'promise' && res.result.objectId) {
       const left = timeoutMs - (Date.now() - t0);
-      if (left <= 0) throw timeoutError();
+      if (left <= 0) throw await timeoutError();
       let ar;
       try {
         ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: true }, { timeoutMs: left }));
       } catch (e) {
-        if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
+        if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
         if (isContextGone(e)) throw navigatedError();
         throw e;
       }
@@ -1168,7 +1188,7 @@ export async function evaluate(ctx, args) {
     }
     if (res.exceptionDetails) {
       const msg = exceptionToText(res.exceptionDetails);
-      if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw timeoutError();
+      if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw await timeoutError();
       throw new ToolError('js_error', `The expression threw an error.\n${untrusted(msg)}`);
     }
     const o = res.result;
