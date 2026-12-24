@@ -3156,10 +3156,9 @@ export function cctetherPageLib() {
 
   /**
    * What there is at (x, y) that may use the wheel for itself without cctether seeing it (a map
-   * zooms, a PDF or another site's frame scrolls), or null.
+   * zooms, another site's frame scrolls), or null. (A page that is a PDF: see wheelRest.)
    */
   function wheelUser(x, y) {
-    if (isPdf()) return 'a PDF';
     const hit = deepElementFromPoint(x, y);
     if (isFrameEl(hit)) return `${frameName(hit)}, which cctether can't look into`;
     if (hit?.localName === 'canvas') return 'a drawn area (canvas), like a map or a chart';
@@ -3219,7 +3218,8 @@ export function cctetherPageLib() {
 
   /**
    * After the wheel turned: scrollState() of the areas o.chain once everything stands still.
-   * still: whether it does; user: what may have used the wheel (see wheelUser), if anything.
+   * still: whether it does; user: what may have used the wheel (see wheelUser), if anything; pdf:
+   * the page is one, and shows no position at all.
    */
   async function wheelRest(o) {
     const els = () => o.chain.map((n) => (o.doc === docToken ? refEl(n) : null)).filter(Boolean);
@@ -3227,7 +3227,7 @@ export function cctetherPageLib() {
     const taken = wheel?.events.some((e) => e.defaultPrevented) ? 'something in the page that uses the wheel itself, as maps do to zoom' : null;
     const user = wheel?.user ?? taken;
     wheelUnwatch();
-    return { ...scrollState(o), still, user };
+    return { ...scrollState(o), still, user, pdf: isPdf() };
   }
 
   /**

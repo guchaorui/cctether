@@ -114,6 +114,11 @@ before(async () => {
   server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
     res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (pathname === '/doc.pdf') {
+      res.setHeader('content-type', 'application/pdf');
+      res.end('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 3000]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF');
+      return;
+    }
     // A frame from another site: the page is opened as 127.0.0.1.
     if (pathname.startsWith('/frame')) {
       res.end(page('Frame', `<iframe id="f" title="Map" style="width:600px;height:200px;border:0" src="http://localhost:${server.address().port}/inner"></iframe>${pathname === '/frame-long' ? LONG : ''}
@@ -370,7 +375,7 @@ test('scroll to an element that the page moves, or replaces, once it comes into 
   assert.match(await ok('scroll', { selector: '#swap' }), /^Scrolled div "First" into view; the page has taken it out or replaced it since, so find it again\. Page scroll position: /);
 });
 
-test('scrolling over a map, a canvas or another site\'s frame: no "already at the bottom", and the page is not scrolled on top of it', async () => {
+test('scrolling over a map, a canvas, another site\'s frame or a PDF: no "already at the bottom", and the page is not scrolled on top of it', async () => {
   const scroll = async (path) => {
     await open(path);
     await sleep(300); // for the frame
@@ -391,7 +396,9 @@ test('scrolling over a map, a canvas or another site\'s frame: no "already at th
     assert.match(t, maybe('frame "Map", which cctether can\'t look into'));
     assert.deepEqual(state, [0, 150]);
   }
-  tab = null;
+  const [pdf, at] = [await ok('open_tab', { tab: undefined, url: `${base}/doc.pdf` }), { x: 300, y: 120, direction: 'down', amount: 150 }];
+  tab = Number(pdf.match(/tab (\d+)/)[1]);
+  assert.equal(await ok('scroll', at), "Turned the mouse wheel down by 150 px over the PDF. cctether can't see how far it has scrolled: take a screenshot.");
 });
 
 // ---- select_option ----------------------------------------------------------------------------------------------

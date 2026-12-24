@@ -1125,6 +1125,7 @@ async function scrollNow(ctx, args) {
   const wheel = await s.input(deadline, [mouse('mouseWheel', x, y, { deltaX: dx, deltaY: dy })]);
   if (wheel.dialog) throw dialogError(tab.id, wheel.dialog);
   let after = await rest(ctx, 'wheelRest', { ...again, from: before.from });
+  if (after.pdf) return { content: [text(`Turned the mouse wheel ${dir} by ${amount} px over the PDF. cctether can't see how far it has scrolled: take a screenshot.`)] };
   const { still, user } = after;
   const unseen = !after.lost && user && sameScroll(after, before); // that took the wheel, not what cctether can see
   // Nothing moved: scroll with script instead (not if an area is gone: what to move is unclear).
