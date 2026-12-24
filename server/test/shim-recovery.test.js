@@ -639,6 +639,29 @@ test('a call that comes while an attempt from before the service was there is un
   assert.equal(textOf(await c.answer(1)), 'list_tabs:ok');
 });
 
+test('... also not if it was another call that began that attempt', async (t) => {
+  const dir = tempDir();
+  let svc = null;
+  let begun = 0;
+  const c = shim(t, dir, {
+    times: { startMs: 60, downLookMs: 60_000, downStartsMs: [60_000] },
+    connect: async (path, ms) => { begun++; const s = svc && await connectSocket(path, ms); await sleep(100); return s; },
+  });
+  c.call(0, 'list_tabs');
+  assert.match(textOf(await c.answer(0)), DOWN);
+  await sleep(150);
+  const n = begun;
+  c.call(1, 'list_tabs');
+  await until(() => begun === n + 1);
+  svc = await service(t, dir);
+  c.call(2, 'list_tabs');
+  c.call(3, 'list_tabs');
+  assert.match(textOf(await c.answer(1)), DOWN);
+  assert.equal(textOf(await c.answer(2)), 'list_tabs:ok');
+  assert.equal(textOf(await c.answer(3)), 'list_tabs:ok');
+  assert.equal(begun, n + 2);
+});
+
 test('what an old connection still says changes nothing', async (t) => {
   const dir = tempDir();
   const sockets = [fakeSocket(), fakeSocket()];

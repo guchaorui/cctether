@@ -457,7 +457,9 @@ export function readUnit(dir, env = process.env) {
 /** The config folder a unit file's service uses, if it says so (CCTETHER_HOME; with a NUL in it if it can't be resolved here), else null. */
 export function unitConfigDir(text, env = process.env) {
   const name = 'CCTETHER_HOME=';
-  const set = [...text.replace(/\\\n/g, ' ').matchAll(/^Environment[ \t]*=(.*)$/gm)].flatMap(([, line]) => unitWords(line, env));
+  // (A line that sets nothing takes back all before it.)
+  const set = [...text.replace(/\\\n/g, ' ').matchAll(/^Environment[ \t]*=(.*)$/gm)].map(([, line]) => unitWords(line, env))
+    .reduce((all, words) => (words.length ? [...all, ...words] : []), []);
   return set.findLast((w) => w?.startsWith(name))?.slice(name.length) || null; // (set to nothing is as not set)
 }
 

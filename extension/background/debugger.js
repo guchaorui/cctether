@@ -1006,7 +1006,7 @@ class TabSession {
         break;
       }
       case 'Network.webSocketCreated':
-        this.netAdd({ requestId: p.requestId, url: p.url, method: 'GET', type: 'websocket', requestHeaders: redactHeaders({}), wallTime: Date.now(), startTs: null });
+        this.netAdd({ requestId: p.requestId, url: shortUrl(p.url), method: 'GET', type: 'websocket', requestHeaders: redactHeaders({}), wallTime: Date.now(), startTs: null });
         break;
       case 'Network.webSocketHandshakeResponseReceived': {
         const e = this.byRequestId.get(p.requestId);

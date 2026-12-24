@@ -98,7 +98,7 @@ before(async () => {
   server.on('upgrade', (req, socket) => {
     socket.on('error', () => {});
     if (req.url === '/ws/refused') socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
-    else if (req.url === '/ws/dropped') socket.destroy();
+    else if (req.url.startsWith('/ws/dropped')) socket.destroy();
     else if (req.url === '/ws/open') {
       const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
       socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
@@ -125,7 +125,7 @@ test('read_page html: what is typed in a password field is only a length', async
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label>
     <input id="odd" type="PassWord" value="Zq7-old-value"><input id="long" type="password" value="${'Kx9'.repeat(150)}">
     <input id="empty" type="password" value=""><input id="shown" type="text" value="seen by everybody">
-    <x-field id="component" type="password" value="Zq7-in-a-component"></x-field></form>
+    <x-field id="component" type="password" value="Zq7-in-a-component"></x-field><input id="later" type="password"></form>
     <script>pw.addEventListener('input', () => pw.setAttribute('value', pw.value));</script>`));
   const list = await ok('read_page', { tab, mode: 'interactive' });
   await ok('type', { tab, ref: refOf(list, /type=password/), text: 'Tr0ub4dor&3' });
@@ -144,6 +144,9 @@ test('read_page html: what is typed in a password field is only a length', async
   assert.match(form, /id="shown" type="text" value="seen by everybody"/);
   // Only in the copy that is shown: the page keeps its value.
   assert.match(await inPage(tab, 'pw.value === "Tr0ub4dor&3" && pw.getAttribute("value") === pw.value'), /true/);
+  // One that had nothing in it when it was read, and that the page makes an ordinary field of now.
+  await inPage(tab, '(later.type = "text", later.setAttribute("value", "Zq7-shown"), 1)');
+  assert.match(await ok('read_page', { tab, mode: 'html', selector: '#later' }), /value="\[hidden by cctether, 9 characters\]"/);
   await close(tab);
 });
 
@@ -530,7 +533,7 @@ test('network: a WebSocket that never opened has failed, and says why', async ()
   const tab = await open(page(''));
   await inPage(tab, `(async () => {
     const at = (path) => new WebSocket('ws://' + location.host + path);
-    at('/ws/refused'); at('/ws/dropped'); new WebSocket('ws://127.0.0.1:9/down');
+    at('/ws/refused'); at('/ws/dropped?' + 'x'.repeat(9000)); new WebSocket('ws://127.0.0.1:9/down');
     const waiting = at('/ws/hanging'); setTimeout(() => waiting.close(), 200);
     await new Promise((r) => { at('/ws/open').onclose = r; });
     return 1;
@@ -542,6 +545,7 @@ test('network: a WebSocket that never opened has failed, and says why', async ()
   assert.match(list, /GET FAILED WebSocket is closed before the connection is established\. websocket ws:[^\n]*\/ws\/hanging/);
   assert.match(list, /GET 101 websocket ws:[^\n]*\/ws\/open/, 'one that opened keeps its status');
   assert.match(await ok('network_requests', { tab, failed: true, type: 'websocket' }), /^4 of 4 requests/);
+  assert.ok(await sw.evaluate(`self.cctether.existingSession(${tab}).network.every((e) => e.url.length <= 8100)`), 'no address is kept at any length');
   const detail = await ok('network_requests', { tab, id: idOf(list, /refused/) });
   assert.match(detail, /Status: FAILED Error during WebSocket handshake: Unexpected response code: 403 · /);
   assert.match(detail, /Response headers:\n {2}\(none\)\n/);

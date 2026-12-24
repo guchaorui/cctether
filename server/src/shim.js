@@ -118,9 +118,11 @@ export function runShim({
 
   let sock = null; // the connection; callbacks of any other socket change nothing
   let looking = null; // the attempt to connect, if one is being made
+  let looks = 0; // attempts begun
+  let failed = 0; // the number of the last one that found no service
   let down = null; // set when down: tells the present stayDown() from an earlier one that is still asleep
   let closing = false; // the client closed stdin
-  let held = []; // messages in the order they came: { line, req }; req is null if it is no request
+  let held = []; // messages in the order they came: { line, req, after }; req is null if it is no request; after: looks by then
   let sent = []; // requests: { id, method, at, cursor, cancelled, and advice (tool calls) or line (others) }
 
   const watch = createListWatch({ notify: () => writeOut(LIST_CHANGED), graceMs: noteGraceMs });
@@ -177,9 +179,8 @@ export function runShim({
     }
     if (sock) give({ line, req }, toService);
     else {
-      held.push({ line, req });
-      // (An attempt that is under way may have begun before the service was there: then once more.)
-      if (down) (looking ? looking.then((found) => found || look()) : look()).then(() => { if (down) giveHeld(toFallback); });
+      held.push({ line, req, after: looks });
+      if (down) answerHeld();
     }
     watch.fromClient(m);
     checkTools(); // it may have waited for the end of the client's handshake
@@ -204,6 +205,22 @@ export function runShim({
     const messages = held;
     held = [];
     for (const m of messages) give(m, to);
+  }
+
+  /**
+   * There is no service: the fallback answers. But not a message that came while the last attempt was
+   * under way: that one may have begun before the service was there. For it cctether looks once more.
+   */
+  async function answerHeld() {
+    for (;;) {
+      const late = held.filter((x) => x.after >= failed);
+      held = held.filter((x) => x.after < failed);
+      giveHeld(toFallback);
+      held = late;
+      if (!held.length) return;
+      await look();
+      if (!down) return; // attach() has given them all to the service
+    }
   }
 
   // --- answers -------------------------------------------------------------------------------
@@ -245,9 +262,12 @@ export function runShim({
   /** Is the service there? Then connect. Only one attempt at a time: who asks meanwhile gets the same. */
   function look() {
     if (sock) return Promise.resolve(true);
-    looking ??= connect(P.socket, T.connectMs).then((s) => {
+    if (looking) return looking;
+    const n = ++looks;
+    looking = connect(P.socket, T.connectMs).then((s) => {
       looking = null;
       if (s) attach(s);
+      else failed = n;
       return s !== null;
     });
     return looking;
@@ -332,7 +352,7 @@ export function runShim({
 
   async function stayDown() {
     const me = down = {};
-    giveHeld(toFallback);
+    answerHeld();
     let starts = 0;
     // Each time counted from now: after this process was stopped for an hour (Ctrl-Z) there is
     // nothing to catch up on.

@@ -644,6 +644,7 @@ test('the command of a service unit is read as systemd reads it', () => {
   assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment = CCTETHER_HOME=%h/c'), join(homedir(), 'c'), 'the last one counts');
   assert.equal(home('Environment=A=1 \\\n  CCTETHER_HOME=/other'), '/other');
   assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment=CCTETHER_HOME='), null, 'set to nothing: the default one');
+  assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment=\nEnvironment=A=1'), null, 'an empty line takes back all before it');
   for (const dir of ['%t/cctether', '/a\\x20b']) {
     const unit = `[Service]\nEnvironment=CCTETHER_HOME=${dir}\nExecStart=/n /c daemon\n`;
     assert.equal(unitServes(unit, join(homedir(), '.config/cctether'), {}), false, `${dir} is not the default one`);

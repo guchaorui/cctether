@@ -443,8 +443,9 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
   // isn't stopped to try that again; it is tried when it has to start anyway, after an update.
   const changed = existing !== content && !(runs && existing === sys.renderUnit({ ...unitArgs, sandbox: false }));
   if (existing !== null && changed && !madeBySetup(existing, c.dir)) {
-    const question = existing.startsWith(sys.UNIT_HEADER)
-      ? t('service.otherDir', { path: unitPath, dir: sys.unitConfigDir(existing), current: c.dir }) : t('service.overwrite', { path: unitPath });
+    const other = sys.unitConfigDir(existing);
+    const question = existing.startsWith(sys.UNIT_HEADER) && other && !other.includes('\0') // (then it can't be told which)
+      ? t('service.otherDir', { path: unitPath, dir: other, current: c.dir }) : t('service.overwrite', { path: unitPath });
     if (!(await yn(question, false))) {
       out.line(t('service.kept', { path: unitPath }));
       return { ok: true, managed: false };

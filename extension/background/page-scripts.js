@@ -1234,6 +1234,7 @@ export function cctetherPageLib() {
   function byText(text, selector) {
     let all = textMatches(text, selector);
     if (all.__error) return all;
+    const some = all.cut ? ` Only the first ${all.cut} elements that the selector finds were looked at.` : '';
     const acts = (m) => !!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el));
     // Weak matches are no rivals to something to click that says the same, in another frame neither
     // (a menu's entry is often a <div> with a script, to be told only by the mouse pointer).
@@ -1262,9 +1263,9 @@ export function cctetherPageLib() {
       return ERR('ambiguous', `${pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector:`, candidates(pick));
     }
     if (all.length) {
-      return ERR('no_element', `No visible element${scope} has exactly the text ${want}; ${all.length === 1 ? 'one contains' : `${all.length} contain`} it. Pass the ref of the right one, or its full text:`, candidates(all));
+      return ERR('no_element', `No visible element${scope} has exactly the text ${want}; ${all.length === 1 ? 'one contains' : `${all.length} contain`} it.${some} Pass the ref of the right one, or its full text:`, candidates(all));
     }
-    return ERR('no_element', `No visible element${scope} has the text ${want}. Check the page with read_page or screenshot, or use wait_for if it appears later.${blindNote()}`);
+    return ERR('no_element', `No visible element${scope} has the text ${want}.${some} Check the page with read_page or screenshot, or use wait_for if it appears later.${blindNote()}`);
   }
 
   const isField = (el) => el.localName === 'input' || el.localName === 'textarea';
@@ -1572,11 +1573,12 @@ export function cctetherPageLib() {
       }
       // React and others copy what is typed into the value attribute, passwords too (also of a
       // component: <md-outlined-text-field type="password">).
-      if (e.getAttribute('value') && holdsPassword(real[i])) {
+      const secret = !!real[i] && holdsPassword(real[i]); // (asked of every one, so that it is known later)
+      if (e.getAttribute('value') && secret) {
         const n = e.getAttribute('value').length;
         e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
       }
-      if (e.localName === 'textarea' && e.textContent && holdsPassword(real[i])) e.textContent = '[hidden by cctether]';
+      if (e.localName === 'textarea' && e.textContent && secret) e.textContent = '[hidden by cctether]';
       for (const a of [...(e.attributes || [])]) {
         if (a.value.length > 300) {
           e.setAttribute(a.name, `${a.value.slice(0, 200)}…(${a.value.length} chars)`);

@@ -191,6 +191,15 @@ test('setup keeps a hand-written service unit unless told otherwise; replaces a 
   const r2 = await sb.setup({ yes: true });
   assert.equal(readFileSync(sb.unitPath, 'utf8'), mine, 'hand-written unit kept by default');
   assert.match(r2.out, /Kept your own/);
+
+  // Setup's own, but for other settings: which, is said if that can be told.
+  for (const [dir, question] of [['/else', /settings in \/else\. Replace it with one for /], ['%t/x', /already exists and is different from what setup would write\. Replace it\?/]]) {
+    writeFileSync(sb.unitPath, `${UNIT_HEADER}\n[Service]\nEnvironment=CCTETHER_HOME=${dir}\nExecStart=/n /c daemon\n`);
+    const asked = await sb.setup({ mode: 'ssh', mcp: false }, ['', 'n']);
+    const prompt = asked.prompts.find((p) => p.includes(sb.unitPath));
+    assert.match(prompt ?? '', question, asked.prompts.join('\n'));
+    assert.ok(!prompt.includes('\0'));
+  }
 });
 
 test('setup retries without the sandbox when systemd can’t set it up (status 226)', async (t) => {
