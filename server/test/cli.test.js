@@ -234,6 +234,18 @@ test('the service on a taken port: says so in a line, with a port that is free',
   s.close();
 });
 
+test('the service on a port that its own copy still has: another port is not the way out', async (t) => {
+  const u = await user(t);
+  u.run('init', '--port', String(u.port));
+  await u.service();
+  unlinkSync(paths(u.dir, u.env).socket); // a session is told that no service can be started, and to run this
+  const r = u.run('daemon');
+  assert.equal(r.code, 2);
+  assert.doesNotMatch(r.err, /another program|--port/);
+  assert.match(r.err, new RegExp(`The cctether service of these settings already runs on port ${u.port}, but it doesn’t answer commands\\. Run \`cctether check\`: it says how to restart it\\.`));
+  assert.match(u.run('check').out, /doesn’t answer commands[\s\S]*End its process/);
+});
+
 test('an old Node gets a message it can read', async (t) => {
   const u = await user(t);
   const preload = join(u.home, 'old.cjs');

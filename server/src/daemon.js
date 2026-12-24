@@ -1,9 +1,10 @@
 // The resident service: extension entrance + control entrance (SPEC §4.1).
 
-import { loadConfig, initConfig, paths, trustProxy, WS_PATH, ConfigError } from './config.js';
+import { loadConfig, initConfig, paths, trustProxy, localUrl, WS_PATH, ConfigError } from './config.js';
 import { keyFingerprint } from './pairing.js';
 import { Gateway } from './gateway.js';
 import { startControl, adminRequest, AlreadyRunningError } from './control.js';
+import { checkAddress } from './check.js';
 import { createMcpSession, isSessionId, lineSplitter } from './mcp.js';
 import { scriptsDir, ensureScriptsDir } from './evalfile.js';
 import { uploadsDir, ensureUploadsDir, uploadsDirStatus } from './uploads.js';
@@ -39,6 +40,11 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
       await sleep(100);
     }
     // No stack trace: whoever starts this by hand to see what is wrong should see just that.
+    // Our own service can have the port and only be out of reach (its control socket was deleted):
+    // with another port there would be two of them, and the browser with the old one.
+    if ((await checkAddress({ url: localUrl({ port }), key: cfg.key, extensionId: cfg.extensionIds[0], timeoutMs: 3000 })).ok) {
+      throw new ConfigError(`The cctether service of these settings already runs on port ${port}, but it doesn’t answer commands. Run \`cctether check\`: it says how to restart it.`);
+    }
     throw new ConfigError(`Port ${port} on 127.0.0.1 is used by another program, or by a cctether with other settings (another user’s, for example). Choose another port with \`cctether setup --port ${await freePortAfter(port)}\`, then paste the new connection code (\`cctether pair\`) into the extension.`);
   }
 
