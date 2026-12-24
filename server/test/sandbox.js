@@ -77,7 +77,7 @@ export async function sandbox(t, { claude = true, systemd = true, linger = false
       if (a[0] === 'enable') return ok();
       if (a[0] === 'start') return active || looping ? ok() : startService();
       if (a[0] === 'restart') {
-        if (active) adminRequest(P.socket, { cmd: 'stop' });
+        if (active) try { process.kill(mainPid); } catch {} // like systemd: also if its control socket is gone
         looping = false;
         return startService();
       }

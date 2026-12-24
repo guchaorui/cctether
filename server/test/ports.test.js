@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sandbox, freePort } from './sandbox.js';
-import { sleep, until, EXT_ID } from './helpers.js';
+import { sleep, EXT_ID } from './helpers.js';
 import { Gateway } from '../src/gateway.js';
 import { WS_PATH, loadConfig } from '../src/config.js';
 import { adminRequest } from '../src/control.js';
@@ -144,12 +144,11 @@ test('setup stops at once if systemd’s service has the port and it won’t do 
   // Asked, the user can have it replaced: setup goes on to that question.
   const asked = await sb.setup({ mode: 'ssh', mcp: false }, ['', 'n'], as);
   assert.match(asked.prompts[1], /Replace it\?/);
-  // And its own unit is what setup puts right by itself.
+  // And with its own unit setup restarts the service by itself.
   writeFileSync(sb.unitPath, own);
-  process.kill(before);
-  await until(async () => !(await isListening(sb.port)));
   const mended = await sb.setup({ yes: true });
   assert.equal(mended.code, 0, mended.out);
+  assert.notEqual((await adminRequest(sb.P.socket, { cmd: 'status' })).pid, before);
 });
 
 test('an address with a port of its own: the SSH line has it, and check says when it fits', async (t) => {
