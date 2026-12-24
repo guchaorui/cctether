@@ -450,7 +450,7 @@ function takePicture(ctx, params, timeoutMs) {
   const tabId = tab.id;
   // For a picture of more than the window Chrome takes the scrollbars away. That would lay the page
   // out anew (wider, so things are elsewhere), and it doesn't put them back by itself: hold the page
-  // at the size it has beside them, until the picture is over (room, see screenshot).
+  // at the size it has beside them, until the picture is over (room, see pageShot; not with an override).
   const hold = params.captureBeyondViewport ? room : null;
   const navigated = () => {
     throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
@@ -492,7 +492,6 @@ function takePicture(ctx, params, timeoutMs) {
     const resized = size && now && (now.width !== size.width || now.height !== size.height);
     ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
     if (gone || resized) await fitTab(s, tabId);
-    else if (hold && s.viewport) await sendViewport(s, s.viewport, await pageZoom(tabId));
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
