@@ -388,9 +388,10 @@ test('network: requests pushed out by newer ones are counted; one answer has a s
   assert.match(await ok('network_requests', { tab, limit: 1 }), /^1 of 500 requests in tab \d+, oldest first\. The list keeps the newest 500: 21 older ones are gone\.\n/);
   const none = await ok('network_requests', { tab, pattern: '?first' });
   assert.match(none, /^No requests match \(URL containing "\?first"\) in tab \d+\. The list keeps the newest 500: 21 older ones are gone, and what you are looking for may have been among them\. To catch it, clear the list \(clear: true\), repeat the step/);
-  const last = await ok('network_requests', { tab, limit: 499, clear: true });
-  assert.match(last, new RegExp(`^${lines.length} of 500 requests in tab \\d+, oldest first\\. ${499 - lines.length} older ones were left out, because one answer holds about 30,000 characters\\. The list keeps`));
-  assert.match(last, new RegExp(`The list was cleared, also of the ${500 - lines.length} requests not shown here\\.$`));
+  // How many fit may have changed by one since: a request that ended in the meantime has a longer line.
+  const last = await ok('network_requests', { tab, limit: 499, clear: true }), n = content(last).split('\n').length;
+  assert.match(last, new RegExp(`^${n} of 500 requests in tab \\d+, oldest first\\. ${499 - n} older ones were left out, because one answer holds about 30,000 characters\\. The list keeps`));
+  assert.match(last, new RegExp(`The list was cleared, also of the ${500 - n} requests not shown here\\.$`));
   assert.match(await ok('network_requests', { tab }), /^No requests recorded in tab \d+\. .*To capture the page's requests from the start, reload it/);
   await close(tab);
 });
