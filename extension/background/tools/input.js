@@ -92,7 +92,8 @@ function refuseCovered(p) {
   }
   if (p.covered) {
     throw new ToolError('no_element', `Did not click: ${p.covered} is on top of ${p.desc} at that point, so it would get the click. `
-      + 'Close or move what covers it first, or pass the ref if you do mean to click there.');
+      // (By the ref a click in a frame is refused as well: see clickNow.)
+      + `Close or move what covers it first, or click ${p.framed ? `the point (${r0(p.x)}, ${r0(p.y)})` : `it by its ref (ref ${p.ref})`} if you do mean to click there.`);
   }
 }
 

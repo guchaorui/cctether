@@ -149,7 +149,7 @@ const PAGES = {
     <script>window.down = []; window.up = []; addEventListener('mousedown', (e) => down.push(e.target.id)); addEventListener('mouseup', (e) => up.push(e.target.id));</script>`,
   'body { margin: 0 } .line { height: 50px } #drop { position: fixed; right: 40px; top: 120px; width: 100px; height: 40px; background: #cde }'),
 };
-for (const path of ['/menu', '/escapes']) {
+for (const path of ['/menu', '/escapes', '/covered']) {
   PAGES[`${path}-frame`] = `<!doctype html><title>Frame</title><h1>Shop</h1><iframe id="f" style="width:600px;height:600px" srcdoc="${PAGES[path].replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`;
 }
 PAGES['/moving'] = `${PAGES['/still']}<div id="dot" style="position:fixed;right:0;bottom:0;width:20px;height:20px;background:red"></div>
@@ -730,6 +730,23 @@ test('something else on top still gets the click, and the result says so', async
   assert.match(await ok('click', { selector: '#b' }), /Note: div#layer was on top of it/);
   assert.deepEqual(await got(), ['ab', 'layer']);
   assert.match(await fails('click', { text: 'Other text' }, 'no_element'), /^Did not click: div#layer is on top of/);
+});
+
+test('a click refused because something else is on top says how to click there all the same', async () => {
+  await open('/covered');
+  const text = await fails('click', { text: 'Other text' }, 'no_element');
+  assert.match(text, /^Did not click: div#layer is on top of p "Other text" at that point, so it would get the click\. Close or move what covers it first, or click it by its ref \(ref \d+\) if you do mean to click there\.$/);
+  assert.match(await ok('click', { ref: refIn(text) }), /^Clicked p "Other text" at .* Note: div#layer was on top of it/);
+  assert.deepEqual(await got(), ['layer']);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  // In a frame a click on an element has to hit it, also by its ref: there it takes the point.
+  await open('/covered-frame');
+  for (const args of [{ text: 'Other text' }, { selector: '#b' }]) {
+    const inFrame = await fails('click', args, 'no_element');
+    const [, x, y] = inFrame.match(/or click the point \((\d+), (\d+)\) if you do mean to click there\.$/) ?? assert.fail(inFrame);
+    assert.match(await ok('click', { x: Number(x), y: Number(y) }), /^Clicked at \(\d+, \d+\), on div#layer in a frame\.$/);
+    assert.deepEqual(await inPage('f.contentWindow.log.splice(0)'), ['layer']);
+  }
 });
 
 test('a click on something disabled is sent, and the result says that it probably did nothing', async () => {
