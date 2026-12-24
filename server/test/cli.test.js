@@ -87,6 +87,23 @@ test('--help and --version, wherever they stand, print and do nothing else', asy
   assert.equal(service.exitCode, null, 'the service still runs');
 });
 
+test('a word after the command that means nothing to it: the command is not run', async (t) => {
+  const u = await user(t);
+  u.run('init', '--port', String(u.port));
+  const { key } = u;
+  const service = await u.service();
+  for (const args of [['rotate', 'help'], ['stop', 'help'], ['help', 'rotate']]) {
+    const r = u.run(...args);
+    assert.equal(r.code, 0, args.join(' '));
+    assert.match(r.out, /\nUsage: cctether <command>/, args.join(' '));
+  }
+  assert.deepEqual(u.run('rotate', '--port', '1', 'old'), { code: 2, out: '', err: '`cctether rotate` doesn’t take "old". Nothing was done. See `cctether help`.\n' });
+  assert.equal(u.run('stop', 'now').code, 2);
+  assert.match(u.run('rotat', 'help').err, /^Unknown command: rotat\n/);
+  assert.ok(u.key === key, 'the key is the same');
+  assert.equal(service.exitCode, null, 'the service still runs');
+});
+
 test('a settings file that isn’t JSON: said without quoting it, for the key may be in what it quotes', async (t) => {
   const u = await user(t);
   u.run('init');

@@ -120,6 +120,16 @@ export async function main(argv) {
     err('--takeover only goes with `cctether daemon`.');
     return 2;
   }
+  // `cctether rotate help` asks for help, too: a word that means nothing here doesn't go unnoticed.
+  // (Not for `mcp`: a program starts that one, and nobody would read this.)
+  if (rest.length > 1 && ['setup', 'check', 'init', 'pair', 'status', 'rotate', 'daemon', 'stop'].includes(cmd)) {
+    if (rest[1] === 'help') {
+      out(HELP);
+      return 0;
+    }
+    err(`\`cctether ${cmd}\` doesn’t take "${rest[1]}". Nothing was done. See \`cctether help\`.`);
+    return 2;
+  }
   // Claude Code sets CLAUDECODE=1 for the commands it runs (also for `! command` lines): anything
   // printed there ends up in the conversation, so the connection code must not be printed.
   const insideClaude = !!process.env.CLAUDECODE;
