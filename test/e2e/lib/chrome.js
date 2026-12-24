@@ -88,7 +88,8 @@ export async function launchChrome({ extensions = [], headless = true, args = []
   const close = async () => {
     cdp.close();
     kill(me);
-    while (alive(me)) await sleep(20);
+    // (Not for ever: where nobody collects ended processes, as in a plain container, the group stays.)
+    for (const end = Date.now() + 5000; alive(me) && Date.now() < end;) await sleep(20);
     removeProfile(me);
     running.delete(me);
   };
