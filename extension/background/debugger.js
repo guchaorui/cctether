@@ -38,7 +38,7 @@ const sessions = new Map();
 const attaching = new Map();
 /** Tabs that are being detached from (that can take a moment, see detach): attaching waits for it. */
 const releasing = new Map();
-/** Tabs let go of in the middle of a picture: Chrome may have left them at a wrong size. */
+/** Tabs let go of in the middle of a picture and not put right since: Chrome may have left them at a wrong size. */
 const unsettled = new Set();
 /** Counts the times every tab was let go of (detachAll): an attach that began before ends too. */
 let epoch = 0;
@@ -283,7 +283,8 @@ class TabSession {
     });
     if (method === 'Page.captureScreenshot') {
       const over = () => { if (this.picture === answered) this.picture = null; };
-      const answered = this.picture = p.then(over, over);
+      // (Cut off by the end of the debugging, also when Chrome or the user ended it: see dropSession.)
+      const answered = this.picture = p.then(over, (e) => { if (!e.detached) over(); });
     }
     // The session can end some time before Chrome detaches (detach): what waits here ends with it.
     let off;
@@ -1020,6 +1021,7 @@ function dropSession(tabId, reason) {
   const s = sessions.get(tabId);
   if (!s) return false;
   sessions.delete(tabId);
+  if (s.picture || s.unsettled) unsettled.add(tabId);
   const parts = s.closed ? null : sessionEmulation(s);
   if (parts) {
     // By part: what this session had replaces that part; a part it didn't have stays pending.
@@ -1041,7 +1043,6 @@ export async function detach(tabId, reason) {
   if (!dropSession(tabId, reason)) return;
   const gone = (async () => {
     if (s.picture) await Promise.race([s.picture, sleep(PICTURE_REST_MS)]);
-    if (s.picture) unsettled.add(tabId);
     try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
   })();
   releasing.set(tabId, gone);
@@ -1227,6 +1228,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   loadingAt.delete(tabId);
   dropSession(tabId, 'tab_closed');
+  unsettled.delete(tabId);
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
   emulationsReady().then(() => {
