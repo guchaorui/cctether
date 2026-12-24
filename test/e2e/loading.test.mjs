@@ -40,7 +40,7 @@ const PAGES = {
   '/hang': html('Hang', '<p>hang text</p><img src="/never">'),
   '/hanglate': html('Hang late', '<p>hang text</p><img src="/never"><script>setTimeout(() => document.body.append("late text"), 700)</script>'),
   // Shows the text at once, then builds itself anew without it.
-  '/flash': html('Flash', '<p id="p">early text</p><img src="/never"><script>setTimeout(() => p.remove(), 250)</script>'),
+  '/flash': html('Flash', '<p id="p">early text</p><img src="/never"><script>setTimeout(() => p.remove(), 450)</script>'),
   '/meta': html('Meta', '<meta http-equiv="refresh" content="0;url=/plain?meta"><p>meta page</p>'),
   '/metalate': html('Meta late', '<meta http-equiv="refresh" content="0;url=/late?ms=400"><p>meta page</p>'),
   '/js': html('Js', '<script>location.replace("/plain?js")</script><p>js page</p>'),
