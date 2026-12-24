@@ -579,6 +579,15 @@ test('evaluate after cctether attached to a page that was too busy to say anythi
   assert.match(await ok('evaluate', { tab, expression: 'document.title' }), /"Plain"/);
 });
 
+test('evaluate in a tab that Chrome has put to sleep: its page has to come back first', async () => {
+  await newTab('/other', { active: true });
+  const tab = await ui.evaluate(`chrome.tabs.discard(${await newTab('/plain')}).then((t) => t.id)`);
+  assert.match(await fails('evaluate', { tab, expression: MARK }, 'navigated'), /^Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now\. Wait for something on the page \(wait_for\)/);
+  await ok('wait_for', { tab, text: 'plain page' });
+  assert.equal(await read(tab, 'name'), '');
+  assert.match(await ok('evaluate', { tab, expression: MARK }), /"marked"/);
+});
+
 test('evaluate while the tab waits for another page', async () => {
   const tab = await newTab('/plain?old');
   await ok('find', { tab, text: 'plain page' });

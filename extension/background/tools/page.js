@@ -1076,6 +1076,9 @@ const CONTEXT_MS = 1000;
  */
 async function scriptContext({ tab, s, startedAt }, world) {
   const gen = s.docGen;
+  if (tab.discarded && s.attachedAt >= startedAt) {
+    throw new ToolError('navigated', 'Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now. Wait for something on the page (wait_for), then run the script again.');
+  }
   if (s.docSince >= startedAt) throw await documentGone(tab.id);
   // Nobody was watching the tab until cctether attached to it: go by what Chrome tells of any tab.
   if (s.attachedAt >= startedAt) {
