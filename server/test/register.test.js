@@ -82,7 +82,15 @@ test('the node and the cctether of one folder: nvm, fnm, Volta, a tarball, /usr/
       l.npmInstall('share/node');
       l.link('.local/bin/node', '../../share/node/bin/node');
       l.link('.local/bin/cctether', '../../share/node/bin/cctether');
-      return { on: { node, path: ['.local/bin'], prefix: 'share/node' }, dir: 'share/node/bin' };
+      return { on: { node, path: ['.local/bin'], prefix: 'share/node' }, dir: '.local/bin' };
+    },
+    'a tarball, and an older node with a link on the PATH'(l) {
+      const node = l.node('share/node-v24/bin/node');
+      l.npmInstall('share/node-v24');
+      l.node('share/node-v22/bin/node', 'v22.0.0');
+      l.link('.local/bin/node', '../../share/node-v22/bin/node');
+      l.link('.local/bin/cctether', '../../share/node-v24/bin/cctether');
+      return { on: { node, path: ['.local/bin'], prefix: 'share/node-v24' }, dir: 'share/node-v24/bin' };
     },
     '/usr/bin'(l) {
       const node = l.node('usr/bin/node');
@@ -115,7 +123,7 @@ test('the node and the cctether of one folder: nvm, fnm, Volta, a tarball, /usr/
     assert.deepEqual(cmd, [l.at(`${dir}/node`), l.at(`${dir}/cctether`), 'mcp'], name);
     assert.equal(self.kind, 'installed', name);
     assert.equal(self.binPath, l.at(`${dir}/cctether`), name);
-    if (dirname(on.node) === l.at(dir)) assert.deepEqual(asked, [], `${name}: npm isn’t asked for nothing`);
+    if (dirname(on.node) === l.at(dir) || dir === '.local/bin') assert.deepEqual(asked, [], `${name}: npm isn’t asked for nothing`);
     if (runs) {
       const r = bare([...cmd.slice(0, -1), 'version']);
       assert.equal(r.stdout, `${VERSION}\n`, `${name}: starts without the PATH of a shell (${r.stderr})`);

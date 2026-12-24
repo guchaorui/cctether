@@ -48,6 +48,7 @@ By the service, on the computer where it runs, in its configuration folder (`~/.
 
 - `config.json`: the key, the port, the address your browser connects to, and any extension IDs you added.
 - `daemon.log` (and the one before it, `daemon.log.1`): when the service started and stopped, which connections were made or refused (the network address; also the site, if a web page tried to connect), the version of the browser and the extension, and the names of tools that failed in an unexpected way. It holds no page content, none of the pages you visit, and no keys. When the service runs in the background under systemd, these lines go to the system's journal instead.
+- `claude-code-entry.json`: only if `cctether setup` could neither replace cctether's entry in Claude Code's settings nor put the old one back. It holds that old entry, so that you can restore it.
 - `scripts/` and `uploads/`: the files that you or your agent put there for `evaluate` and `upload_file`. The service only reads them; they stay until you delete them.
 
 Page content, screenshots and other results only pass through the service on their way to your agent; it does not write them to disk. If you agree to it, `cctether setup` also writes the background service's unit file (`~/.config/systemd/user/cctether.service`), adds cctether to Claude Code's MCP servers, and puts a note about it in `~/.claude/CLAUDE.md`. Removing the npm package leaves all of these files; [Uninstall](README.md#uninstall) in the README says what to delete.

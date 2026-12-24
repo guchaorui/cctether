@@ -125,17 +125,22 @@ function usableNode(node, nodePath, runFn) {
  * (SPEC §8.1 step 5). `cctether` alone begins with `#!/usr/bin/env node`, and a Claude Code started
  * from a desktop icon or by a system service doesn't have the PATH of a shell with nvm or fnm.
  * Which folder, the first that has both, with a cctether that is this copy:
- *   1. the one of the Node that runs now: nvm, fnm, a tarball, /usr/bin, Volta through npx
- *   2. npm's global one: Homebrew, whose Node really is in a folder that goes with the next update
- *   3. the one of the `cctether` on PATH
+ *   1. the one of the `cctether` on PATH, if its node is the one that runs now. Links there are made
+ *      to last (~/.local/bin, Homebrew), and the folder they lead to may go with the next Node.
+ *   2. the one of the Node that runs now: nvm, fnm, a tarball, /usr/bin, Volta through npx
+ *   3. npm's global one
+ *   4. the one of the `cctether` on PATH, with another node
  * @param {() => string|null} prefix  npm's global prefix; asked only if it is needed
  * @returns {{ node: string, cctether: string } | null}
  */
 export function findPair({ cliPath, env = process.env, runFn = run, nodePath = process.execPath, prefix = () => npmGlobalPrefix(runFn) }) {
+  const found = findOnPath('cctether', env, { skipNpx: true });
+  const onPath = found && dirname(found);
   const folders = [
+    () => onPath && sameFile(join(onPath, 'node'), nodePath) && onPath,
     () => dirname(nodePath),
     () => { const p = prefix(); return p && join(p, 'bin'); },
-    () => { const p = findOnPath('cctether', env, { skipNpx: true }); return p && dirname(p); },
+    () => onPath,
   ];
   for (const folder of folders) {
     const dir = folder();

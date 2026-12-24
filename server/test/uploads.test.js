@@ -165,7 +165,7 @@ test('uploads: uid_map and the overflow id tell which owners this process can se
   assert.equal(ownerKind(0, 1000, noOverflow), 'other');
 });
 
-test('uploads: in a sandbox, unknown owners are trusted only above this user\'s home', async (t) => {
+test('uploads: in a sandbox, unknown owners are trusted only above this user\'s home', { skip: process.platform !== 'linux' && 'only Linux has such sandboxes' }, async (t) => {
   // Simulate the sandbox without one: whatever owner / shows (root, or the overflow id when these
   // tests run in a namespace themselves) is "the overflow id" of a namespace that doesn't map root.
   const rootOwner = statSync('/').uid;
