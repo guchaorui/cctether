@@ -125,8 +125,9 @@ export async function openTab(args, ctx) {
     if (muted && mutedBy(t0.mutedInfo) === undefined) throw notLoaded(id, url, 'its mute was undone (by an extension) before the page loaded', 'internal');
     await chrome.tabs.update(id, { url });
   }
-  const waitMs = Math.max(0, Math.min(30000, deadline - Date.now()));
-  const loaded = await waitTabComplete(id, waitMs, () => paused() || s?.endReason === 'left_group');
+  const from = Date.now();
+  const loaded = await waitTabComplete(id, Math.max(0, Math.min(30000, deadline - from)), () => paused() || s?.endReason === 'left_group');
+  const waited = Math.round((Date.now() - from) / 1000); // (shorter if the tab left the group, also if it is back)
   const t = await tabSummary(id);
   let end = null;
   if (paused()) end = ['paused', 'the user paused cctether'];
@@ -145,7 +146,7 @@ export async function openTab(args, ctx) {
   // A call that started later may have chosen another tab meanwhile.
   const current = (await currentTab(sessionId)) === id;
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `${loaded ? '' : `. It is still loading after ${Math.round(waitMs / 1000)} s; use wait_for or read_page later`}. `
+    + `${loaded ? '' : `. It is still loading after ${waited} s; use wait_for or read_page later`}. `
     + (current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
 }

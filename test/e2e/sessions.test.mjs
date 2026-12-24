@@ -600,6 +600,17 @@ test('an old call does nothing in the session of a new one, and a pause also sto
   assert.equal(o.code, 'paused');
   assert.match(o.text, /^Opened tab \d+ and began to load .*\/never in it, but then the user paused cctether\./);
   await setPaused(false);
+  // Taken out of the group and put back (before cctether has looked): it doesn't say that it waited
+  // its full time.
+  const again = call('open_tab', { url: `${base}/never` }, 'session-new-one');
+  const opened = await until(() => ui.evaluate(`chrome.tabs.query({}).then((ts) => ts.find((t) => t.pendingUrl === ${js(`${base}/never`)} && t.id !== ${Number(o.text.match(/\d+/)[0])})?.id)`), 'the page to be asked for');
+  await sw.evaluate(`self.realGet = chrome.tabs.get;
+    self.back = new Promise((r) => { self.isBack = r; });
+    chrome.tabs.get = async (id) => { if (!self.cctether.existingSession(id)) await self.back; return self.realGet(id); }; true`);
+  await leaveGroup(opened);
+  await share(opened);
+  await sw.evaluate('self.isBack(), chrome.tabs.get = self.realGet, true');
+  assert.match((await again).text, /^Opened tab \d+ in the background .* It is still loading after \d s; use wait_for or read_page later\. It is now the current tab\.$/);
 });
 
 // ---- dialogs -------------------------------------------------------------------------------------
