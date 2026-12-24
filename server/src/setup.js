@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, constants as fsc } from 'node:fs';
 import { open, statfs } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -446,7 +446,11 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
     return { ok: false, managed: false };
   }
   // Then what is in the unit itself doesn't count, and a restart would be one of the service for the other settings.
-  const elsewhere = sys.editElsewhere(c.dir, env);
+  let elsewhere;
+  try { elsewhere = sys.editElsewhere(c.dir, env); } catch (e) {
+    out.line(t('service.unread', { path: e.path, detail: e.message }));
+    return { ok: false, managed: false };
+  }
   if (elsewhere) {
     out.line(t('service.edited', { path: elsewhere, current: c.dir }));
     return { ok: false, managed: false };
@@ -522,19 +526,20 @@ async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, cust
     out.line(t('claude.same'));
     return true;
   }
-  const old = shownEntry(current, !!env.CLAUDECODE);
   // The files of an entry that setup itself made, and nobody changed since.
   const own = sys.setupsOwn(current.raw, wantEnv);
+  const old = shownEntry(current, own, !!env.CLAUDECODE);
   const gone = sys.checkCommand([current.command ?? null, ...current.args], { cliPath: self.cliPath, version: null })?.gone;
+  const goneName = gone && shownFile(gone, current, own, !!env.CLAUDECODE);
   // The same cctether, only without its node: what setup registered before 0.11.0.
   const oldForm = own && !own.node && self.pair && sys.sameFile(own.cctether, self.cliPath);
   if (!oldForm && !(yes && own && gone)) {
     // Someone set this up differently on purpose, maybe: --yes doesn't replace it.
     if (yes) {
-      out.line(gone ? t('claude.keptGone', { old, path: gone }) : t('claude.keptYes', { old, new: shellJoin(cmd) }));
+      out.line(gone ? t('claude.keptGone', { old, path: goneName }) : t('claude.keptYes', { old, new: shellJoin(cmd) }));
       return !gone;
     }
-    if (gone) out.line(t('claude.isGone', { path: gone }));
+    if (gone) out.line(t('claude.isGone', { path: goneName }));
     if (!(await yn(t('claude.replace', { old, new: shellJoin(cmd) }), true))) {
       out.line(t('claude.kept'));
       return true;
@@ -557,15 +562,19 @@ const firstLine = (r) => (r.stderr || r.stdout || r.error?.message || '').trim()
 /**
  * A registration as setup shows it. An address or arguments that aren't setup's own can hold a password or a
  * token: what can be one in an address is left out, and what Claude Code would see (inClaude) is only what it starts.
+ * @param {object | null} own  its files, if it is setup's own (setupsOwn)
  */
-function shownEntry({ command, args, env, raw }, inClaude) {
+function shownEntry({ command, args, raw }, own, inClaude) {
   if (command === undefined) {
     let url;
     try { url = new URL(raw.url); } catch { return '?'; }
     return `${url.protocol}//${url.host}${inClaude ? (url.pathname === '/' ? '/' : '/…') : `${url.pathname}${url.search || url.hash ? '?…' : ''}`}`;
   }
-  return inClaude && args.length && !sys.setupsOwn(raw, env) ? `${shellJoin([command])} …` : shellJoin([command, ...args]);
+  return inClaude && args.length && !own ? `${shellJoin([command])} …` : shellJoin([command, ...args]);
 }
+
+/** A file that a registration names, as setup and check show it by the same rule. */
+const shownFile = (path, { command }, own, inClaude) => (inClaude && !own && path !== command ? `…/${basename(path)}` : path);
 
 /** Write the old registration to a file of its own in `dir` (it can hold a token) and return its path. */
 function setAside(old, dir) {
@@ -742,8 +751,9 @@ async function portTaken(P, port) {
  */
 async function step4MayHelp({ P, env, runFn, opts }) {
   let unit;
-  try { unit = readText(sys.unitFile(env)); } catch { return false; }
-  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir)) || sys.editElsewhere(P.dir, env)) return false;
+  let elsewhere;
+  try { [unit, elsewhere] = [readText(sys.unitFile(env)), sys.editElsewhere(P.dir, env)]; } catch { return false; }
+  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir)) || elsewhere) return false;
   if (!sys.serviceActive(runFn)) return false;
   return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
 }
@@ -791,8 +801,10 @@ function claudeTrouble(t, { dir, env, cliPath, version, how }) {
   if (!reg || resolve(String(reg.env.CCTETHER_HOME || configDir({ ...env, CCTETHER_HOME: '' }))) !== resolve(dir)) return null;
   const r = sys.checkCommand([reg.command ?? null, ...reg.args], { cliPath, version, env });
   if (!r) return null;
+  const own = sys.setupsOwn(reg.raw, reg.env.CCTETHER_HOME ? { CCTETHER_HOME: reg.env.CCTETHER_HOME } : {});
+  const path = shownFile(r.gone ?? r.other, reg, own, !!env.CLAUDECODE);
   return {
-    text: r.gone ? t('check.claude.gone', { path: r.gone, how }) : t('check.claude.other', { path: r.other, other: r.version, version, how }),
+    text: r.gone ? t('check.claude.gone', { path, how }) : t('check.claude.other', { path, other: r.version, version, how }),
     gone: !!r.gone,
   };
 }

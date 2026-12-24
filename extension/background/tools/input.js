@@ -4,7 +4,7 @@
 import { ToolError, tooLateError } from './errors.js';
 import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { isShared } from '../tabs.js';
-import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedError } from '../debugger.js';
+import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, crashedError } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac, chromiumMajor } from './browser.js';
 import { bringIn, pageZoom, shotPoint, whilePainting } from './page.js';
 
@@ -149,7 +149,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
   let st;
   let to;
   for (let hops = 0; ; hops++) {
-    if (started) loading = !(await w.until(arrived, end - Date.now())) && !w.st.crashed;
+    if (started) loading = !(await w.until(arrived, end - Date.now())) && !crashedNow(w.st);
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
     ({ t, st, to } = await arrivedSummary(s, w, tabId));
@@ -157,7 +157,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       started = await w.until(begun, 300);
       if (started) continue;
     }
-    if (!started || loading || arrived(st) || s.closed || s.dialog || st.crashed) break;
+    if (!started || loading || arrived(st) || s.closed || s.dialog || crashedNow(st)) break;
     if (hops === HOPS_MAX) { loading = true; break; }
   }
   if (st.committed) s.resetWorld();
@@ -200,7 +200,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       notes.push(`Its title is still the one from before, so the ${MAY_CHANGE}`);
     }
   } else if (s.closed && st.requested && !loading) notes.push(`No new page came: ${OTHER_PROGRAM}`);
-  if (st.crashed && !st.pending) notes.push(crashedError(tabId).message);
+  if (crashedNow(st)) notes.push(crashedError(tabId).message);
   for (const { tab: nt, asked, shared: usable } of opened) {
     if (usable) {
       notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
@@ -1336,7 +1336,9 @@ async function pickCustom(ctx, t, value) {
     const m = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
     if (m.dialog) return { content: [text(`Moved the mouse onto ${t.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     const now = await lastLook(ctx, 'pointNow', { ref: p.ref, doc: p.doc });
-    if (now.covered && !now.own) throw new ToolError('no_element', `Did not open ${t.desc}: ${now.covered} came on top of it when the mouse went over it. Take a screenshot and check before trying again.`);
+    // (In the dropdown there can be a control that opens it: that one was there before.)
+    const came = now.covered && !now.own ? now.covered : now.to && now.to.id !== p.to?.id ? now.to.desc : null;
+    if (came) throw new ToolError('no_element', `Did not open ${t.desc}: ${came} came on top of it when the mouse went over it. Take a screenshot and check before trying again.`);
     const r = await s.input(deadline, clickEvents(now.x, now.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };
     opened = true;

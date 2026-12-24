@@ -7,7 +7,7 @@ import {
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
-  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay, comingsOf,
+  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf,
 } from '../debugger.js';
 
 /** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
@@ -24,6 +24,9 @@ export async function tabSummary(tabId, tab = undefined) {
   const t = tab === undefined ? await chrome.tabs.get(tabId).catch(() => null) : tab;
   return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '', shared: false };
 }
+
+/** The page's process has ended. (A page that Chrome has put to sleep has none either, but attaching to it loads it.) */
+export const noPage = (tab) => tab.status === 'unloaded' && !tab.discarded;
 
 const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
 
@@ -242,7 +245,7 @@ export async function openTab(args, ctx) {
       ({ t, st, to } = await arrivedSummary(s, w, id));
       if (!st.committed) t.url = to; // rather than the blank page's
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
-      if (!loaded || s.closed || s.dialog || st.crashed || arrived(st)) break;
+      if (!loaded || s.closed || s.dialog || crashedNow(st) || arrived(st)) break;
       if (hops === 5) { loaded = false; break; }
     }
   } finally {
@@ -276,7 +279,7 @@ export async function openTab(args, ctx) {
 function loadNote(st, loaded, waited, url, dialog) {
   if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
   if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
-  if (st?.crashed) return 'But the page crashed while it was loading. Load it again with navigate (action: "reload"). ';
+  if (st && crashedNow(st)) return 'But the page crashed while it was loading. Load it again with navigate (action: "reload"). ';
   if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
   if (loaded && st && !st.committed && url === 'about:blank') return `But no page came: ${OTHER_PROGRAM} `;
   const notes = [];

@@ -214,6 +214,9 @@ const CALLED_OFF_MS = 500;
  */
 export const arrived = (st) => !st.pending && (st.loaded || st.stopped || (st.sameDoc && (st.interactive || !st.committed)));
 
+/** Whether the page has crashed for good: one that is on its way would still come. (st: see navWatch.) */
+export const crashedNow = (st) => st.crashed && !st.pending;
+
 /** Whether a further page is on its way to a tab. (An address that led nowhere can stay there as pending.) */
 export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
 
@@ -473,9 +476,13 @@ class TabSession {
       for (const event of events) {
         const [method, params] = event;
         // Did the click before this one lead to another page? Chrome tells of that right before or right after
-        // it has answered the click, but before the page answers anything else.
+        // it has answered the click, but before the page answers anything else. (No answer: then it isn't known.)
         if (params.type === 'mousePressed' && params.clickCount > 1 && !together && !left && !this.dialog && !unanswered) {
-          await this.raceDialog(Promise.race([this.send('Runtime.getIsolateId', {}, { timeoutMs: 1000 }).catch(() => {}), gone]));
+          const said = this.send('Runtime.getIsolateId', {}, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
+            if (!e.noAnswer) throw e;
+            if (!this.dialog) unanswered ??= e;
+          });
+          await this.raceDialog(Promise.race([said, gone]));
         }
         // send() would wait for that check too, but after what is looked at here.
         while (!together && !this.closed) {
@@ -787,7 +794,7 @@ class TabSession {
       look();
     });
     const until = (pred, ms) => new Promise((resolve) => {
-      const over = () => pred(st) || this.closed || this.dialog || (st.crashed && !st.pending);
+      const over = () => pred(st) || this.closed || this.dialog || crashedNow(st);
       if (over()) { resolve(!!pred(st)); return; }
       const time = setTimeout(() => { notify = null; resolve(false); }, Math.max(0, ms));
       notify = () => {

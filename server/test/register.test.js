@@ -512,6 +512,18 @@ test('an entry that isn’t setup’s is shown without what may be a password, a
   const hidden = await out(args, true);
   assert.ok(hidden.includes(`    ${process.execPath} …\n`), hidden);
   assert.doesNotMatch(hidden, /arg-token/);
+  // Nor is it named as the file that is gone.
+  const gone = { type: 'stdio', command: process.execPath, args: ['/x/path-token/cctether.js', 'mcp'], env: { ...w.own, CUSTOM: '1' } };
+  assert.match(await out(gone, false), /that one can’t start: \/x\/path-token\/cctether\.js doesn’t exist/);
+  const said = await out(gone, true);
+  assert.match(said, /that one can’t start: …\/cctether\.js doesn’t exist/);
+  assert.doesNotMatch(said, /path-token/);
+  const checked = await w.sb.check();
+  assert.match(checked.out, /Claude Code can’t start cctether: …\/cctether\.js doesn’t exist/);
+  assert.doesNotMatch(checked.out, /path-token/);
+  // The files of one that setup itself made are named.
+  w.set({ ...gone, env: { ...w.own } });
+  assert.match((await w.sb.check()).out, /Claude Code can’t start cctether: \/x\/path-token\/cctether\.js doesn’t exist/);
   delete w.sb.env.CLAUDECODE;
 });
 
@@ -666,7 +678,9 @@ test('a service that uses other settings by a change of the user’s is left alo
   const started = () => sb.calls.filter((c) => / (start|restart|enable) cctether$/.test(c)).length;
   const before = started();
   const old = was.replace(CLI, '/gone/cctether.js'); // setup's own, so that it would write it anew
-  for (const [opts, change] of [[{ yes: true }, 'Environment=CCTETHER_HOME=/other/settings'], [{ yes: true }, 'Environment=CCTETHER_HOME=%t/x'], [{ yes: true }, 'Environment=']]) {
+  for (const [opts, change] of [[{ yes: true }, 'Environment=CCTETHER_HOME=/other/settings'], [{ yes: true }, 'Environment=CCTETHER_HOME=%t/x'], [{ yes: true }, 'Environment='],
+    // (Ways to write it that systemd takes, too.)
+    [{ yes: true }, '  \tEnvironment = CCTETHER_HOME=/other/settings'], [{ yes: true }, '  Environment='], [{ yes: true }, 'Environment= \\\n# where they are\n  CCTETHER_HOME=/other/settings']]) {
     writeFileSync(sb.unitPath, old);
     writeFileSync(join(`${sb.unitPath}.d`, '10-first.conf'), '[Service]\nNice=5\n');
     writeFileSync(edited, `[Service]\n${change}\n`);
@@ -692,10 +706,33 @@ test('a service that uses other settings by a change of the user’s is left alo
   if (process.getuid?.() === 0) return; // root can read everything
   writeFileSync(sb.unitPath, '[Service]\nExecStart=/my/own\n');
   chmodSync(sb.unitPath, 0o200);
+  const after = started();
   const r = await sb.setup({ yes: true, mode: 'ssh' }).finally(() => chmodSync(sb.unitPath, 0o600));
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /✗ There is a \S+cctether\.service, but it can’t be read \(EACCES[^\n]*\)\. setup left it alone\./);
   assert.equal(readFileSync(sb.unitPath, 'utf8'), '[Service]\nExecStart=/my/own\n');
+
+  // Nor is it known what a change says that can't be read, or whether there is one.
+  writeFileSync(sb.unitPath, old);
+  for (const [path, mode] of [[edited, 0o200], [dirname(edited), 0o300]]) {
+    writeFileSync(edited, '[Service]\nEnvironment=CCTETHER_HOME=/other/settings\n');
+    const { mode: normal } = statSync(path);
+    chmodSync(path, mode);
+    const r = await sb.setup({ yes: true, mode: 'ssh' }).finally(() => chmodSync(path, normal));
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes(`✗ There is a ${path}, but it can’t be read (EACCES`), r.out);
+    assert.equal(readFileSync(sb.unitPath, 'utf8'), old);
+    assert.equal(started(), after);
+    // The port, too, is not taken for one that step 4 will put right; and check says nothing of the unit.
+    chmodSync(path, mode);
+    const c = await sb.check().finally(() => chmodSync(path, normal));
+    assert.doesNotMatch(c.out, /background service starts/);
+  }
+  // A link to a file that is gone sets nothing: systemd goes past it as well.
+  rmSync(edited);
+  symlinkSync('/gone/override.conf', edited);
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), was);
 });
 
 test('check knows a unit that names no folder, like the one in deploy/, for the default one', async (t) => {

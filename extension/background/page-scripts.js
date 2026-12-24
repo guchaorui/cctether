@@ -1721,9 +1721,11 @@ export function cctetherPageLib() {
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
     const { hit, box, ...p } = measure(el);
-    return { ...p, own: !!p.covered && !!hit && isPartOf(el, hit), foreign: foreignFrame(hit) };
+    const to = hit && controlAt(hit);
+    return { ...p, own: !!p.covered && !!hit && isPartOf(el, hit), foreign: foreignFrame(hit), to: to && to !== el ? { id: tokenOf(to), desc: labelIn(to) } : null };
   }
 
+  const PRESSED = ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend'].map((e) => `on${e}`);
   /**
    * Does hit, which lies over the dropdown el, belong to it, like the value that Ant Design's shows? It is no
    * control, nor anything else that can be clicked by itself, and in a box with el that is hardly higher than el
@@ -1734,7 +1736,7 @@ export function cctetherPageLib() {
     let box = hit;
     let own = false; // is there something to click by itself on the way to the box?
     for (let i = 0; box && !composedContains(box, el); i++) {
-      own ||= NO_CONTROL.has(kindOf(box));
+      own ||= NO_CONTROL.has(kindOf(box)) || PRESSED.some((a) => box.hasAttribute(a));
       box = i < 5 ? flatParent(box) : null;
     }
     if (own || !box || (getComputedStyle(hit).cursor === 'pointer' && ![box, el].some((x) => getComputedStyle(x).cursor === 'pointer'))) return false;
@@ -2458,9 +2460,8 @@ export function cctetherPageLib() {
    * once the picture is over, or here if that call never comes (the debugger has been let go of).
    */
   let sizeKept = null;
-  let sizeKeptFor = 0;
+  let pictureFor = 0;
   function keepSize(on) {
-    clearTimeout(sizeKeptFor);
     const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
     if (on) {
       const se = document.scrollingElement || document.documentElement;
@@ -2470,7 +2471,8 @@ export function cctetherPageLib() {
       sizeKept ??= new CSSStyleSheet();
       sizeKept.replaceSync(`@media (max-width:8px){html{${least(`${se.scrollWidth}px`, `${se.scrollHeight}px`)}}${body}}`);
       others.push(sizeKept);
-      sizeKeptFor = setTimeout(keepSize, 30_000, false); // (longer than a picture may take: PICTURE_MS)
+      clearTimeout(pictureFor);
+      pictureFor = setTimeout(pictureEnd, 30_000); // (longer than a picture may take: PICTURE_MS)
     }
     document.adoptedStyleSheets = others;
     if (on) noteBars();
@@ -2480,11 +2482,13 @@ export function cctetherPageLib() {
    * There are no scrollbars while Chrome takes such a picture, and those that take up room in a box
    * don't come back by themselves if the box was laid out anew meanwhile (with keepSize every one
    * with position: absolute or fixed is). keepSize notes which boxes have some; barsBack, once the
-   * page has its size again, lays out those anew that have lost one.
+   * page has its size again, lays out those anew that have lost one. If that call never comes,
+   * pictureEnd does it, by the time or with the next session.
    */
   let hadBars = []; // [element, bars (barsOf), scrollLeft, scrollTop]
+  const lostBars = (list) => list.filter(([el, bars]) => el.isConnected && barsOf(el).some((bar, i) => !bar && bars[i]));
   function noteBars() {
-    hadBars = [];
+    hadBars = lostBars(hadBars); // (since a picture before)
     const end = performance.now() + 200;
     for (const el of allInside(document.documentElement)) {
       const bars = barsOf(el);
@@ -2492,12 +2496,17 @@ export function cctetherPageLib() {
       if (performance.now() > end) break;
     }
   }
+  function pictureEnd() {
+    keepSize(false);
+    barsBack();
+  }
   async function barsBack() {
+    clearTimeout(pictureFor);
     let lost = hadBars;
     hadBars = [];
     // Chrome says that the picture is over a moment before it shows scrollbars again.
     for (let tries = 0; tries < 20; tries++) {
-      lost = lost.filter(([el, bars]) => el.isConnected && barsOf(el).some((bar, i) => !bar && bars[i]));
+      lost = lostBars(lost);
       if (!lost.length) return;
       if (tries) await new Promise((r) => { setTimeout(r, 25); });
       for (const [el, , left, top] of lost) {
@@ -4448,7 +4457,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
@@ -4484,7 +4493,10 @@ export const LIB_CALL = `function (name, args, isNew) {
     lib = (${cctetherPageLib.toString()})();
     Object.defineProperty(globalThis, '__cctether', { value: lib, enumerable: false });
   }
-  if (isNew) lib.scrollerRestore();
+  if (isNew) { // what was under way when the debugger was let go of
+    lib.scrollerRestore();
+    lib.pictureEnd();
+  }
   return lib[name](...args);
 }`;
 

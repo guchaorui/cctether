@@ -427,24 +427,34 @@ function unitWords(line, env, { exec = false } = {}) {
   });
 }
 
+/** Each value that a unit's text gives to `name`, read as systemd does: lines can be indented and go on after a `\`, with comments in between. */
+function unitValues(text, name) {
+  const lines = text.replace(/\r\n?/g, '\n').replace(/^[ \t]*[#;].*\n?/gm, '').replace(/\\\n/g, ' ').split('\n');
+  return lines.map((l) => l.match(/^\s*(\w+)\s*=\s*(.*)$/)).filter((m) => m?.[1] === name).map((m) => m[2]);
+}
+
 /** The words of a unit's ExecStart; the last one counts. */
 export function unitCommand(text, env = process.env) {
-  const lines = text.replace(/\\\n/g, ' ').match(/^ExecStart[ \t]*=.*$/gm);
-  return lines ? unitWords(lines.at(-1).replace(/^ExecStart[ \t]*=[ \t]*[-@:+!|]*/, ''), env, { exec: true }) : [];
+  const last = unitValues(text, 'ExecStart').at(-1) ?? '';
+  return unitWords(last.replace(/^[-@:+!|]*/, ''), env, { exec: true });
 }
 
 /**
  * The changes made to the unit with `systemctl --user edit`: files next to it that systemd reads after it, by
- * name. What they set counts more, and an empty value takes back what came before.
+ * name. What they set counts more, and an empty value takes back what came before. Throws if there is
+ * something that can't be read: then it isn't known what the service uses.
  * @returns {{ path: string, text: string }[]}
  */
 function unitEdits(env) {
   const folder = `${unitFile(env)}.d`;
-  let names;
-  try { names = readdirSync(folder).filter((f) => f.endsWith('.conf')).sort(); } catch { return []; }
-  return names.map((f) => join(folder, f)).flatMap((path) => {
-    try { return [{ path, text: readFileSync(path, 'utf8') }]; } catch { return []; }
-  });
+  const unless = (codes, read) => {
+    try { return read(); } catch (e) {
+      if (codes.includes(e.code)) return [];
+      throw e;
+    }
+  };
+  const names = unless(['ENOENT', 'ENOTDIR'], () => readdirSync(folder)).filter((f) => f.endsWith('.conf')).sort();
+  return names.map((f) => join(folder, f)).flatMap((path) => unless(['ENOENT', 'EISDIR'], () => [{ path, text: readFileSync(path, 'utf8') }]));
 }
 
 /** The unit file with those changes, for unitServes and unitConfigDir. Throws if there is none, or it can't be read. */
@@ -452,7 +462,7 @@ export function unitText(env = process.env) {
   return [readFileSync(unitFile(env), 'utf8'), ...unitEdits(env).map((e) => e.text)].join('\n');
 }
 
-/** The file with such a change by which the service would use other settings than those in `dir`, whatever the unit itself says; or null. */
+/** The file with such a change by which the service would use other settings than those in `dir`, whatever the unit itself says; or null. Throws as unitEdits does. */
 export function editElsewhere(dir, env = process.env) {
   const edits = unitEdits(env);
   if (!edits.length) return null;
@@ -463,17 +473,18 @@ export function editElsewhere(dir, env = process.env) {
 }
 
 /**
- * The service unit that uses the settings in `dir`, or null.
+ * The service unit that uses the settings in `dir`, or null (also if that can't be read).
  * @returns {{ path: string, ours: boolean, command: (string|null)[] } | null}  path: the file with its
  *   command; ours: that is written by setup
  */
 export function readUnit(dir, env = process.env) {
   const path = unitFile(env);
   let text;
-  try { text = readFileSync(path, 'utf8'); } catch { return null; }
-  if (!unitServes(unitText(env), dir, env)) return null;
+  let edits;
+  try { [text, edits] = [readFileSync(path, 'utf8'), unitEdits(env)]; } catch { return null; }
+  if (!unitServes([text, ...edits.map((e) => e.text)].join('\n'), dir, env)) return null;
   const unit = { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
-  for (const edit of unitEdits(env)) { // (the last ExecStart counts)
+  for (const edit of edits) { // (the last ExecStart counts)
     const command = unitCommand(edit.text, env);
     if (command.length) Object.assign(unit, { path: edit.path, ours: false, command });
   }
@@ -484,7 +495,7 @@ export function readUnit(dir, env = process.env) {
 export function unitConfigDir(text, env = process.env) {
   const name = 'CCTETHER_HOME=';
   // (A line that sets nothing takes back all before it.)
-  const set = [...text.replace(/\\\n/g, ' ').matchAll(/^Environment[ \t]*=(.*)$/gm)].map(([, line]) => unitWords(line, env))
+  const set = unitValues(text, 'Environment').map((line) => unitWords(line, env))
     .reduce((all, words) => (words.length ? [...all, ...words] : []), []);
   return set.findLast((w) => w?.startsWith(name))?.slice(name.length) || null; // (set to nothing is as not set)
 }

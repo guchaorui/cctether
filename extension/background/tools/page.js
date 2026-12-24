@@ -8,11 +8,11 @@ import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
-  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, crashedNow, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, arrivedSummary, lastKnown, waitTabComplete, lostTab, stillAllowed } from './browser.js';
+import { tabSummary, arrivedSummary, lastKnown, noPage, waitTabComplete, lostTab, stillAllowed } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -193,7 +193,7 @@ export async function navigate(ctx, args) {
       ({ t, st, to } = await arrivedSummary(s, w, tab.id));
       if (!t.shared || s.taken) throw takenAway(s);
       if (wait?.met && (wait.doc !== st.commits || st.pending)) wait = { met: false, looked: false }; // in a page that is being left
-      if (wait?.met || s.dialog || st.crashed || arrived(st) || !left()) break;
+      if (wait?.met || s.dialog || crashedNow(st) || arrived(st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
       // refresh of 0 s), and that one is meant. But not for ever.
       endless = hops >= HOPS_MAX;
@@ -208,7 +208,7 @@ export async function navigate(ctx, args) {
         : `${dialogError(tab.id, s.dialog).message} The navigation waits for it.`;
       return { content: [text(msg)], tab: t };
     }
-    if (st.crashed && !st.pending) throw crashedError(tab.id); // (not the page before: s.crashed)
+    if (crashedNow(st)) throw crashedError(tab.id); // (not the page before: s.crashed)
     if (st.error) throw notLoaded(t.url, st.error, st.status);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
     if (!args.wait_for) {
@@ -1472,8 +1472,7 @@ async function scriptContext({ tab, s, startedAt }, world) {
   // Go by what Chrome tells of any tab then.
   const now = unwatched ? await chrome.tabs.get(tab.id).catch(() => null) : tab;
   if (s.docGen !== gen || now?.url !== tab.url || (unwatched && cameToPageAt(tab.id) >= startedAt)) throw await documentGone(s);
-  // It crashed before cctether came to the tab. (Not the error itself: that would add that something may have run.)
-  if (!main && now?.status === 'unloaded' && !now.discarded) throw new ToolError('no_tab', crashedError(tab.id).message);
+  if (!main && now && noPage(now)) throw Object.assign(crashedError(tab.id), { notRun: true }); // before cctether came to the tab
   if (!main && now && underWay(now)) {
     const { url } = await tabSummary(tab.id, now);
     throw new ToolError('timeout', `Nothing was run: the tab is waiting for another page (${q(url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered. Use wait_for to wait for the new page first.`);
@@ -1735,6 +1734,10 @@ async function poll(s, c, deadline, now) {
       return now.met = true;
     }
     if (r) now.first = false;
+    else if (!now.looked && !s.mainFrameId) { // did it crash before cctether came to the tab?
+      const t = await chrome.tabs.get(s.tabId).catch(() => null);
+      if (t && noPage(t)) throw crashedError(s.tabId);
+    }
     if (Date.now() >= deadline) return true;
     // Often at first, then once a second for long waits.
     await s.sleep(Math.min(Date.now() - now.started < 10000 ? LOOK_MS : 1000, Math.max(0, deadline - Date.now())));

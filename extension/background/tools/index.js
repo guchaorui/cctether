@@ -14,7 +14,7 @@ import {
   resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
 } from '../tabs.js';
 import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach } from '../debugger.js';
-import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
+import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, noPage, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
 } from './page.js';
@@ -261,13 +261,11 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   if (!e?.detached && !e?.noAnswer && !e?.crashed) return e;
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
-  const now = e.detached ? null : await chrome.tabs.get(tab.id).catch(() => null);
-  if (e.noAnswer && now && noPage(now)) { // before cctether came to the tab
-    e = crashedError(tab.id);
-    if (s && !s.mainFrameId) s.deaf = true;
-  }
+  const now = e.detached || e.crashed ? null : await chrome.tabs.get(tab.id).catch(() => null);
+  if (e.noAnswer && now && noPage(now)) e = crashedError(tab.id); // before cctether came to the tab
+  if (e.crashed && s && !s.mainFrameId) s.deaf = true;
   if (e.crashed) {
-    if (began && !again) e.message += ' What was running may already have taken effect.';
+    if (began && !again && !e.notRun) e.message += ' What was running may already have taken effect.';
     return e;
   }
   if (e.noAnswer) {
@@ -286,7 +284,7 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   if (paused()) return pausedError(`The user paused cctether while this call was running, which stopped it.${maybe}`);
   const there = await chrome.tabs.get(tab.id).then(() => true, () => false); // onRemoved may still be on its way
   // (A wait may have gone on in a new session.)
-  switch (!there ? 'tab_closed' : cameBackSince(tab.id, since) ? 'left_group' : e.detached.endReason ?? s?.endReason) {
+  switch (!there ? 'tab_closed' : cameBackSince(tab.id, since) || !tab.shared ? 'left_group' : e.detached.endReason ?? s?.endReason) {
     case 'left_group': // by now it may be back
       return new ToolError('not_shared', `The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.shared ? 'It is shared again now.' : 'To use the tab again, ask the user to share it.'}`);
     case 'tab_closed':
@@ -295,9 +293,6 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
       return new ToolError('no_tab', `cctether lost its connection to tab ${tab.id}: it crashed, or went to a page extensions can't control.${maybe} Call list_tabs to see it.`);
   }
 }
-
-/** The page's process has ended. (A page that Chrome has put to sleep has none either, but attaching to it loads it.) */
-const noPage = (tab) => tab.status === 'unloaded' && !tab.discarded;
 
 const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(args) : def.looks === true);
 
@@ -311,6 +306,11 @@ async function runPageTool(def, args, ctx) {
   let lost = null;
   let s = null;
   let began = false;
+  /** Has the user paused, or taken the tab away, since the call began? t: the tab as it was a moment ago. */
+  const gone = async (session, t) => {
+    while (session.scopeCheck) await session.scopeCheck; // (it has begun, and takes a moment)
+    return paused() || cameBackSince(tab.id, since) || session.taken || !t.shared;
+  };
   try {
     const url = tab.pendingUrl || tab.url;
     if (await isRestrictedUrl(url)) {
@@ -327,6 +327,7 @@ async function runPageTool(def, args, ctx) {
       if (known && blind) known.deaf = true;
       if (known?.deaf && (!blind || def.restrictedOk)) await detach(tab.id, 'chrome');
       if (!blind || !def.restrictedOk) s = await session(tab.id, ctx);
+      if (s && blind && !s.mainFrameId) s.deaf = true;
     }
     if (s && s.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
     // Only for a shared tab cctether is attached to and that is not blocked: taking the record
@@ -364,10 +365,7 @@ async function runPageTool(def, args, ctx) {
       result.tab ??= await tabSummary(tab.id);
       // The user has taken the page away since it answered: what it showed is not handed over any
       // more. (One that acted still tells what it did.)
-      if (s && (def.looks || def.reads)) {
-        if (paused()) throw detachedError(tab.id, 'paused');
-        if (cameBackSince(tab.id, since) || s.taken) throw detachedError(tab.id, s.endReason ?? 'left_group');
-      }
+      if (s && (def.looks || def.reads) && await gone(s, result.tab)) throw detachedError(tab.id, s.endReason);
       if (lost) result.content.push({ type: 'text', text: lostNote(lost) });
       return result;
     } finally {
@@ -379,6 +377,10 @@ async function runPageTool(def, args, ctx) {
     }
   } catch (err) {
     summary = await tabSummary(tab.id);
+    // An error can hold something of the page, too: then only how far the call got is told (account).
+    if (s && !err?.detached && !err?.crashed && await gone(s, summary)) {
+      err = Object.assign(detachedError(tab.id, s.endReason), { account: err?.account });
+    }
     let e = await explained(err, { def, args, tab: summary, s, paused, since, began });
     if (lost) e = withNote(e, lostNote(lost));
     if (e && typeof e === 'object') e.tab ??= summary;

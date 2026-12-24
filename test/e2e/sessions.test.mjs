@@ -47,6 +47,8 @@ const PAGES = {
     <div style="height:3000px"></div><button id="end">End</button><script>box.onclick = () => { list.hidden = false; box.ariaExpanded = 'true'; }; list.onclick = (e) => { box.textContent = e.target.textContent; list.hidden = true; box.ariaExpanded = 'false'; };</script>`,
   '/pane': `<!doctype html><title>Pane</title><style>body { margin: 0 } #pane { height: 200px; width: 300px; overflow: auto } #pane p { height: 1500px; margin: 0; background: linear-gradient(#f00, #00f) }</style>
     <h1 id="there">Pane</h1><div id="pane"><p>long</p></div>`,
+  '/side': `<!doctype html><title>Side</title><style>body { margin: 0; height: 3000px } #side { position: fixed; left: 0; top: 0; width: 200px; height: 200px; overflow: auto } #side p { height: 900px }</style>
+    <div id="side"><p>long</p></div>`,
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
   '/doc.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
     + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF',
@@ -1347,24 +1349,57 @@ test('stopped right after the page has answered: what it showed is not handed ov
     await held();
     await (how === 'leave' ? leaveGroup(tab) : setPaused(true));
     if (how === 'moment') await setPaused(false);
-    await sleep(50);
-    await letGo();
+    await letGo(); // (cctether may still be looking whether the tab is shared)
     const r = await running;
     assert.equal(r.code, how === 'leave' ? 'not_shared' : 'paused', `${how}, ${tool}: ${r.text}`);
     await (how === 'leave' ? share(tab) : setPaused(false));
     await ok('find', { tab, selector: '#go' }, S(12));
+    return r.text;
   };
   for (const how of ['pause', 'leave', 'moment']) {
     // The picture has been taken, and what was drawn there is noted.
     await holdLib(tab, 'pictureTaken');
     await stopped(how, 'screenshot', {});
     // Everything is there, but for the tab's title.
-    for (const [tool, args] of [['read_page', { mode: 'html' }], ['evaluate', { expression: 'document.title' }], ['console_messages', { clear: true }]]) {
+    for (const [tool, args] of [['read_page', { mode: 'html' }], ['evaluate', { expression: 'document.title' }], ['console_messages', { clear: true }], ['evaluate', { expression: 'throw new Error("of the page")' }]]) {
       await sw.evaluate('self.trace.calls = [], 1');
-      await ok(tool, { tab, ...args }, S(12));
+      await call(tool, { tab, ...args }, S(12));
       await hold('tabs.get', await sw.evaluate("self.trace.calls.filter((c) => c === 'tabs.get').length"));
-      await stopped(how, tool, args);
+      assert.doesNotMatch(await stopped(how, tool, args), /of the page/);
     }
+  }
+});
+
+test('a double click: the page says nothing between the two, so the second is not made', async () => {
+  const tab = await newTab('/form?twice', { active: true });
+  await ok('find', { tab, selector: '#go' }, S(12));
+  await hold('debugger.sendCommand Runtime.getIsolateId');
+  await shorterWaits((ms) => (ms > 5000 && ms <= 10_000 ? 300 : ms));
+  const r = await call('click', { tab, selector: '#go', click_count: 2 }, S(12));
+  assert.equal(r.code, 'timeout', r.text);
+  assert.match(r.text, /did not answer/);
+  const pressed = await sw.evaluate("self.trace.calls.filter((c) => / (mousePressed|mouseReleased)$/.test(c)).map((c) => c.split(' ').at(-1))");
+  assert.deepEqual(pressed, ['mousePressed', 'mouseReleased']);
+});
+
+test('paused while a picture of more than the window is taken: the boxes of the page have their scrollbars again all the same', async () => {
+  const tab = await newTab('/side', { active: true });
+  const bars = () => inPage(tab, 'JSON.stringify([side.offsetWidth - side.clientWidth, document.adoptedStyleSheets.length])');
+  const before = await bars();
+  for (const back of ['by the next call', 'with another picture', 'by the page itself']) {
+    await ok('find', { tab, selector: '#side' }, S(12));
+    if (back === 'by the page itself') await sw.evaluate(`self.cctether.existingSession(${tab}).lib('keepSize', [true]), 1`); // (starts its time)
+    await hold('debugger.sendCommand Page.captureScreenshot');
+    const running = call('screenshot', { tab, full_page: true }, S(12));
+    await held();
+    await setPaused(true);
+    await letGo();
+    assert.equal((await running).code, 'paused');
+    await setPaused(false);
+    if (back === 'by the next call') await ok('find', { tab, selector: '#side' }, S(12));
+    else if (back === 'with another picture') await ok('screenshot', { tab, full_page: true }, S(12));
+    else continue;
+    await until(async () => await bars() === before, `${back}: ${await bars()}, not ${before}`, 2000);
   }
 });
 
@@ -1708,33 +1743,31 @@ test('a page that has crashed: every call says so at once, and loading it again 
   assert.match(await ok('click', { selector: '#go' }, S(17)), /^Clicked button "Go"/);
 
   // It crashed while cctether was not there. That shows only after a while, but then it is known.
-  for (const [tool, args] of [['evaluate', { expression: '1' }], ['find', { selector: '#go' }]]) {
-    await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17));
-    await setPaused(true);
-    await setPaused(false);
-    await kill();
-    await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
-    assert.equal(await fails(tool, args, S(17), 'no_tab'), crashed, tool);
-    await shorterWaits(null);
-  }
-  assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
-  assert.match(await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17)), /^Loaded .*\/form\?crashes/);
-  await ok('find', { selector: '#go' }, S(17));
   // The debugger that had been attached to the page without a process hears nothing of the next one: it is not kept.
   const hears = async (word) => {
     await ok('evaluate', { expression: `console.log(${js(word)})` }, S(17));
     assert.match(await ok('console_messages', {}, S(17)), new RegExp(word));
   };
-  await hears('loaded by cctether');
-  await setPaused(true);
-  await setPaused(false);
+  for (const [tool, args] of [['evaluate', { expression: '1' }], ['find', { selector: '#go' }], ['wait_for', { text: 'never there', timeout_ms: 20_000 }], ['console_messages', {}], ['network_requests', {}]]) {
+    await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17));
+    await setPaused(true);
+    await setPaused(false);
+    await kill();
+    await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
+    const t0 = Date.now();
+    if (args.expression || args.selector || args.text) assert.equal(await fails(tool, args, S(17), 'no_tab'), crashed, tool);
+    else await ok(tool, args, S(17)); // (what has been recorded can still be read)
+    assert.ok(Date.now() - t0 < 6000, `${tool}: ${Date.now() - t0} ms`);
+    await shorterWaits(null);
+    await ui.evaluate(`chrome.tabs.reload(${tab})`);
+    await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'complete')`), 'the user to have loaded it again');
+    await hears(`after ${tool}`);
+  }
   await kill();
-  await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
   assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
-  await shorterWaits(null);
-  await ui.evaluate(`chrome.tabs.reload(${tab})`);
-  await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'complete')`), 'the user to have loaded it again');
-  await hears('loaded by the user');
+  assert.match(await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17)), /^Loaded .*\/form\?crashes/);
+  await ok('find', { selector: '#go' }, S(17));
+  await hears('loaded by cctether');
 });
 
 test('a page that crashes while something is waited for: said at once', async () => {

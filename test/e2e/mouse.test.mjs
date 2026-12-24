@@ -179,6 +179,8 @@ PAGES['/fields'] = page('Fields', `<div id="search" class="box"><input id="movie
   <div id="card" style="position:relative;width:300px;height:160px;margin:20px;border:1px solid"><input id="what" role="combobox" aria-label="What" aria-controls="people" aria-expanded="false" readonly style="margin:60px"><div id="veil" style="position:absolute;inset:0;background:#0003" onmousedown="pressed.push('veil')">Loading…</div></div>
   <div id="people" role="listbox" hidden><div role="option">Lucy</div><div role="option">Tom</div></div>
   <div id="cover" hidden style="position:absolute;inset:0;background:#0003"></div>
+  <div id="where" class="box" role="combobox" tabindex="0" aria-label="Where" aria-controls="people" aria-expanded="false" style="position:relative">Here<button hidden style="position:absolute;inset:0">Reset it</button></div>
+  <div id="whose" class="box" role="combobox" aria-label="Whose" aria-controls="people" aria-expanded="false"><button style="flex:1">Choose</button></div>
   <span id="own" hidden style="position:absolute;inset:0;background:#fff9">Reset</span>
   <script>const pressed = []; for (const b of document.querySelectorAll('button, [role=button]')) b.addEventListener('mousedown', () => pressed.push(b.getAttribute('aria-label') || b.textContent));
     const open = (yes) => { people.hidden = !yes; who.setAttribute('aria-expanded', yes); };
@@ -805,7 +807,7 @@ test('a dropdown that shows its value over the field: select_option opens it all
   assert.deepEqual(await inPage('pressed'), []);
   // Nor what can be clicked by itself, be it said in the page or only shown by the hand of the mouse.
   await inPage("select.append(own), 1");
-  for (const how of ['own.setAttribute("onclick", "pressed.push(1)")', 'own.removeAttribute("onclick"), own.tabIndex = 0', 'own.removeAttribute("tabindex"), own.style.cursor = "pointer"']) {
+  for (const how of ['own.setAttribute("onclick", "pressed.push(1)")', 'own.removeAttribute("onclick"), own.setAttribute("onpointerdown", "pressed.push(1)")', 'own.removeAttribute("onpointerdown"), own.tabIndex = 0', 'own.removeAttribute("tabindex"), own.style.cursor = "pointer"']) {
     await inPage(`own.hidden = false, ${how}, 1`);
     assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Who": span#own .*is on top of it\. Close what covers it first\.$/, how);
   }
@@ -814,7 +816,13 @@ test('a dropdown that shows its value over the field: select_option opens it all
   await inPage("own.hidden = true, shown.addEventListener('mouseover', () => { own.hidden = false; }), 1");
   assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Who": span#own .*came on top of it when the mouse went over it\. Take a screenshot and check before trying again\.$/);
   assert.equal(await inPage('people.hidden'), true);
+  // Also if it is a part of the dropdown.
+  await inPage("where.addEventListener('mouseover', () => { where.firstElementChild.hidden = false; }), 1");
+  assert.match(await fails('select_option', { selector: '#where', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Where": button "Reset it" came on top of it when the mouse went over it\. Take a screenshot and check before trying again\.$/);
   assert.deepEqual(await inPage('pressed'), []);
+  // What it is opened with is there from the start.
+  await inPage("whose.firstElementChild.addEventListener('click', () => { open(true); }), 1");
+  assert.match(await ok('select_option', { selector: '#whose', value: 'Tom' }), /Tom/);
 });
 
 test('something else on top still gets the click, and the result says so', async () => {
