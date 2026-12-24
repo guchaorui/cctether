@@ -310,12 +310,6 @@ export async function send(type, params = {}) {
   }
 }
 
-/** Save the language choice. The service worker owns the rest of settings; merge, don't replace. */
-export async function setLanguage(lang) {
-  const { [KEYS.settings]: cur } = await chrome.storage.local.get(KEYS.settings);
-  await chrome.storage.local.set({ [KEYS.settings]: { ...DEFAULT_SETTINGS, ...cur, lang } });
-}
-
 /** Language helpers bound to current settings. */
 export function languageFor(settings) {
   const lang = resolveLang(settings?.lang);

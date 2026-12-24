@@ -218,8 +218,8 @@ async function resume() {
 function onStorageChanged(changes, area) {
   if (area !== 'local' || !changes[KEYS.settings] || !settingsLoaded) return;
   const stored = { ...DEFAULT_SETTINGS, ...(changes[KEYS.settings].newValue ?? {}) };
-  // Paused or not is decided here, at the click. A copy written by someone who had read the
-  // settings before it (the settings page, changing the language) must not undo that.
+  // Paused or not is decided here, at the click. A write that was under way before it (a change of
+  // the language) must not undo that.
   const { paused, pausedReason } = settings;
   settings = { ...stored, paused, pausedReason };
   if (stored.paused !== paused) updateSettings({ paused, pausedReason }).catch(() => {});
@@ -262,6 +262,10 @@ async function handleUiMessage(msg) {
       return { ok: true };
     case MSG.setPaused: // paused: true was handled at once (onMessage)
       await resume();
+      return { ok: true };
+    case MSG.setLang:
+      if (!['auto', 'zh', 'en'].includes(msg.lang)) return { ok: false, error: 'bad_lang' };
+      await updateSettings({ lang: msg.lang });
       return { ok: true };
     case MSG.reconnect:
       connection.reconnectNow();

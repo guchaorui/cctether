@@ -2,7 +2,7 @@
 
 import {
   h, rich, icon, applyStatic, statusView, retryText, stateBadge,
-  loadState, onStateChange, send, languageFor, setDocumentLanguage, setLanguage, MSG, REPO_URL,
+  loadState, onStateChange, send, languageFor, setDocumentLanguage, MSG, REPO_URL,
 } from '../shared/ui.js';
 import { parsePairingCode, displayServer } from '../shared/pairing.js';
 import { formatDateTime } from '../shared/i18n.js';
@@ -47,7 +47,7 @@ async function main() {
   els.copy.addEventListener('click', copyCommand);
   els.lang.addEventListener('click', (e) => {
     const b = e.target.closest('[data-lang]');
-    if (b) setLanguage(b.dataset.lang);
+    if (b) send(MSG.setLang, { lang: b.dataset.lang });
   });
   els.lang.addEventListener('keydown', onLangKey);
   els.dialog.addEventListener('close', async () => {
@@ -243,7 +243,7 @@ function onLangKey(e) {
   const i = btns.indexOf(document.activeElement);
   const next = btns[(i + keys[e.key] + btns.length) % btns.length];
   next.focus();
-  setLanguage(next.dataset.lang);
+  send(MSG.setLang, { lang: next.dataset.lang });
 }
 
 main();
