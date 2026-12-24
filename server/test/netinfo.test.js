@@ -190,11 +190,14 @@ test('safeHeaders redacts anything that was not redacted yet, and only once', ()
   assert.equal(safeHeaders(null) && Object.keys(safeHeaders(null)).length, 0);
 });
 
-test('data: addresses are kept as their start and length, others whole', () => {
+test('data: addresses are kept as their start and length, others whole unless they are huge', () => {
   const long = `data:image/png;base64,${'A'.repeat(1000)}`;
   assert.equal(shortUrl(long), `${long.slice(0, 200)}… (1022 characters)`);
   assert.equal(shortUrl(shortUrl(long)), shortUrl(long));
   for (const u of ['data:,short', `https://example.com/?${'q'.repeat(5000)}`, 'blob:https://example.com/x']) assert.equal(shortUrl(u), u);
+  const huge = `https://example.com/?${'q'.repeat(1e6)}`;
+  assert.equal(shortUrl(huge), `${huge.slice(0, 8000)}… (1000021 characters)`);
+  assert.equal(shortUrl(shortUrl(huge)), shortUrl(huge));
 });
 
 test('request bodies: text stays, multipart keeps its layout with binary parts named', () => {

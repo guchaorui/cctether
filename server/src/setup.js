@@ -420,7 +420,7 @@ function readText(path) {
 }
 
 /** Did setup write this unit, and for these settings? Only then may it be replaced without asking. */
-const madeBySetup = (unit, dir) => unit.startsWith(sys.UNIT_HEADER) && (sys.unitConfigDir(unit) ?? dir) === dir;
+const madeBySetup = (unit, dir) => unit.startsWith(sys.UNIT_HEADER) && resolve(sys.unitConfigDir(unit) ?? dir) === resolve(dir);
 
 /**
  * Write and start the systemd user service. Returns { ok, managed }: managed means systemd now runs

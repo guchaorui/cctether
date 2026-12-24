@@ -622,6 +622,23 @@ test('one attempt to connect at a time, however many requests ask for one', asyn
   for (let i = 0; i <= 60; i++) assert.equal(c.answers(i).length, 1, `answers to ${i}`);
 });
 
+test('a call that comes while an attempt from before the service was there is under way is not told that there is none', async (t) => {
+  const dir = tempDir();
+  let svc = null;
+  let begun = 0;
+  const c = shim(t, dir, {
+    times: { startMs: 60, downLookMs: 100, downStartsMs: [60_000] },
+    connect: async (path, ms) => { begun++; const s = svc && await connectSocket(path, ms); await sleep(60); return s; },
+  });
+  c.call(0, 'list_tabs');
+  assert.match(textOf(await c.answer(0)), DOWN);
+  const n = begun;
+  await until(() => begun > n); // it looks by itself
+  svc = await service(t, dir);
+  c.call(1, 'list_tabs');
+  assert.equal(textOf(await c.answer(1)), 'list_tabs:ok');
+});
+
 test('what an old connection still says changes nothing', async (t) => {
   const dir = tempDir();
   const sockets = [fakeSocket(), fakeSocket()];

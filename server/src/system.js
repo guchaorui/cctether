@@ -409,19 +409,20 @@ export function sdQuote(s, { exec = false } = {}) {
 }
 
 /**
- * The words of a line in a unit, as systemd would read them. null for a word with something that isn't
- * resolved here (a variable, which only Exec lines have, an unusual specifier or escape).
+ * The words of a line in a unit, as systemd would read them. For a word with something that isn't resolved
+ * here (a variable, which only Exec lines have, an unusual specifier or escape): null if exec, else a NUL in
+ * that place.
  */
 function unitWords(line, env, { exec = false } = {}) {
   const specifiers = { '%': '%', h: homedir(), E: env.XDG_CONFIG_HOME || join(homedir(), '.config') };
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+)/g)].map(([, a, b, c]) => {
     let known = true;
-    const unknown = () => { known = false; return ''; };
+    const unknown = () => { known = false; return '\0'; };
     const word = (a ?? b ?? c)
       .replace(/\\(.)/g, (_, ch) => ('\\"\''.includes(ch) ? ch : unknown()))
       .replace(/%(.?)/g, (_, ch) => specifiers[ch] ?? unknown())
       .replace(/\$\$?/g, (m) => (!exec ? m : m === '$$' ? '$' : unknown()));
-    return known ? word : null;
+    return known || !exec ? word : null;
   });
 }
 
@@ -453,11 +454,11 @@ export function readUnit(dir, env = process.env) {
   return unit;
 }
 
-/** The config folder a unit file's service uses, if it says so (CCTETHER_HOME), else null. */
+/** The config folder a unit file's service uses, if it says so (CCTETHER_HOME; with a NUL in it if it can't be resolved here), else null. */
 export function unitConfigDir(text, env = process.env) {
   const name = 'CCTETHER_HOME=';
-  const set = [...text.matchAll(/^Environment[ \t]*=(.*)$/gm)].flatMap(([, line]) => unitWords(line, env));
-  return set.findLast((w) => w?.startsWith(name))?.slice(name.length) ?? null;
+  const set = [...text.replace(/\\\n/g, ' ').matchAll(/^Environment[ \t]*=(.*)$/gm)].flatMap(([, line]) => unitWords(line, env));
+  return set.findLast((w) => w?.startsWith(name))?.slice(name.length) || null; // (set to nothing is as not set)
 }
 
 /**

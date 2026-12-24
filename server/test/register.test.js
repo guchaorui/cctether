@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { until } from './helpers.js';
 import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
-import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, serviceCommand, setupCommand, setupsOwn, unitCommand, unitConfigDir, UNIT_HEADER } from '../src/system.js';
+import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, serviceCommand, setupCommand, setupsOwn, unitCommand, unitConfigDir, unitServes, UNIT_HEADER } from '../src/system.js';
 import { adminRequest } from '../src/control.js';
 import { initConfig, paths } from '../src/config.js';
 
@@ -642,6 +642,12 @@ test('the command of a service unit is read as systemd reads it', () => {
   assert.equal(home('Environment=CCTETHER_HOME=/x/$c'), '/x/$c');
   assert.equal(home('Environment=A=1 "CCTETHER_HOME=/a \\"b\\" 5%%" B=2'), '/a "b" 5%');
   assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment = CCTETHER_HOME=%h/c'), join(homedir(), 'c'), 'the last one counts');
+  assert.equal(home('Environment=A=1 \\\n  CCTETHER_HOME=/other'), '/other');
+  assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment=CCTETHER_HOME='), null, 'set to nothing: the default one');
+  for (const dir of ['%t/cctether', '/a\\x20b']) {
+    const unit = `[Service]\nEnvironment=CCTETHER_HOME=${dir}\nExecStart=/n /c daemon\n`;
+    assert.equal(unitServes(unit, join(homedir(), '.config/cctether'), {}), false, `${dir} is not the default one`);
+  }
 });
 
 test('checkCommand, setupsOwn and setupCommand: when in doubt, nothing is said and nothing is replaced', (t) => {

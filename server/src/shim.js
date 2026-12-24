@@ -178,7 +178,8 @@ export function runShim({
     if (sock) give({ line, req }, toService);
     else {
       held.push({ line, req });
-      if (down) look().then(() => { if (down) giveHeld(toFallback); });
+      // (An attempt that is under way may have begun before the service was there: then once more.)
+      if (down) (looking ? looking.then((found) => found || look()) : look()).then(() => { if (down) giveHeld(toFallback); });
     }
     watch.fromClient(m);
     checkTools(); // it may have waited for the end of the client's handshake
