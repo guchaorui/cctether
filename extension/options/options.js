@@ -26,7 +26,7 @@ let state = null;
 let changing = false;     // showing the pairing form while already paired
 let pairing = false;      // a 'pair' request is in flight
 let check = null;         // result of parsePairingCode for the current input, or a reply error
-let flash = null;         // { text } shown once after pairing succeeds
+let flash = null;         // text shown after pairing, once the connection is up
 let copied = false;
 let busyAction = null;
 
@@ -89,7 +89,7 @@ function draw() {
   const paired = !!state.pairing;
   const showForm = !paired || changing;
   els.form.hidden = !showForm;
-  setChildren(els.formTitle, t(paired ? 'opt.pair.changeHeading' : 'opt.pair.heading'));
+  setChildren(els.formTitle, t(paired ? 'opt.pair.againHeading' : 'opt.pair.heading'));
   els.cancel.hidden = !paired;
   setChildren(els.copy, icon(copied ? 'check' : 'copy', { size: 14 }), t(copied ? 'opt.pair.copied' : 'opt.pair.copy'));
   renderValidation(t);
@@ -114,7 +114,8 @@ function renderStatus(t) {
   const actions = view.actions.filter((a) => a.kind !== 'ghost').map(button);
 
   return h('div', { class: `conn tone-${view.tone}`, 'data-kind': view.kind },
-    flash && h('p', { class: 'msg tone-ok flash' }, icon('check', { size: 15 }), h('span', {}, rich(flash))),
+    // Pairing only saves the code. Whether the server takes it is known once it is connected.
+    flash && view.kind === 'connected' && h('p', { class: 'msg tone-ok flash' }, icon('check', { size: 15 }), h('span', {}, rich(flash))),
     h('div', { class: 'conn-head' },
       stateBadge(view),
       h('div', { class: 'conn-text' },
