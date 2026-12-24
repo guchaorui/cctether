@@ -3,9 +3,12 @@
 // `run` so tests can fake it.
 
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
-import { delimiter, dirname, join, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { configDir } from './config.js';
 
 /**
  * Run a program. Never throws.
@@ -94,39 +97,166 @@ export function npmPrefixWritable(prefix) {
   return ok(join(prefix, 'lib', 'node_modules')) && ok(join(prefix, 'bin'));
 }
 
+/** fnm makes a folder for every shell (.../fnm_multishells/<shell>/bin) that is gone after a restart. */
+const isPerShell = (dir) => dir.split(sep).includes('fnm_multishells');
+
+/** True if the file isn't there (or a link to it leads nowhere). "Can't look" is not "gone". */
+export function isGone(path) {
+  try {
+    statSync(path);
+    return false;
+  } catch (e) {
+    return e.code === 'ENOENT';
+  }
+}
+
+export const sameFile = (a, b) => realpath(a) !== null && realpath(a) === realpath(b);
+
+/** A `node` that can run cctether: the one running now, or another that is new enough. */
+function usableNode(node, nodePath, runFn) {
+  try { accessSync(node, constants.X_OK); } catch { return false; }
+  if (sameFile(node, nodePath)) return true;
+  const r = runFn(node, ['--version'], { timeoutMs: 10_000 });
+  return r.status === 0 && Number(/^v(\d+)\./.exec(r.stdout)?.[1]) >= 22;
+}
+
+/**
+ * The `node` and the `cctether` of one folder, both with their full path, for Claude Code to start
+ * (SPEC §8.1 step 5). `cctether` alone begins with `#!/usr/bin/env node`, and a Claude Code started
+ * from a desktop icon or by a system service doesn't have the PATH of a shell with nvm or fnm.
+ * Which folder, the first that has both, with a cctether that is this copy:
+ *   1. the one of the Node that runs now: nvm, fnm, a tarball, /usr/bin, Volta through npx
+ *   2. npm's global one: Homebrew, whose Node really is in a folder that goes with the next update
+ *   3. the one of the `cctether` on PATH
+ * @param {() => string|null} prefix  npm's global prefix; asked only if it is needed
+ * @returns {{ node: string, cctether: string } | null}
+ */
+export function findPair({ cliPath, env = process.env, runFn = run, nodePath = process.execPath, prefix = () => npmGlobalPrefix(runFn) }) {
+  const folders = [
+    () => dirname(nodePath),
+    () => { const p = prefix(); return p && join(p, 'bin'); },
+    () => { const p = findOnPath('cctether', env, { skipNpx: true }); return p && dirname(p); },
+  ];
+  for (const folder of folders) {
+    const dir = folder();
+    if (!dir || !isAbsolute(dir) || isPerShell(dir)) continue;
+    const node = join(dir, 'node');
+    const cctether = join(dir, 'cctether');
+    if (sameFile(cctether, cliPath) && usableNode(node, nodePath, runFn)) return { node, cctether };
+  }
+  return null;
+}
+
 /**
  * Where is the running cctether?
- * - installed: a normal npm install; `binPath` is the `cctether` command (onPath: whether PATH finds it)
+ * - installed: a normal npm install; `binPath` is the `cctether` command (onPath: whether PATH finds
+ *   it), `pair` is what findPair() says
  * - npx: inside npm's temporary npx cache, which may be cleaned up at any time
  * - checkout: some other folder, e.g. a git checkout run with `node server/bin/cctether.js`
  */
-export function locateSelf({ cliPath, env = process.env, runFn = run }) {
+export function locateSelf({ cliPath, env = process.env, runFn = run, nodePath = process.execPath }) {
   const real = realpath(cliPath) ?? cliPath;
-  if (real.split(sep).includes('_npx')) return { kind: 'npx', cliPath: real };
-  const onPath = findOnPath('cctether', env);
-  if (onPath && realpath(onPath) === real) return { kind: 'installed', binPath: onPath, cliPath: real, onPath: true };
-  const prefix = npmGlobalPrefix(runFn);
-  if (prefix) {
-    const bin = join(prefix, 'bin', 'cctether');
-    if (realpath(bin) === real) return { kind: 'installed', binPath: bin, cliPath: real, onPath: false };
+  if (isNpxCopy(real)) return { kind: 'npx', cliPath: real };
+  let asked;
+  const prefix = () => (asked === undefined ? (asked = npmGlobalPrefix(runFn)) : asked);
+  const found = findOnPath('cctether', env);
+  const onPath = found !== null && realpath(found) === real;
+  const pair = findPair({ cliPath: real, env, runFn, nodePath, prefix });
+  if (pair) return { kind: 'installed', binPath: pair.cctether, pair, cliPath: real, onPath };
+  if (onPath && isAbsolute(found) && !isPerShell(dirname(found))) return { kind: 'installed', binPath: found, pair, cliPath: real, onPath };
+  if (prefix()) {
+    const bin = join(prefix(), 'bin', 'cctether');
+    if (realpath(bin) === real) return { kind: 'installed', binPath: bin, pair, cliPath: real, onPath };
   }
   return { kind: 'checkout', cliPath: real };
 }
 
+const isNpxCopy = (path) => path.split(sep).includes('_npx');
+
 /** The command line MCP clients should run: [command, ...args]. */
 export function mcpCommand(self, nodePath = process.execPath) {
+  if (self.pair) return [self.pair.node, self.pair.cctether, 'mcp'];
   return self.kind === 'installed' ? [self.binPath, 'mcp'] : [nodePath, self.cliPath, 'mcp'];
+}
+
+/**
+ * Must this user go through npx to set up the newest cctether? Where typing `cctether` may find
+ * nothing or another copy: run by npx, or a Node from Volta (it keeps `npm install -g` apart from
+ * what setup installed).
+ */
+function setupViaNpx(cliPath, env, nodePath = process.execPath) {
+  const real = realpath(cliPath) ?? cliPath;
+  const volta = [real, nodePath].some((p) => (env.VOLTA_HOME ? p.startsWith(join(env.VOLTA_HOME, sep)) : p.split(sep).includes('.volta')));
+  return isNpxCopy(real) || volta;
+}
+
+/** The command that sets up the newest cctether for this user. */
+export const setupCommand = (cliPath, env = process.env, nodePath = process.execPath) => (
+  setupViaNpx(cliPath, env, nodePath) ? 'npx cctether@latest setup' : 'cctether setup');
+
+const isCctether = (word) => /^cctether(\.js)?$/.test(basename(word));
+
+/**
+ * Does a command that should start cctether (the service unit's, Claude Code's) start this copy?
+ * @param {(string|null)[]} argv  null: a word that can't be read
+ * @returns {{ gone: string } | { other: string, version: string } | null}
+ *   gone: a file that doesn't exist; other: another copy of cctether; null: this one, or can't tell
+ */
+export function checkCommand(argv, { cliPath, version, env = process.env }) {
+  const program = argv.find((w) => w && isAbsolute(w) && isCctether(w));
+  const files = [argv[0], program].filter((w) => w && isAbsolute(w));
+  const gone = files.find(isGone);
+  if (gone) return { gone };
+  const there = program && versionAt(program);
+  if (!there || sameFile(program, cliPath)) return null;
+  // There the copy that setup installs is never the one that runs here: the same version is as good.
+  if (there === version && setupViaNpx(cliPath, env)) return null;
+  return { other: program, version: there };
+}
+
+// --- the port ------------------------------------------------------------------------------
+
+/** Does anything on this computer accept connections on 127.0.0.1:port? */
+export function isListening(port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const s = createConnection({ host: '127.0.0.1', port });
+    const done = (yes) => { clearTimeout(timer); s.destroy(); resolve(yes); };
+    const timer = setTimeout(done, timeoutMs, false);
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+  });
+}
+
+/** The command that shows which process listens on a port. */
+export const whoListens = (port) => (process.platform === 'linux' ? `ss -ltnp 'sport = :${port}'` : `lsof -nP -iTCP:${port} -sTCP:LISTEN`);
+
+/** The next port after `port` that is free now, to name in an advice. */
+export async function freePortAfter(port) {
+  for (let i = 1; i <= 50; i++) {
+    const p = port + i <= 65535 ? port + i : 1024 + i;
+    const free = await new Promise((resolve) => {
+      const s = createServer();
+      s.once('error', () => resolve(false));
+      s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+    });
+    if (free) return p;
+  }
+  return 27300; // as good as any: this is only a suggestion
 }
 
 // --- Claude Code ---------------------------------------------------------------------------
 
 export function claudeConfigFile(env = process.env) {
+  // Where an old Claude Code had it. Today's still uses that file if it is there.
+  const older = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), '.config.json');
+  if (existsSync(older)) return older;
   return env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, '.claude.json') : join(homedir(), '.claude.json');
 }
 
 /**
  * The user-scope "cctether" MCP server Claude Code already has, read from its config file.
- * @returns {{ command: string, args: string[], env: object } | null | undefined}  undefined = can't tell
+ * @returns {{ command?: string, args: string[], env: object, raw: object } | null | undefined}
+ *   without a command: one that isn't started here (a URL); undefined = can't tell
  */
 export function claudeRegistration(env = process.env) {
   let cfg;
@@ -137,8 +267,23 @@ export function claudeRegistration(env = process.env) {
   }
   const s = cfg?.mcpServers?.cctether;
   if (!s) return null;
-  if (typeof s.command !== 'string') return undefined;
-  return { command: s.command, args: Array.isArray(s.args) ? s.args : [], env: s.env ?? {} };
+  if (typeof s !== 'object' || Array.isArray(s)) return undefined;
+  return { command: typeof s.command === 'string' ? s.command : undefined, args: Array.isArray(s.args) ? s.args.map(String) : [], env: s.env ?? {}, raw: s };
+}
+
+/**
+ * Is a registration one that setup itself makes: `cctether mcp` by its full path, alone or after a
+ * `node` by its full path, with nothing set but what setup sets (`ownEnv`)? Then its files, else null.
+ * @returns {{ node?: string, cctether: string } | null}
+ */
+export function setupsOwn(raw, ownEnv) {
+  const { type = 'stdio', command, args = [], env = {}, ...more } = raw;
+  if (type !== 'stdio' || Object.keys(more).length || !isDeepStrictEqual(env, ownEnv) || !Array.isArray(args)) return null;
+  const words = [command, ...args];
+  if (!words.every((w) => typeof w === 'string') || words.pop() !== 'mcp' || !words.every((w) => isAbsolute(w))) return null;
+  const [cctether, node] = words.reverse();
+  if (words.length > 2 || !cctether || !isCctether(cctether) || (node && basename(node) !== 'node')) return null;
+  return { node, cctether };
 }
 
 /** Claude Code's personal instructions file (its "user memory"), read by every session. */
@@ -243,6 +388,48 @@ export function sdQuote(s, { exec = false } = {}) {
   let q = s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
   if (exec) q = q.replace(/\$/g, '$$$$');
   return `"${q}"`;
+}
+
+/**
+ * The words of a unit's ExecStart (the last one counts), as systemd would read them. null for a word
+ * with something that isn't resolved here (a variable, an unusual specifier or escape).
+ */
+export function unitCommand(text, env = process.env) {
+  const lines = text.replace(/\\\n/g, ' ').match(/^ExecStart[ \t]*=.*$/gm);
+  if (!lines) return [];
+  const line = lines.at(-1).replace(/^ExecStart[ \t]*=[ \t]*[-@:+!|]*/, '');
+  const specifiers = { '%': '%', h: homedir(), E: env.XDG_CONFIG_HOME || join(homedir(), '.config') };
+  return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+)/g)].map(([, a, b, c]) => {
+    let known = true;
+    const unknown = () => { known = false; return ''; };
+    const word = (a ?? b ?? c)
+      .replace(/\\(.)/g, (_, ch) => ('\\"\''.includes(ch) ? ch : unknown()))
+      .replace(/%(.?)/g, (_, ch) => specifiers[ch] ?? unknown())
+      .replace(/\$\$?/g, (m) => (m === '$$' ? '$' : unknown()));
+    return known ? word : null;
+  });
+}
+
+/**
+ * The service unit that uses the settings in `dir`, or null.
+ * @returns {{ path: string, ours: boolean, command: (string|null)[] } | null}  path: the file with its
+ *   command; ours: that is written by setup
+ */
+export function readUnit(dir, env = process.env) {
+  const path = unitFile(env);
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch { return null; }
+  if (resolve(unitConfigDir(text) ?? configDir({})) !== resolve(dir)) return null;
+  const unit = { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
+  // Changes made with `systemctl --user edit` are in files next to it, and the last ExecStart counts.
+  try {
+    for (const f of readdirSync(`${path}.d`).sort()) {
+      const changes = join(`${path}.d`, f);
+      const command = f.endsWith('.conf') ? unitCommand(readFileSync(changes, 'utf8'), env) : [];
+      if (command.length) Object.assign(unit, { path: changes, ours: false, command });
+    }
+  } catch {}
+  return unit;
 }
 
 /** The config folder a unit file's service uses, if it says so (CCTETHER_HOME), else null. */

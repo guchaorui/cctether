@@ -6,6 +6,7 @@ import { configDir, paths, loadConfig, saveConfig, initConfig, newKey, serverUrl
 import { encodePairingCode, keyFingerprint } from './pairing.js';
 import { adminRequest } from './control.js';
 import { createLogger } from './log.js';
+import { isListening, whoListens } from './system.js';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const CLI_PATH = fileURLToPath(new URL('../bin/cctether.js', import.meta.url));
@@ -23,7 +24,8 @@ Commands:
   rotate                        Make a new key; the old connection code stops working at once
   daemon [--takeover]           Run the service in the foreground. With --takeover (the systemd service
                                 uses it), replace a copy that Claude Code started instead of exiting
-  stop                          Stop the running service
+  stop                          Stop the running service (systemd starts the background service again;
+                                to keep that one off: systemctl --user stop cctether)
   mcp                           MCP server on stdin/stdout (Claude Code runs this)
   version                       Print the version
 
@@ -32,6 +34,8 @@ Options:
               (saved for next time). Without it: ws://127.0.0.1:<port>/cctether, which works when
               the browser is on this computer or reaches it through an SSH tunnel.
   --port N    Port of the local service (default 27182)
+  --help, -h      Print this text and do nothing else, also after a command
+  --version, -v   Print the version
 
 Setup options (to run it from a script, give --yes and how the browser connects):
   --yes, -y                     Don't ask; take the defaults
@@ -49,7 +53,7 @@ function parseArgs(argv) {
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--json' || a === '-h' || a === '--help' || a === '--takeover') opts[a.replace(/^-+/, '')] = true;
+    if (a === '--json' || a === '--takeover') opts[a.replace(/^-+/, '')] = true;
     else if (a === '--yes' || a === '-y') opts.yes = true;
     else if (a === '--no-install' || a === '--no-service' || a === '--no-mcp') opts[a.slice(5)] = false;
     else if (a === '--claude-md' || a === '--no-claude-md') opts.claudeMd = a === '--claude-md';
@@ -87,10 +91,14 @@ async function notifyDaemon(P) {
 }
 
 export async function main(argv) {
-  const [major] = process.versions.node.split('.').map(Number);
-  if (major < 22) {
-    err(`cctether needs Node.js 22 or newer (this is ${process.version}). Get it at https://nodejs.org/en/download`);
-    return 1;
+  // Before anything else, wherever it stands: who asks for help must not start the command by it.
+  if (argv.includes('--help') || argv.includes('-h')) {
+    out(HELP);
+    return 0;
+  }
+  if (argv.includes('--version') || argv.includes('-v')) {
+    out(VERSION);
+    return 0;
   }
   let parsed;
   try {
@@ -100,7 +108,7 @@ export async function main(argv) {
     return 2;
   }
   const { opts, rest } = parsed;
-  const cmd = rest[0] ?? (opts.h || opts.help ? 'help' : undefined);
+  const cmd = rest[0];
   if (opts.takeover && cmd !== 'daemon') {
     err('--takeover only goes with `cctether daemon`.');
     return 2;
@@ -188,12 +196,21 @@ export async function main(argv) {
       }
 
       case 'rotate': {
-        const existing = loadConfig(dir);
-        const { cfg } = existing ? { cfg: existing } : initConfig(dir);
+        const cfg = loadConfig(dir, { anyKey: true }) ?? initConfig(dir).cfg;
         cfg.key = newKey();
         saveConfig(dir, cfg);
         const r = await notifyDaemon(P);
-        out(`New key made (fingerprint ${keyFingerprint(cfg.key)}). The old connection code no longer works${r ? '; the browser was disconnected' : ''}.`);
+        if (!r && await isListening(cfg.port)) {
+          // A service that can't be reached (its control socket is gone, or it is one with other
+          // settings: rotate under sudo) goes on accepting the key it has.
+          const { systemdBringsBack } = await import('./shim.js');
+          out(`New key made (fingerprint ${keyFingerprint(cfg.key)}), saved in ${P.config}.`);
+          out(`But something still listens on port ${cfg.port} and did not confirm the change. If that is cctether, the OLD`);
+          out('connection code may still work until it is restarted:');
+          if (await systemdBringsBack(dir)) out('    systemctl --user restart cctether');
+          else out(`    end its process (this shows which one: ${whoListens(cfg.port)}). Claude Code starts a new one when it needs it.`);
+          out('A service with other settings (another user’s, or another CCTETHER_HOME) keeps its own key: run rotate there.');
+        } else out(`New key made (fingerprint ${keyFingerprint(cfg.key)}). The old connection code no longer works${r ? '; the browser was disconnected' : ''}.`);
         out('Run `cctether pair` and paste the new code into the extension.');
         return 0;
       }
@@ -221,7 +238,7 @@ export async function main(argv) {
             rl.close();
           });
         });
-        return runSetup({
+        return await runSetup({
           dir, version: VERSION, cliPath: CLI_PATH, opts, write: out, ask, interactive,
           // The code is a secret: only show it on a terminal, not in logs or another program's output.
           showCode: !!process.stdout.isTTY && !insideClaude,
@@ -231,7 +248,7 @@ export async function main(argv) {
 
       case 'check': {
         const { runCheck } = await import('./setup.js');
-        return runCheck({ dir, version: VERSION, write: out, lang: opts.lang, color: !!process.stdout.isTTY && !process.env.NO_COLOR });
+        return await runCheck({ dir, version: VERSION, cliPath: CLI_PATH, write: out, lang: opts.lang, color: !!process.stdout.isTTY && !process.env.NO_COLOR });
       }
 
       case 'daemon': {
@@ -245,8 +262,18 @@ export async function main(argv) {
       }
 
       case 'stop': {
+        // Asked before: right after the stop systemd is between two states.
+        const { systemdBringsBack } = await import('./shim.js');
+        const comesBack = await systemdBringsBack(dir);
         const r = await adminRequest(P.socket, { cmd: 'stop' });
+        if (!r?.ok && comesBack) {
+          // It runs, but its control socket is gone, or systemd is between two tries to start it.
+          out('Not stopped: no service answers, but systemd runs the background service or is about to start it.');
+          out('To stop that: systemctl --user stop cctether');
+          return 0;
+        }
         out(r?.ok ? 'Stopped.' : 'Not running.');
+        if (comesBack) out('The background service will start it again in a few seconds. To keep it stopped: systemctl --user stop cctether');
         return 0;
       }
 
@@ -257,7 +284,6 @@ export async function main(argv) {
       }
 
       case 'version':
-      case '--version':
         out(VERSION);
         return 0;
 

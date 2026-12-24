@@ -127,12 +127,16 @@ export class Gateway extends EventEmitter {
 
   listen(port, host = '127.0.0.1') {
     return new Promise((resolve, reject) => {
-      const onError = (e) => reject(e);
-      this.#http.once('error', onError);
-      this.#http.listen(port, host, () => {
+      const onListening = () => {
         this.#http.off('error', onError);
         resolve(this.#http.address().port);
-      });
+      };
+      const onError = (e) => {
+        this.#http.off('listening', onListening); // the same server tries again while the port is taken
+        reject(e);
+      };
+      this.#http.once('error', onError);
+      this.#http.listen(port, host, onListening);
     });
   }
 

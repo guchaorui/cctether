@@ -7,10 +7,10 @@ import { createServer as createNetServer } from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, existsSync, rmSync, statSync, lstatSync, chmodSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { startGateway, makeExtension, sleep, EXT_ID } from './helpers.js';
+import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
 import { checkAddress } from '../src/check.js';
 import { runSetup, runCheck, normalizePublicUrl, shellJoin, caddySnippet, uploadsReport } from '../src/setup.js';
 import { renderUnit, sdQuote, UNIT_HEADER, UnitError, unitConfigDir, npmPrefixWritable } from '../src/system.js';
@@ -18,17 +18,6 @@ import { loadConfig, paths } from '../src/config.js';
 import { decodePairingCode } from '../src/pairing.js';
 import { adminRequest } from '../src/control.js';
 import { spawnDaemon } from '../src/shim.js';
-
-const CLI = fileURLToPath(new URL('../bin/cctether.js', import.meta.url));
-const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-
-async function freePort() {
-  const s = createNetServer();
-  await new Promise((r) => s.listen(0, '127.0.0.1', r));
-  const { port } = s.address();
-  await new Promise((r) => s.close(r));
-  return port;
-}
 
 // --- check ---------------------------------------------------------------------------------
 
@@ -126,102 +115,7 @@ test('setup: the systemd unit quotes paths and can drop the sandbox', () => {
   assert.equal(shellJoin(['/a/node', '/b c/cli.js', 'mcp']), "/a/node '/b c/cli.js' mcp");
 });
 
-// --- the whole flow, with systemctl / loginctl / claude / npm faked -------------------------
-
-/**
- * A sandbox: temp config dir, temp XDG_CONFIG_HOME for the unit file, temp Claude config, and a
- * fake `run` that records calls. systemctl start/restart really starts a daemon (from this source
- * tree), so the check step has something to talk to.
- */
-async function sandbox(t, { claude = true, systemd = true, linger = false, failSandbox = false, failStart = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'cct-setup-'));
-  const dir = join(root, 'h');
-  const bin = join(root, 'bin');
-  mkdirSync(bin);
-  if (claude) { writeFileSync(join(bin, 'claude'), '#!/bin/sh\n', { mode: 0o755 }); }
-  const env = {
-    PATH: bin, CCTETHER_HOME: dir, XDG_CONFIG_HOME: join(root, 'xdg'), CLAUDE_CONFIG_DIR: join(root, 'claude'), LANG: 'C.UTF-8',
-  };
-  mkdirSync(env.CLAUDE_CONFIG_DIR);
-  const port = await freePort();
-  const calls = [];
-  const P = paths(dir, env);
-  let active = false;
-  let mainPid = null;
-  let sandboxRejected = failSandbox;
-  let lastStatus = 0;
-  const unitPath = join(env.XDG_CONFIG_HOME, 'systemd', 'user', 'cctether.service');
-  const claudeJson = join(env.CLAUDE_CONFIG_DIR, '.claude.json');
-  const readClaude = () => { try { return JSON.parse(readFileSync(claudeJson, 'utf8')); } catch { return { mcpServers: {} }; } };
-
-  const startService = () => {
-    const unit = readFileSync(unitPath, 'utf8');
-    if (failStart) return { status: 1, stdout: '', stderr: 'Job for cctether.service failed.' };
-    if (sandboxRejected && unit.includes('ProtectSystem')) { lastStatus = 226; return { status: 1, stdout: '', stderr: 'Job failed.' }; }
-    // Like the unit setup writes: --takeover, so it replaces a copy started elsewhere.
-    mainPid = spawnDaemon(P, CLI, { ...process.env, ...env }, ['--takeover']);
-    active = true;
-    lastStatus = 0;
-    return { status: 0, stdout: '', stderr: '' };
-  };
-
-  const runFn = (cmd, args) => {
-    calls.push([cmd, ...args].join(' '));
-    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
-    if (cmd === 'systemctl') {
-      if (!systemd) return { status: 1, stdout: '', stderr: 'Failed to connect to bus' };
-      const a = args.slice(1);
-      if (a[0] === 'show-environment' || a[0] === 'daemon-reload' || a[0] === 'reset-failed') return ok();
-      if (a[0] === 'is-active') return ok(active ? 'active\n' : 'inactive\n');
-      if (a[0] === 'show') return ok(a.includes('MainPID') ? `${active ? mainPid : 0}\n` : `${lastStatus}\n`);
-      if (a[0] === 'enable') return ok();
-      if (a[0] === 'start') return active ? ok() : startService();
-      if (a[0] === 'restart') {
-        if (active) adminRequest(P.socket, { cmd: 'stop' });
-        return startService();
-      }
-    }
-    if (cmd === 'loginctl') return args[0] === 'show-user' ? ok(linger ? 'yes\n' : 'no\n') : { status: 1, stdout: '', stderr: 'denied' };
-    if (cmd === 'claude') {
-      const cfg = readClaude();
-      if (args[1] === 'add') {
-        if (cfg.mcpServers.cctether) return { status: 1, stdout: '', stderr: 'MCP server cctether already exists in user config' };
-        const dd = args.indexOf('--');
-        const e = args.indexOf('-e');
-        cfg.mcpServers.cctether = { type: 'stdio', command: args[dd + 1], args: args.slice(dd + 2), env: e > 0 ? Object.fromEntries([args[e + 1].split('=')]) : {} };
-        writeFileSync(claudeJson, JSON.stringify(cfg));
-        return ok('Added');
-      }
-      if (args[1] === 'remove') { delete cfg.mcpServers.cctether; writeFileSync(claudeJson, JSON.stringify(cfg)); return ok(); }
-    }
-    if (cmd === 'npm') return { status: 1, stdout: '', stderr: 'no npm in tests' };
-    return { status: 127, stdout: '', stderr: `${cmd}: not found` };
-  };
-
-  t.after(async () => {
-    await adminRequest(P.socket, { cmd: 'stop' });
-    await sleep(200);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  return {
-    root, dir, env, port, calls, P, unitPath, claudeJson, readClaude,
-    get active() { return active; },
-    get mainPid() { return mainPid; },
-    async setup(opts = {}, answers = [], extra = {}) {
-      const lines = [];
-      const prompts = [];
-      const code = await runSetup({
-        dir, version: VERSION, cliPath: CLI, opts: { port, ...opts }, env, platform: 'linux', runFn,
-        write: (l) => lines.push(l), interactive: true, showCode: true,
-        ask: async (p) => { prompts.push(p); if (!answers.length) throw new Error(`unexpected question: ${p}`); return answers.shift(); },
-        self: { kind: 'installed', binPath: join(root, 'global', 'bin', 'cctether'), cliPath: CLI, onPath: true },
-        ...extra,
-      });
-      return { code, out: lines.join('\n'), lines, prompts };
-    },
-  };
-}
+// --- the whole flow, with systemctl / loginctl / claude / npm faked (sandbox.js) --------------
 
 test('setup over HTTPS: asks, writes the service, adds to Claude Code, checks, prints the code', async (t) => {
   const sb = await sandbox(t);
@@ -402,6 +296,17 @@ test('setup from npx installs cctether first (or explains why it can’t)', asyn
   assert.match(out, /isn’t on your PATH/);
   assert.match(out, new RegExp(`claude mcp add -s user cctether -e CCTETHER_HOME=\\S+ -- ${join(prefix, 'bin', 'cctether').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} mcp`));
 
+  // With a node next to it (nvm, for example) both are named, and it isn't installed again.
+  symlinkSync(process.execPath, join(prefix, 'bin', 'node'));
+  calls.length = 0;
+  const lines1 = [];
+  assert.equal(await runSetup({
+    dir: sb.dir, version: VERSION, cliPath: npx.cliPath, self: npx, opts: { yes: true, mode: 'local' }, env,
+    platform: 'linux', runFn, write: (l) => lines1.push(l), interactive: false, ask: async () => '',
+  }), 0);
+  assert.ok(lines1.join('\n').includes(` -- ${join(prefix, 'bin', 'node')} ${join(prefix, 'bin', 'cctether')} mcp\n`));
+  assert.ok(!calls.some((c) => c.startsWith('npm install')));
+
   // Declining the install stops setup before anything else happens (an empty npm folder this time)
   const emptyPrefix = join(sb.root, 'npm-empty');
   mkdirSync(emptyPrefix);
@@ -430,11 +335,13 @@ test('setup from npx installs cctether first (or explains why it can’t)', asyn
 
 test('setup with --yes never replaces a different Claude Code entry, and checks flags before changing anything', async (t) => {
   const sb = await sandbox(t, { systemd: false });
-  writeFileSync(sb.claudeJson, JSON.stringify({ mcpServers: { cctether: { type: 'stdio', command: '/my/wrapper', args: ['mcp'], env: { HTTPS_PROXY: 'x' } } } }));
+  const wrapper = join(sb.root, 'wrapper');
+  writeFileSync(wrapper, '#!/bin/sh\n', { mode: 0o755 });
+  writeFileSync(sb.claudeJson, JSON.stringify({ mcpServers: { cctether: { type: 'stdio', command: wrapper, args: ['mcp'], env: { HTTPS_PROXY: 'x' } } } }));
   const r = await sb.setup({ yes: true, mode: 'local' });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /Kept it: --yes doesn’t replace it/);
-  assert.equal(sb.readClaude().mcpServers.cctether.command, '/my/wrapper');
+  assert.equal(sb.readClaude().mcpServers.cctether.command, wrapper);
 
   const sb2 = await sandbox(t, { systemd: false });
   const bad = await sb2.setup({ yes: true, mode: 'https' });
@@ -491,10 +398,10 @@ test('setup won’t silently take over a service unit written for another settin
 test('cctether check on its own: reports the service, the addresses and the browser', async (t) => {
   const sb = await sandbox(t, { systemd: false });
   const lines = [];
-  assert.equal(await runCheck({ dir: sb.dir, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 3, 'not set up');
+  assert.equal(await runCheck({ dir: sb.dir, cliPath: CLI, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 3, 'not set up');
   await sb.setup({ yes: true, mode: 'https', url: 'wss://cctether-test.invalid/cctether' });
   lines.length = 0;
-  assert.equal(await runCheck({ dir: sb.dir, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 1);
+  assert.equal(await runCheck({ dir: sb.dir, cliPath: CLI, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 1);
   const out = lines.join('\n');
   assert.match(out, /service is running/);
   assert.match(out, /answers, and it’s this computer’s cctether/);
@@ -503,13 +410,13 @@ test('cctether check on its own: reports the service, the addresses and the brow
 
   // A stale service version is pointed out
   lines.length = 0;
-  await runCheck({ dir: sb.dir, version: '99.0.0', write: (l) => lines.push(l), env: sb.env });
+  await runCheck({ dir: sb.dir, cliPath: CLI, version: '99.0.0', write: (l) => lines.push(l), env: sb.env });
   assert.match(lines.join('\n'), /The running service is version .*, but this is 99\.0\.0/);
 
   await adminRequest(sb.P.socket, { cmd: 'stop' });
   await sleep(300);
   lines.length = 0;
-  assert.equal(await runCheck({ dir: sb.dir, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 3);
+  assert.equal(await runCheck({ dir: sb.dir, cliPath: CLI, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 3);
   assert.match(lines.join('\n'), /isn’t running/);
 });
 
@@ -704,7 +611,7 @@ test('setup and check point out a group-writable folder above the uploads folder
 
   // check: the same, without asking; the exit code is about the address only.
   const lines = [];
-  assert.equal(await runCheck({ dir: sb.dir, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 0);
+  assert.equal(await runCheck({ dir: sb.dir, cliPath: CLI, version: VERSION, write: (l) => lines.push(l), env: sb.env }), 0);
   assert.match(lines.join('\n'), new RegExp(`To fix it, run:\\n\\s+chmod go-w -- ${sb.root}`));
   assert.equal(mode(sb.root), 0o770);
 
@@ -824,13 +731,13 @@ test('setup: answers that make no sense to the uploads question count as no, and
   assert.equal(r.prompts.length, 10, 'asked, ten times');
   assert.match(r.out, /Left as it is/);
   assert.equal(statSync(sb.root).mode & 0o777, 0o770);
-  assert.match(r.out, /cctether1:/, 'the connection code is still printed');
+  assert.match(r.out, /\(connection code\)/, 'the connection code is still printed');
   // The input ending at that question (Ctrl+D) is a no too.
   const d = await sb.setup({ mode: 'local' }, []);
   assert.equal(d.code, 0, d.out);
   assert.equal(d.prompts.length, 1);
   assert.match(d.out, /Left as it is/);
-  assert.match(d.out, /cctether1:/);
+  assert.match(d.out, /\(connection code\)/);
 });
 
 test('setup: the input ending (Ctrl+D) at a question stops cleanly, keeping what is done', async (t) => {

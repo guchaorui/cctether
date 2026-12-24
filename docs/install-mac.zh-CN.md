@@ -34,7 +34,7 @@
   - 拖出组，就收回来了。
 - **Claude 操作页面时，Chrome 顶部会出现「“cctether”已开始调试此浏览器」的提示条。** 这是 Chrome 的规定，正常。
   - 在提示条上点「取消」，cctether 会暂停。想恢复，点工具栏图标，再点 **继续**。
-- **随时可以暂停**：点工具栏图标，点 **暂停**。暂停时 Claude 碰不了任何页面。
+- **随时可以暂停**：点工具栏图标，点 **暂停**。暂停时 Claude 碰不了任何页面，正在做的事也会停下。
 - 弹窗里能看到最近 Claude 做了什么（点击、输入、截图……）。
 
 ## 五、出问题时看图标
@@ -54,6 +54,7 @@
 
 - **插件**：从商店装的，Chrome 会自己更新，不用管。配对信息会保留。
 - **服务器上的 cctether**：要单独更新。在服务器上运行 `npm install -g cctether@latest`，再运行 `systemctl --user restart cctether`，最后运行 `cctether check` 看一眼。
+  - 在服务器上换过 Node.js 版本的话，第二条改成 `cctether setup`（光重启还是旧的那份）。`cctether check` 也会提醒你。
 
 ## 七、从自己加载的版本换成商店版
 

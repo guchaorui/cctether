@@ -13,10 +13,9 @@ The official "Claude in Chrome" integration goes through Anthropic's relay (`bri
 - log in to Claude Code with an API key or `claude setup-token`;
 - use Claude through Amazon Bedrock, Google Cloud or Microsoft Foundry;
 - run Claude Code in WSL;
-- are on a network that can't reach the relay;
-- run Claude Code on a remote server while the browser is on your own computer.
+- are on a network that can't reach the relay.
 
-cctether works in all of these, because the browser connects to a service that you run yourself.
+cctether works in all of these, because the browser connects to a service that you run yourself. Claude Code can run on the same computer as the browser, or on a remote server.
 
 ## How it works
 
@@ -105,7 +104,7 @@ Step-by-step instructions for each are in [docs/connect.md](docs/connect.md).
 - To let Claude see a page you already have open, click the cctether button in the toolbar and click **Share**. Or drag the tab into the cctether group.
 - To take a tab back, click **Stop sharing**, or drag it out of the group.
 - While Claude works on a page, Chrome shows a bar: "“cctether” started debugging this browser". That is normal. Chrome requires it and it can't be hidden. If you click **Cancel** on that bar, cctether pauses.
-- You can **Pause** at any time from the toolbar button. While paused, Claude can't touch any page. Click **Resume** to continue.
+- You can **Pause** at any time from the toolbar button. While paused, Claude can't touch any page, and whatever it was doing stops, too. Click **Resume** to continue.
 - The popup lists recent activity: what Claude clicked, typed, read or captured.
 - If you answered yes to "use cctether by itself" in setup, Claude reaches for cctether whenever a task needs a browser. Otherwise, ask it to ("use the browser to check…"). The setting is a short marked note in `~/.claude/CLAUDE.md`; delete it to undo.
 
@@ -129,15 +128,15 @@ Run `cctether help` for the full text.
 | `cctether setup` | Sets everything up, step by step. Start here. Safe to run again. |
 | `cctether init [--port N] [--url URL]` | Creates the key and settings. Done automatically on first use. |
 | `cctether pair [--url URL]` | Shows the connection code to paste into the extension. |
-| `cctether check` | Tests that the extension's address reaches this computer's service, and that `upload_file` can use its folder. |
+| `cctether check` | Tests that the extension's address reaches this computer's service, that the background service and Claude Code start this copy of cctether, and that `upload_file` can use its folder. |
 | `cctether status [--json]` | Is the service running? Is a browser connected? |
 | `cctether rotate` | Makes a new key. The old connection code stops working at once. |
 | `cctether daemon [--takeover]` | Runs the service in the foreground. The systemd service runs it with `--takeover`, so it replaces a copy that Claude Code started. |
-| `cctether stop` | Stops the running service. |
+| `cctether stop` | Stops the running service. If you installed the background service, systemd starts it again: to keep it off, use `systemctl --user stop cctether`. |
 | `cctether mcp` | MCP server on stdin/stdout. Claude Code runs this. |
 | `cctether version` | Prints the version. |
 
-Options: `--url URL` is the address the extension should connect to (saved for next time), `--port N` is the local port (default 27182). For scripts, `setup` also takes `--yes`, `--mode local|ssh|https`, `--no-install`, `--no-service`, `--no-mcp`, `--claude-md` / `--no-claude-md` and `--lang en|zh`.
+Options: `--url URL` is the address the extension should connect to (saved for next time), `--port N` is the local port (default 27182). `--help` after any command only prints the help. For scripts, `setup` also takes `--yes`, `--mode local|ssh|https`, `--no-install`, `--no-service`, `--no-mcp`, `--claude-md` / `--no-claude-md` and `--lang en|zh`.
 
 Settings live in `$CCTETHER_HOME`, else `$XDG_CONFIG_HOME/cctether`, else `~/.config/cctether`.
 
@@ -212,6 +211,13 @@ More: [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md) and [docs/PROTOCOL.md
 1. `npm install -g cctether@latest`
 2. Restart it. With the background service: `systemctl --user restart cctether`. Without it: `cctether stop`. It starts again by itself when Claude Code needs it.
 
+In two cases, do something else:
+
+- **You switched to another version of Node.js since setup** (with nvm or fnm, for example). Then the background service and Claude Code still start the old copy of cctether. Instead of step 2, run `cctether setup` again in a terminal and say yes when it asks to replace the entry in Claude Code. Your key and settings are kept.
+- **Your Node.js comes from Volta.** Instead of both steps, run `npx cctether@latest setup`.
+
+Not sure? `cctether check` tells you when a restart isn't enough.
+
 Claude Code sessions that are already open don't need a restart: cctether tells them which tools are new or changed (from 0.6.2 on; a session started with an older cctether needs a restart to see new tools).
 
 **If you loaded the extension yourself:** download the new zip, replace the contents of your `cctether-extension` folder with the new files, then click the reload button on the cctether card at `chrome://extensions`.
@@ -225,6 +231,7 @@ Your pairing is kept either way.
 - "This server couldn't prove it's yours", or "The server no longer accepts this browser": the key changed (for example after `cctether rotate`). Run `cctether pair` and pair again with the new code.
 - "Another browser took over": the service works with one browser at a time. Click **Reconnect here** to switch back.
 - "Please update the extension" or "Please update cctether on your server": see [Updating](#updating).
+- "Port 27182 on this computer is already used": another program has the port, or another user's cctether. Run the command that the message gives (`cctether setup --port ...`), then pair again with the new code.
 - More about each connection setup: [docs/connect.md](docs/connect.md).
 
 ## Does it cost much?
@@ -237,6 +244,8 @@ Your pairing is kept either way.
 
 - Iframes from other sites, and sandboxed ones, can't be read or searched; their console messages and network requests aren't available either. Same-origin iframes work like the page itself, except that capturing all of what scrolls inside one in a single screenshot isn't supported yet, and iframes rotated, scaled or zoomed with CSS can be read but not clicked by position.
 - Closed shadow DOM can't be read. Open shadow DOM can: `read_page` (text and the interactive list), `wait_for` text and finding by text see inside. CSS selectors, and the HTML from `read_page`, don't reach into it.
+- The text of a PDF can't be read, because Chrome doesn't let extensions into its PDF viewer. Screenshots of a PDF work.
+- If you sign in with a password that is known from a data leak, Chrome may show its own warning about it. Until that is closed, clicks on the page do nothing. cctether can't see or close it, so close it yourself.
 - `reload_extension` applies code changes, but not `manifest.json` changes. For those, click reload on `chrome://extensions` yourself.
 - Very long full-page screenshots are scaled down (to stay under the image size limit), so they come out narrow.
 - `resize_viewport` gives a narrow desktop viewport, not a phone emulation: the user agent, touch and pixel ratio stay as they are, so it checks the layout at that width, not everything a real phone does.
@@ -255,9 +264,9 @@ Both should work, but nobody has tried them yet. Feedback is welcome: [open an i
 
 ## Uninstall
 
-1. `claude mcp remove -s user cctether`, and if setup added it, the cctether note in `~/.claude/CLAUDE.md`
+1. `claude mcp remove -s user cctether`, and if setup added it, delete the cctether note in `~/.claude/CLAUDE.md`. Then close the Claude Code sessions that are open: they would start the service again.
 2. If you installed the background service: `systemctl --user disable --now cctether`, then delete `~/.config/systemd/user/cctether.service`.
-3. `npm uninstall -g cctether`
+3. `cctether stop`, then `npm uninstall -g cctether`. Don't leave out the first: otherwise the service goes on running and keeps its port, and cctether can't start when you install it again.
 4. Delete the config folder: `~/.config/cctether` (or `$CCTETHER_HOME` if you set it). It also holds the scripts and uploads folders.
 5. In Chrome, remove the extension on `chrome://extensions`. If you loaded it yourself, also delete the `cctether-extension` folder.
 

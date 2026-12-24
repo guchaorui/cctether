@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  WS_PATH, paths, loadConfig, initConfig, saveConfig, serverUrl, localUrl, isValidServerUrl,
+  DEFAULT_PORT, WS_PATH, configDir, paths, loadConfig, initConfig, saveConfig, serverUrl, localUrl, isValidServerUrl,
 } from './config.js';
 import { encodePairingCode, keyFingerprint } from './pairing.js';
 import { adminRequest } from './control.js';
@@ -29,9 +29,11 @@ export function createStyle(enabled) {
   return { bold, dim, green, red, yellow, cyan, ok: green('✓'), bad: red('✗'), warn: yellow('!'), dot: dim('·') };
 }
 
+/** The left margin of what setup and check print. */
+const BODY = '     ';
+
 /** Text shared by setup and check: prints lines with a fixed left margin. */
 export function createPrinter(write, style) {
-  const BODY = '     ';
   return {
     blank: () => write(''),
     title: (s, sub) => { write(''); write(`  ${style.bold(s)}`); if (sub) write(`  ${style.dim(sub)}`); },
@@ -74,6 +76,7 @@ export async function runSetup(c) {
   const out = createPrinter(c.write, style);
   const startDaemon = c.startDaemon ?? spawnDaemon;
   const P = paths(c.dir, env);
+  const setupHow = sys.setupCommand(c.cliPath, env);
 
   if (platform === 'win32') {
     c.write(t('setup.windows'));
@@ -109,7 +112,7 @@ export async function runSetup(c) {
     if (opts.yes) return yesAnswer;
     for (let tries = 0; ; tries++) {
       if (tries >= MAX_TRIES) throw new TooManyTries();
-      const a = (await c.ask(`${BODY_PROMPT(style)}${question} ${style.dim(`[${def ? t('setup.yes') : t('setup.no')}]`)} `)).trim().toLowerCase();
+      const a = (await c.ask(`${BODY_PROMPT(style)}${question.replace(/\n/g, `\n${BODY}`)} ${style.dim(`[${def ? t('setup.yes') : t('setup.no')}]`)} `)).trim().toLowerCase();
       if (!a) return def;
       if (['y', 'yes', '是', '好', '要'].includes(a)) return true;
       if (['n', 'no', '否', '不', '不要'].includes(a)) return false;
@@ -151,6 +154,13 @@ export async function runSetup(c) {
 
     // 2. Key ----------------------------------------------------------------------------------
     out.step(2, t('step.key'));
+    // Before anything is saved or asked: a service that runs well stays as it is.
+    const before = loadConfig(c.dir);
+    const wantedPort = opts.port ?? before?.port ?? DEFAULT_PORT;
+    if (await portTaken(P, wantedPort) && !(await unitMayHavePort({ P, env, runFn }))) {
+      out.line(await portTakenText(t, { P, cfg: before, port: wantedPort, env, runFn, how: setupHow }));
+      return 1;
+    }
     let { cfg, created } = initConfig(c.dir, { port: opts.port });
     if (opts.port !== undefined && opts.port !== cfg.port) {
       cfg.port = opts.port;
@@ -201,6 +211,7 @@ export async function runSetup(c) {
     } else {
       // Same computer or SSH tunnel: the local address, or a local one given by hand (another port).
       publicUrl = flagUrl?.url ?? (cfg.publicUrl && isLocalUrl(cfg.publicUrl) ? cfg.publicUrl : null);
+      if (publicUrl === localUrl(cfg)) publicUrl = null; // the usual one: not saved, so it follows a new --port
     }
 
     if (cfg.publicUrl !== publicUrl) {
@@ -210,7 +221,8 @@ export async function runSetup(c) {
     await adminRequest(P.socket, { cmd: 'reload' }); // a running service picks up the address
     const url = serverUrl(cfg);
     if (mode === 'local') out.line(t('mode.local.note', { url }));
-    if (mode === 'ssh') out.line(t('mode.ssh.note', { url, port: cfg.port }));
+    if (mode === 'local' && localPort(cfg) !== cfg.port) out.line(t('mode.local.otherPort', { port: cfg.port, cmd: localCommand(cfg, setupHow) }));
+    if (mode === 'ssh') out.line(t('mode.ssh.note', { url, local: localPort(cfg), port: cfg.port }));
     if (mode === 'https') {
       const u = new URL(publicUrl);
       out.line(t('mode.https.proxy', { url: publicUrl, port: cfg.port }));
@@ -229,9 +241,9 @@ export async function runSetup(c) {
       const remote = mode !== 'local';
       const want = opts.service === false ? false
         : await yn(t(remote || hadUnit ? 'service.ask.remote' : 'service.ask.local'), remote || hadUnit);
-      if (!want) out.line(t('service.skipped'));
+      if (!want) out.line(hadUnit ? t('service.stays', { path: unitPath, rm: shellJoin(['rm', unitPath]) }) : t('service.skipped'));
       else {
-        const r = await installService({ c, t, out, yn, runFn, P, self, unitPath, cfg });
+        const r = await installService({ c, t, out, yn, runFn, env, P, self, unitPath, cfg, setupHow });
         managed = r.managed;
         if (!r.ok) problems = true;
       }
@@ -247,7 +259,7 @@ export async function runSetup(c) {
     else if (!sys.findOnPath('claude', env)) {
       const json = JSON.stringify({ command: cmd[0], args: cmd.slice(1), ...(customHome ? { env: { CCTETHER_HOME: c.dir } } : {}) });
       out.line(t('claude.missing', { cmd: addLine, json }));
-    } else if (!(await registerWithClaude({ t, out, yn, runFn, env, cmd, dir: c.dir, customHome, yes: !!opts.yes }))) {
+    } else if (!(await registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir: c.dir, customHome, yes: !!opts.yes }))) {
       problems = true;
     } else {
       // Only once Claude Code has the tools: the note tells Claude to use them.
@@ -256,7 +268,7 @@ export async function runSetup(c) {
 
     // 6. Check --------------------------------------------------------------------------------
     out.step(6, t('step.check'));
-    const up = await ensureRunning({ t, out, runFn, env, P, cfg, version: c.version, self, managed, startDaemon });
+    const up = await ensureRunning({ t, out, runFn, env, P, cfg, version: c.version, self, managed, startDaemon, setupHow });
     if (!up) problems = true;
     else {
       const results = await checkUrls({ t, out, cfg, publicUrl: mode === 'https' ? publicUrl : null });
@@ -300,7 +312,7 @@ class TooManyTries extends Error {}
 /** Failures that can come from a server that can't reach its own public address. */
 const HAIRPIN_REASONS = new Set(['timeout', 'refused', 'closed', 'error']);
 
-const BODY_PROMPT = (style) => `     ${style.cyan('?')} `;
+const BODY_PROMPT = (style) => `${BODY}${style.cyan('?')} `;
 
 function isLocalUrl(u) {
   try {
@@ -367,7 +379,10 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
   const binPath = join(prefix, 'bin', 'cctether');
   const describe = () => {
     const self = sys.locateSelf({ cliPath: binPath, env, runFn });
-    return { kind: 'installed', binPath, cliPath: self.cliPath, onPath: sys.findOnPath('cctether', env, { skipNpx: true }) === binPath };
+    return {
+      kind: 'installed', binPath, pair: self.pair, cliPath: self.cliPath,
+      onPath: sys.sameFile(sys.findOnPath('cctether', env, { skipNpx: true }) ?? '', binPath),
+    };
   };
   const existingVersion = sys.versionAt(binPath);
   if (existingVersion === c.version) {
@@ -404,7 +419,7 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
  * Write and start the systemd user service. Returns { ok, managed }: managed means systemd now runs
  * this cctether; ok is false when something failed (a kept unit isn't a failure).
  */
-async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) {
+async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cfg, setupHow }) {
   const unitArgs = { nodePath: process.execPath, cliPath: self.cliPath, configDir: c.dir, socketPath: P.socket };
   let content;
   try {
@@ -440,7 +455,10 @@ async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) 
   const needsStart = !active || changed || st?.version !== c.version || !st?.ok || st.pid !== sys.serviceMainPid(runFn);
   if (needsStart) {
     // If Claude Code started a copy of the service, the one systemd starts takes over from it.
-    let r = runFn('systemctl', ['--user', active ? 'restart' : 'start', sys.UNIT_NAME]);
+    // A unit that was there may be trying to start over and over (its files were gone) or have given
+    // up: `start` would leave the first as it is, and be refused for the second.
+    if (existing !== null) runFn('systemctl', ['--user', 'reset-failed', sys.UNIT_NAME]);
+    let r = runFn('systemctl', ['--user', existing !== null ? 'restart' : 'start', sys.UNIT_NAME]);
     let up = r.status === 0 && await waitForManaged(P, cfg, runFn);
     if (!up && sys.serviceExitStatus(runFn) === 226) {
       // 226/NAMESPACE: this system doesn't allow the file-system sandbox for user services.
@@ -453,6 +471,7 @@ async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) 
     if (!up) {
       const detail = (r.stderr || r.error?.message || '').trim().split('\n')[0] || `systemctl --user start ${sys.UNIT_NAME}`;
       out.line(t('service.failed', { detail }));
+      if (await portTaken(P, cfg.port)) out.line(await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how: setupHow }));
       return { ok: false, managed: false };
     }
   }
@@ -464,38 +483,93 @@ async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) 
   return { ok: true, managed: true };
 }
 
-/** Add cctether to Claude Code. Returns false if that failed. */
-async function registerWithClaude({ t, out, yn, runFn, env, cmd, dir, customHome, yes }) {
+/** Add cctether to Claude Code. Returns false if it doesn't have a working one afterwards. */
+async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, customHome, yes }) {
   const wantEnv = customHome ? { CCTETHER_HOME: dir } : {};
+  const addArgs = ['mcp', 'add', '-s', 'user', 'cctether', ...(customHome ? ['-e', `CCTETHER_HOME=${dir}`] : []), '--', ...cmd];
+  const failed = (r) => {
+    out.line(t('claude.failed', { detail: firstLine(r) }));
+    return false;
+  };
   const current = sys.claudeRegistration(env);
-  const same = (r) => r && r.command === cmd[0] && isDeepStrictEqual(r.args, cmd.slice(1))
-    && (r.env?.CCTETHER_HOME ?? null) === (wantEnv.CCTETHER_HOME ?? null);
-  if (same(current)) {
+  if (!current) {
+    const r = runFn('claude', addArgs);
+    if (r.status !== 0) return failed(r);
+    out.line(t('claude.added'));
+    return true;
+  }
+  const words = [current.command, ...current.args];
+  if (isDeepStrictEqual(words, cmd) && (current.env.CCTETHER_HOME ?? null) === (wantEnv.CCTETHER_HOME ?? null)) {
     out.line(t('claude.same'));
     return true;
   }
-  const addArgs = ['mcp', 'add', '-s', 'user', 'cctether', ...(customHome ? ['-e', `CCTETHER_HOME=${dir}`] : []), '--', ...cmd];
-  let r = runFn('claude', addArgs);
-  if (r.status !== 0 && /already exists/i.test(r.stdout + r.stderr)) {
-    const old = current ? shellJoin([current.command, ...current.args]) : '?';
-    // Someone set this up differently on purpose, maybe: --yes never replaces it.
+  const old = current.command === undefined ? String(current.raw.url ?? '?') : shellJoin(words);
+  // The files of an entry that setup itself made, and nobody changed since.
+  const own = sys.setupsOwn(current.raw, wantEnv);
+  const gone = sys.checkCommand([current.command ?? null, ...current.args], { cliPath: self.cliPath, version: null })?.gone;
+  // The same cctether, only without its node: what setup registered before 0.11.0.
+  const oldForm = own && !own.node && self.pair && sys.sameFile(own.cctether, self.cliPath);
+  if (!oldForm && !(yes && own && gone)) {
+    // Someone set this up differently on purpose, maybe: --yes doesn't replace it.
     if (yes) {
-      out.line(t('claude.keptYes', { old, new: shellJoin(cmd) }));
-      return true;
+      out.line(gone ? t('claude.keptGone', { old, path: gone }) : t('claude.keptYes', { old, new: shellJoin(cmd) }));
+      return !gone;
     }
+    if (gone) out.line(t('claude.isGone', { path: gone }));
     if (!(await yn(t('claude.replace', { old, new: shellJoin(cmd) }), true))) {
       out.line(t('claude.kept'));
       return true;
     }
+  }
+  const r = await replaceRegistration({ runFn, env, addArgs, old: current.raw, dir });
+  if (r.ok) out.line(oldForm ? t('claude.withNode') : own && gone ? t('claude.wasGone', { path: gone }) : t('claude.added'));
+  else if (r.saved) out.line(t('claude.lost', { detail: r.detail, path: r.saved, cmd: `claude mcp add-json -s user cctether "$(cat ${shellJoin([r.saved])})"` }));
+  else out.line(t('claude.notReplaced', { detail: r.detail, old }));
+  if (r.signal) process.kill(process.pid, r.signal);
+  return r.ok;
+}
+
+/** What ends setup from outside: Ctrl-C, `kill`, and a terminal or SSH connection that is closed. */
+const END_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+const firstLine = (r) => (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0];
+
+/**
+ * Put a new registration in the place of the old one. `claude mcp add` doesn't overwrite, so the old
+ * one has to go first; if the new one can't be added then, the old one is put back.
+ * @param {object} old  the old registration as it stands in Claude Code's file
+ * @returns {Promise<{ ok: boolean, detail?: string, saved?: string, signal?: string }>}  saved: it could
+ *   not be put back; this file has it. signal: one that came meanwhile and is still to be obeyed
+ */
+async function replaceRegistration({ runFn, env, addArgs, old, dir }) {
+  // Nothing may end setup between taking away and putting back. (Ctrl-C and a closed terminal also
+  // end the `claude` that is running: then the old one is put back.)
+  let signal;
+  const hold = (s) => { signal ??= s; };
+  for (const s of END_SIGNALS) process.on(s, hold);
+  const replace = async () => {
     runFn('claude', ['mcp', 'remove', '-s', 'user', 'cctether']);
-    r = runFn('claude', addArgs);
+    const r = runFn('claude', addArgs);
+    if (r.status === 0) return { ok: true };
+    const detail = firstLine(r);
+    const back = ['mcp', 'add-json', '-s', 'user', 'cctether', JSON.stringify(old)];
+    for (let i = 0; i < 3 && !sys.claudeRegistration(env); i++) {
+      if (i) await sleep(500); // another Claude Code may have had the file
+      runFn('claude', back);
+    }
+    if (sys.claudeRegistration(env)) return { ok: false, detail };
+    const saved = join(dir, 'claude-code-entry.json');
+    writeFileSync(saved, JSON.stringify(old) + '\n', { mode: 0o600 });
+    return { ok: false, detail, saved };
+  };
+  try {
+    const result = await replace();
+    // One that came while `claude` ran is told in the next turn of the event loop: this lets a whole one pass.
+    for (let i = 0; i < 2; i++) await new Promise(setImmediate);
+    return { ...result, signal };
+  } finally {
+    for (const s of END_SIGNALS) process.off(s, hold);
   }
-  if (r.status === 0) {
-    out.line(t('claude.added'));
-    return true;
-  }
-  out.line(t('claude.failed', { detail: (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0] }));
-  return false;
 }
 
 /** Optionally tell Claude, in its personal CLAUDE.md, to use cctether for browser tasks by itself. */
@@ -560,7 +634,7 @@ async function waitForManaged(P, cfg, runFn, ms = 12_000) {
 }
 
 /** Make sure a service of this version runs on the configured port. Returns true when one answers. */
-async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, managed, startDaemon }) {
+async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, managed, startDaemon, setupHow }) {
   let st = await adminRequest(P.socket, { cmd: 'status' });
   if (st?.ok && st.version === version && st.port === cfg.port) {
     out.line(t('check.service.up', { version: st.version, pid: st.pid }));
@@ -571,7 +645,9 @@ async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, manage
   else if (restarting && sys.serviceActive(runFn)) {
     // A service unit setup didn't write (or wasn't allowed to replace) runs it: don't fight it.
     out.line(t('check.service.up', { version: st.version, pid: st.pid }));
-    if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how: 'systemctl --user restart cctether' }));
+    const wrong = unitTrouble(t, sys.readUnit(P.dir, env), { env, cliPath: self.cliPath, version, how: setupHow });
+    if (wrong) out.line(wrong.text);
+    else if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how: 'systemctl --user restart cctether' }));
     if (st.port !== cfg.port) out.line(t('check.service.port', { running: st.port, port: cfg.port, how: 'systemctl --user restart cctether' }));
     return true;
   } else if (restarting) {
@@ -582,12 +658,81 @@ async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, manage
   const up = await waitForService(P, cfg);
   st = up ? await adminRequest(P.socket, { cmd: 'status' }) : null;
   if (!st?.ok) {
-    out.line(t('check.startFailed'));
+    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how: setupHow }) : t('check.startFailed'));
     return false;
   }
   out.line(t(restarting ? 'check.restarted' : 'check.started', { version: st.version, port: st.port }));
   if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how: 'systemctl --user restart cctether' }));
   return true;
+}
+
+/**
+ * Something has the port, and it isn't the service of these settings. Asked more than once: a
+ * service that is just starting has its port a moment before it answers.
+ */
+async function portTaken(P, port) {
+  for (let i = 0; i < 3; i++) {
+    if (i) await sleep(400);
+    const st = await adminRequest(P.socket, { cmd: 'status' });
+    if (st?.ok && st.port === port) return false;
+    if (!(await sys.isListening(port))) return false;
+  }
+  return true;
+}
+
+/**
+ * Is it perhaps systemd's service that has the port? Then step 4 can help: it restarts one that
+ * doesn't answer, and can replace one with the settings of another folder.
+ */
+async function unitMayHavePort({ P, env, runFn }) {
+  if (!sys.serviceActive(runFn)) return false;
+  return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
+}
+
+/**
+ * What to say and do about a taken port. The service of these settings can have it and only be out
+ * of reach for commands (its control socket was deleted, it hangs): then a restart helps, and another
+ * port would only mean pairing again.
+ * @param {object | null} cfg  the settings, if there are any yet
+ */
+async function portTakenText(t, { P, cfg, port, env, runFn, how }) {
+  const own = cfg && (await checkAddress({ url: localUrl({ port }), key: cfg.key, extensionId: cfg.extensionIds[0], timeoutMs: 3000 })).ok;
+  if (!own) return t('port.taken', { port, cmd: `${how} --port ${await sys.freePortAfter(port)}` });
+  const bySystemd = sys.readUnit(P.dir, env) && sys.serviceActive(runFn);
+  return t('port.own', { port, socket: P.socket, what: t(bySystemd ? 'port.own.systemd' : 'port.own.process', { cmd: sys.whoListens(port) }) });
+}
+
+/** The port in the connection code, when that has a local address: the browser's end of an SSH tunnel can differ. */
+function localPort(cfg) {
+  return cfg.publicUrl?.startsWith('ws:') ? Number(new URL(cfg.publicUrl).port || 80) : cfg.port; // only a local one is ws:
+}
+
+const localCommand = (cfg, how) => `${how} --mode local --url ${localUrl(cfg)}`;
+
+/**
+ * Does the service unit start this copy of cctether? If not, a restart changes nothing.
+ * @returns {{ text: string, gone: boolean, ours: boolean } | null}
+ */
+function unitTrouble(t, unit, { env, cliPath, version, how }) {
+  const r = unit && sys.checkCommand(unit.command, { cliPath, version, env });
+  if (!r) return null;
+  const text = [
+    r.gone ? t('check.unit.gone', { path: r.gone }) : t('check.unit.other', { path: r.other, other: r.version, version }),
+    unit.ours ? t('check.unit.fix', { how }) : t('check.unit.fixYours', { unit: unit.path, path: cliPath }),
+  ].join('\n');
+  return { text, gone: !!r.gone, ours: unit.ours };
+}
+
+/** The same for what Claude Code starts, if that is for these settings. */
+function claudeTrouble(t, { dir, env, cliPath, version, how }) {
+  const reg = sys.claudeRegistration(env);
+  if (!reg || resolve(String(reg.env.CCTETHER_HOME || configDir({ ...env, CCTETHER_HOME: '' }))) !== resolve(dir)) return null;
+  const r = sys.checkCommand([reg.command ?? null, ...reg.args], { cliPath, version, env });
+  if (!r) return null;
+  return {
+    text: r.gone ? t('check.claude.gone', { path: r.gone, how }) : t('check.claude.other', { path: r.other, other: r.version, version, how }),
+    gone: !!r.gone,
+  };
 }
 
 /** Try the local address and, if there is one, the public address. */
@@ -610,39 +755,58 @@ export async function checkUrls({ t, out, cfg, publicUrl }) {
 }
 
 /** `cctether check` on its own. Returns the exit code: 0 all good, 1 a check failed, 3 not running. */
-export async function runCheck({ dir, version, write, color, lang, env = process.env, runFn = sys.run }) {
+export async function runCheck({ dir, version, cliPath, write, color, lang, env = process.env, runFn = sys.run }) {
   const style = createStyle(!!color);
   const t = createText(pickLanguage(lang, env), style);
   const out = createPrinter(write, style);
   const P = paths(dir, env);
   out.title(t('check.title'));
   out.blank();
+  const how = sys.setupCommand(cliPath, env);
   const cfg = loadConfig(dir);
   if (!cfg) {
-    out.line(t('check.notSetUp'));
+    out.line(t('check.notSetUp', { how }));
     out.blank();
     return 3;
   }
-  const hasUnit = existsSync(sys.unitFile(env));
-  const st = await adminRequest(P.socket, { cmd: 'status' });
+  const unit = sys.readUnit(dir, env);
+  const badUnit = unitTrouble(t, unit, { env, cliPath, version, how });
+  const badEntry = claudeTrouble(t, { dir, env, cliPath, version, how });
+  let st = await adminRequest(P.socket, { cmd: 'status' });
+  const taken = !st?.ok && await portTaken(P, cfg.port);
+  if (!st?.ok && !taken) st = await adminRequest(P.socket, { cmd: 'status' }); // it was just starting, maybe
   if (!st?.ok) {
-    out.line(t('check.service.down', { how: hasUnit ? 'systemctl --user start cctether' : 'cctether daemon' }));
+    if (taken) out.line(await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }));
+    else if (badUnit?.gone) out.line(t('check.service.downNow'));
+    else out.line(t('check.service.down', { how: unit ? 'systemctl --user start cctether' : 'cctether daemon' }));
+    if (badUnit) out.line(badUnit.text);
+    if (badEntry) out.line(badEntry.text);
     out.blank();
     return 3;
   }
   out.line(t('check.service.up', { version: st.version, pid: st.pid }));
-  const how = hasUnit && sys.serviceActive(runFn) ? 'systemctl --user restart cctether' : 'cctether stop';
-  if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how }));
-  if (st.port !== cfg.port) out.line(t('check.service.port', { running: st.port, port: cfg.port, how }));
+  const bySystemd = unit && sys.serviceActive(runFn);
+  const restart = bySystemd ? 'systemctl --user restart cctether' : 'cctether stop';
+  // Whoever starts the service has another copy: restarting it would only bring back the same one.
+  const wrong = bySystemd ? badUnit : badEntry;
+  if (st.version !== version && !wrong) out.line(t('check.service.old', { running: st.version, version, how: restart }));
+  if (st.port !== cfg.port) {
+    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }) : t('check.service.port', { running: st.port, port: cfg.port, how: wrong ? how : restart }));
+  }
+  if (badUnit) out.line(badUnit.text);
+  if (badEntry) out.line(badEntry.text);
   const publicUrl = cfg.publicUrl && !isLocalUrl(cfg.publicUrl) ? cfg.publicUrl : null;
   const r = await checkUrls({ t, out, cfg, publicUrl });
   if (publicUrl && !r.publicOk && r.localOk && HAIRPIN_REASONS.has(r.publicReason)) out.line(style.dim(t('check.hairpin')));
+  if (localPort(cfg) !== cfg.port) {
+    out.line(t('check.localPort', { url: cfg.publicUrl, local: localPort(cfg), port: cfg.port, cmd: localCommand(cfg, how) }));
+  }
   await uploadsReport({ t, out, style, P, dir, ask: null });
   const b = st.browser;
   if (b?.connected) out.line(t('check.browser.connected', { browser: b.info?.browser ?? '?', extension: b.info?.extension ?? '?' }));
   else out.line(t('check.browser.none'));
   out.blank();
-  return r.localOk && (!publicUrl || r.publicOk) ? 0 : 1;
+  return r.localOk && (!publicUrl || r.publicOk) && !badUnit?.gone && !badEntry?.gone ? 0 : 1;
 }
 
 // --- upload_file's folder (SPEC §8.1 step 6, §8.2) ---------------------------------------------

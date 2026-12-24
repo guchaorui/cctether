@@ -1,12 +1,13 @@
 // The resident service: extension entrance + control entrance (SPEC §4.1).
 
-import { loadConfig, initConfig, paths, trustProxy, WS_PATH } from './config.js';
+import { loadConfig, initConfig, paths, trustProxy, WS_PATH, ConfigError } from './config.js';
 import { keyFingerprint } from './pairing.js';
 import { Gateway } from './gateway.js';
 import { startControl, adminRequest, AlreadyRunningError } from './control.js';
 import { createMcpSession, isSessionId, lineSplitter } from './mcp.js';
 import { scriptsDir, ensureScriptsDir } from './evalfile.js';
 import { uploadsDir, ensureUploadsDir, uploadsDirStatus } from './uploads.js';
+import { freePortAfter } from './system.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -37,7 +38,8 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
       }
       await sleep(100);
     }
-    throw new Error(`Port ${port} on 127.0.0.1 is used by another program. Set a different "port" in ${P.config}, then run \`cctether pair\` again and paste the new code into the extension.`);
+    // No stack trace: whoever starts this by hand to see what is wrong should see just that.
+    throw new ConfigError(`Port ${port} on 127.0.0.1 is used by another program, or by a cctether with other settings (another user’s, for example). Choose another port with \`cctether setup --port ${await freePortAfter(port)}\`, then paste the new connection code (\`cctether pair\`) into the extension.`);
   }
 
   const startedAt = Date.now();
