@@ -37,6 +37,9 @@ const PAGES = {
   '/hover-fade': page('Mail', row(), `${ROW} .acts { opacity: 0; transition: opacity .15s } .row:hover .acts { opacity: 1 }`),
   '/hover-script': page('Mail', `${row('')}<script>row.addEventListener('mouseenter', () => setTimeout(() => row.insertAdjacentHTML('beforeend', '<div class="acts"><button id="del">Delete</button></div>')));
     row.addEventListener('mouseleave', () => row.querySelector('.acts')?.remove());</script>`, ROW),
+  // This one stays a moment after the mouse has gone, as many menus do.
+  '/hover-stays': page('Mail', `${row('')}<script>let gone; row.addEventListener('mouseenter', () => { clearTimeout(gone); if (!row.querySelector('.acts')) row.insertAdjacentHTML('beforeend', '<div class="acts"><button id="del">Delete</button></div>'); });
+    row.addEventListener('mouseleave', () => { gone = setTimeout(() => row.querySelector('.acts')?.remove(), 300); });</script>`, ROW),
   // Buttons in the middle of a tile: there only under the mouse, or transparent until then.
   '/tiles': page('Shop', ['added', 'faded'].map((c) => `<a id="${c}" class="tile" href="#${c}">Shirt <button id="quick-${c}" type="button">Quick view</button></a>`).join(''),
     '.tile { display: block; position: relative; width: 200px; height: 200px; margin: 20px } .tile button { position: absolute; inset: 0; width: 100% } #added:not(:hover) button { display: none } #faded button { opacity: 0; transition: opacity .15s } #faded:hover button { opacity: 1 }'),
@@ -197,7 +200,7 @@ const refIn = (t) => Number(t.match(/\(ref (\d+)\)/)[1]);
 
 // ---- only there under the mouse --------------------------------------------------------------------
 
-for (const path of ['/hover-css', '/hover-fade', '/hover-script']) {
+for (const path of ['/hover-css', '/hover-fade', '/hover-script', '/hover-stays']) {
   test(`a button that a row shows only under the mouse takes no click meant for what it covers (${path})`, async () => {
     await open(path);
     // The second time the mouse is on the row already, and the button is there from the start.
@@ -213,7 +216,7 @@ for (const path of ['/hover-css', '/hover-fade', '/hover-script']) {
     assert.match(await ok('click', { text: 'Bank statement' }), /^Clicked span "Bank statement" at/);
     assert.deepEqual(await got(), ['row', 'subject']);
     const ref = refIn(await fails('click', { selector: '#date' }, 'no_element'));
-    if (path !== '/hover-script') {
+    if (!['/hover-script', '/hover-stays'].includes(path)) {
       assert.match(await ok('click', { ref }), /^Clicked button "Delete" at/);
       assert.deepEqual(await got(), ['del']);
     }

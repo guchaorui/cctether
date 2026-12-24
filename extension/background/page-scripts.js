@@ -1916,12 +1916,15 @@ export function cctetherPageLib() {
     setTimeout(r, 200);
   });
 
-  /** After the mouse left: wait until the control o.ctl has faded out or gone, or nothing about it changes any more (then it stays). */
+  /**
+   * After the mouse left: wait until the control o.ctl can't be seen any more. If it is still there
+   * after a while, it is there without the mouse, too. (Many menus stay 0.3 s after the mouse has gone.)
+   */
   async function clickAway(o) {
-    for (const until = performance.now() + 500; performance.now() < until;) {
+    for (const until = performance.now() + 700; performance.now() < until;) {
       await nextFrame();
       const c = o.doc === docToken ? refEl(o.ctl) : null;
-      if (!c || !c.checkVisibility({ opacityProperty: true, checkOpacity: true }) || !fades(c)) break;
+      if (!c || !c.checkVisibility({ opacityProperty: true, checkOpacity: true, visibilityProperty: true })) break;
     }
     return true;
   }
