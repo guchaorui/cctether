@@ -872,8 +872,8 @@ export function cctetherPageLib() {
     return norm(t);
   }
 
-  /** The name of el; `own`: the text it shows, which names it if nothing before that does. */
-  function accName(el, own = textOf(el)) {
+  /** The name of el; `own`: the text it shows, which names it if nothing before that does; `inside`: also by labelsInside. */
+  function accName(el, own = textOf(el), inside = true) {
     const lb = el.getAttribute('aria-labelledby');
     if (lb) { const t = textOfIds(el, lb); if (t) return t; }
     const al = el.getAttribute('aria-label');
@@ -899,7 +899,7 @@ export function cctetherPageLib() {
     if (!t) { const img = el.querySelector('img[alt]'); if (img) t = norm(img.alt); }
     if (!t) { const st = el.querySelector('svg title'); if (st) t = norm(st.textContent); }
     if (!t) t = norm(el.getAttribute('title') || '');
-    if (!t && iconOnly(el)) t = labelsInside(el);
+    if (!t && inside && iconOnly(el)) t = labelsInside(el);
     return t;
   }
 
@@ -1010,8 +1010,9 @@ export function cctetherPageLib() {
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'head']);
 
   /**
-   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot }] (see
-   * tierOf; viaSlot: a control inside a component that matches by the text a slot shows).
+   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot, weak }]
+   * (see tierOf; viaSlot: a control inside a component that matches by the text a slot shows; weak:
+   * only a label in a picture says it).
    * Without a selector: the innermost elements whose visible text holds it, each replaced by the
    * nearest link/button/option around it that has the same text; and interactive elements whose
    * name (aria-label, alt, placeholder...) matches. Goes through the flat tree, so open shadow
@@ -1106,12 +1107,13 @@ export function cctetherPageLib() {
         if (top) walk(top);
       }
     }
-    // The labels in a picture last: what else says the same is more likely what was meant, also when
-    // only the label has the same upper and lower case.
-    const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), svg: isSvgText(el) }));
-    const others = (tier) => out.some((m) => !m.svg && m.tier === tier);
-    if (!others(0) && others(1)) for (const m of out) if (m.svg && m.tier === 0) m.tier = 1;
-    return out.sort((a, b) => a.tier - b.tier || a.svg - b.svg);
+    // The weak ones last, labels in a picture and icon buttons named by such a label: what else says
+    // the same is more likely what was meant, also when only they have the same upper and lower case.
+    const byLabelInside = (el) => iconOnly(el) && (!!norm(el.textContent) || !accName(el, '', false));
+    const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
+    const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
+    if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;
+    return out.sort((a, b) => a.tier - b.tier || a.weak - b.weak);
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
@@ -1182,8 +1184,9 @@ export function cctetherPageLib() {
     let all = textMatches(text, selector);
     if (all.__error) return all;
     const acts = (m) => !!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el));
-    // A label in a picture is no rival to a control that says the same, in another frame neither.
-    if (all.some((m) => !m.svg && m.tier <= 1 && acts(m))) all = all.filter((m) => !m.svg || acts(m));
+    // Weak matches are no rivals to something to click that says the same, in another frame neither
+    // (a menu's entry is often a <div> with a script, to be told only by the mouse pointer).
+    if (all.some((m) => !m.weak && m.tier <= 1 && (acts(m) || getComputedStyle(m.el).cursor === 'pointer'))) all = all.filter((m) => !m.weak);
     const want = JSON.stringify(clip(norm(text), 100));
     const scope = selector != null ? ` among elements matching ${JSON.stringify(selector)}` : '';
     // Exact matches in more than one document (the page and a frame, or two frames): which one is
@@ -1201,7 +1204,7 @@ export function cctetherPageLib() {
     // exact matches is a link, button, option... that is the one meant.
     if (pick.length > 1) {
       const acting = pick.filter(acts);
-      if (acting.length === 1) pick = acting;
+      if (acting.length === 1 && (!acting[0].weak || pick.every((m) => m.weak))) pick = acting;
     }
     if (pick.length === 1) return pick[0].el;
     if (pick.length > 1) {

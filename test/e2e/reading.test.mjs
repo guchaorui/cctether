@@ -737,6 +737,21 @@ test('a label in a picture does not take a click from a control that says the sa
   await close(tab);
 });
 
+test('an icon button named only by its picture does not take a click from what says the same', async () => {
+  const icon = (label) => `<button onclick="hits.push('icon')"><svg width="20" height="20" aria-label="${label}"><rect width="20" height="20"></rect></svg></button>`;
+  const entry = (label) => `<div class="entry" style="cursor:pointer; width:100px">${label}</div>`; // clickable by script, as in many menus
+  const tab = await open(page(`<script>window.hits = []</script>${icon('Delete')}${entry('Delete')}${icon('Close')}${entry('close')}${icon('Search')}<button onclick="hits.push('Search')">Search</button>
+    <iframe srcdoc="${icon('Archive').replaceAll('"', '&quot;')}"></iframe>${entry('Archive')}${icon('Settings')}<h2>Settings</h2>${icon('Print')}
+    <script>for (const e of document.querySelectorAll('.entry')) e.addEventListener('click', () => hits.push(e.textContent));</script>`, 'Icons'));
+  for (const text of ['Delete', 'Close', 'Search', 'Archive']) await ok('click', { tab, text });
+  assert.deepEqual(JSON.parse(content(await inPage(tab, 'hits'))), ['Delete', 'close', 'Search', 'Archive']);
+  // Which one is meant isn't clear if the other is nothing to click.
+  assert.match(await fails('click', { tab, text: 'Settings' }, 'ambiguous'), /h2 "Settings" at [\s\S]*button "Settings" at /);
+  // Alone it is the one.
+  assert.match(await ok('click', { tab, text: 'Print' }), /^Clicked button "Print"/);
+  await close(tab);
+});
+
 // ---- hidden things -----------------------------------------------------------------------------
 
 const SCRIPT = '<script>const states = { ok: "Order confirmed" };</script>';
