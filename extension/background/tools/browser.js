@@ -486,7 +486,10 @@ export async function muteTab(args, ctx) {
   if (!want && by === undefined) return done(`Tab ${id} was not muted; nothing changed.`);
   if (!want && by !== 'cctether') {
     const e = new ToolError('not_own_mute', `Did not unmute tab ${id}: it was muted ${MUTED_BY[by]}, and cctether only undoes its own mute. `
-      + (by === 'user' ? 'If the user wants to hear it, ask them to unmute it in Chrome (right-click the tab → Unmute site).' : 'Ask the user to unmute it in Chrome.'));
+      + (by === 'user' ? 'If the user wants to hear it, ask them to unmute it in Chrome (right-click the tab → Unmute site).'
+        // (Once an extension has set it, Chrome no longer goes by the site's setting for this tab.)
+        : by === 'extension' ? 'Ask the user to unmute it with that extension: Chrome\'s own "Unmute site" does nothing on such a tab.'
+          : 'Ask the user to unmute it in Chrome.'));
     e.tab = summary;
     throw e;
   }

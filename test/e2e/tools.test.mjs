@@ -3157,7 +3157,7 @@ test('mute_tab leaves other mutes alone; a tab that leaves the group is not touc
   assert.equal((await ok('mute_tab', { tab: a })).text, `Tab ${a} was already muted (by another extension); it stays muted.`);
   assert.deepEqual(await mutedInfo(a), { muted: true, reason: 'extension', extensionId: loggerId }, 'no write: still the other extension\'s');
   const e = await fails('mute_tab', { tab: a, muted: false }, 'not_own_mute');
-  assert.equal(e.message, `Did not unmute tab ${a}: it was muted by another extension, and cctether only undoes its own mute. Ask the user to unmute it in Chrome.`);
+  assert.equal(e.message, `Did not unmute tab ${a}: it was muted by another extension, and cctether only undoes its own mute. Ask the user to unmute it with that extension: Chrome's own "Unmute site" does nothing on such a tab.`);
   assert.equal(e.tab.id, a);
   assert.equal((await mutedInfo(a)).muted, true);
   // open_tab without muted (or with false) leaves the tab's sound alone: no write at all.
