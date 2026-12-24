@@ -1937,15 +1937,78 @@ export function cctetherPageLib() {
   }
 
   // ---- typing ----------------------------------------------------------------------------------
-  function isEditable(el) {
-    if (!el) return false;
-    if (el.localName === 'textarea') return !el.readOnly && !disabled(el);
-    if (el.localName === 'input') {
-      return !['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden'].includes(el.type)
-        && !el.readOnly && !disabled(el);
+  /** Controls that take neither text nor a date (by type, or by tag), and what to do with them instead. */
+  const NO_TEXT = {
+    select: 'use select_option',
+    checkbox: 'click it instead', radio: 'click it instead', button: 'click it instead', submit: 'click it instead',
+    reset: 'click it instead', image: 'click it instead', file: 'use upload_file',
+    range: 'use press_key (ArrowRight, ArrowLeft, Home, End) or drag', color: 'set its value with evaluate', hidden: 'set its value with evaluate',
+  };
+  /** Date and time inputs, and what a page writes into them. */
+  const DATES = {
+    date: 'YYYY-MM-DD, like 2026-12-24', time: 'HH:MM on the 24-hour clock, like 18:30',
+    'datetime-local': 'YYYY-MM-DDTHH:MM, like 2026-12-24T18:30', month: 'YYYY-MM, like 2026-12', week: 'YYYY-Www, like 2026-W52',
+  };
+  /** Characters that show nothing: editors keep some of them in empty lines. */
+  const UNSEEN = '\\s\\u200b-\\u200d\\u2060\\ufeff';
+  const SEEN_RE = new RegExp(`[^${UNSEEN}]`);
+  const LAST_SEEN_RE = new RegExp(`[^${UNSEEN}](?=[${UNSEEN}]*$)`);
+
+  /**
+   * The code editor that el is the hidden input of, or null: { name, root, line } (line: the
+   * selector of the lines it draws). Such an input holds little or nothing of the text. Other
+   * fields inside an editor (its search box, a widget between the lines) are fields like any other.
+   */
+  function codeEditor(el) {
+    const inside = (sel) => el.closest(sel);
+    if (el.matches('.monaco-editor textarea.inputarea, .monaco-editor .native-edit-context')) {
+      return { name: 'Monaco', box: '.monaco-editor', root: inside('.monaco-editor'), line: '.view-lines .view-line' };
     }
-    return !!el.isContentEditable;
+    if (el.matches('.ace_editor textarea.ace_text-input')) {
+      return { name: 'Ace', box: '.ace_editor', root: inside('.ace_editor'), line: '.ace_text-layer .ace_line' };
+    }
+    if (el.matches('.CodeMirror > div:not([class]) > textarea, .CodeMirror .CodeMirror-code[contenteditable=true]')) { // versions up to 5
+      return { name: 'CodeMirror', box: '.CodeMirror', root: inside('.CodeMirror'), line: '.CodeMirror-line' };
+    }
+    // The browser API for editors that draw their text themselves.
+    return el.editContext ? { name: null, box: null, root: el, line: null } : null;
   }
+
+  /**
+   * What gets the typing while `a` has the focus. This is the one place that decides it, for
+   * every way `type` gets there: a target, the click that gave it the focus, or whatever had the
+   * focus already; and it is asked again right before each step (ready()). Clearing in the way
+   * that is right for one kind wipes something else in another: select-all and Backspace empty a
+   * whole spreadsheet.
+   *   blind     a frame cctether can't look into
+   *   code      the hidden input of a code editor (`code`), or an element with an EditContext
+   *   locked    can't be written; `why` says what it is and what to do (always: whatever happens)
+   *   terminal  the hidden input of a terminal (xterm.js), which wants key presses
+   *   date      a date or time input: takes a whole value, in one format
+   *   field     an input or textarea, which holds its own text
+   *   rich      an editable area (`host`)
+   *   other     anything else: a table cell, a list, a box that listens for keys
+   */
+  function typingKind(a) {
+    if (blindFocus(a)) return { kind: 'blind' };
+    const code = codeEditor(a);
+    if (code) return { kind: 'code', code };
+    const type = a.localName === 'input' ? a.type : a.localName;
+    if (Object.hasOwn(NO_TEXT, type) && 'value' in a) return { kind: 'locked', always: true, why: `takes no text: ${NO_TEXT[type]}` };
+    if (a.localName === 'input' || a.localName === 'textarea') {
+      if (disabled(a)) return { kind: 'locked', why: 'is disabled' };
+      const terminal = a.matches('textarea.xterm-helper-textarea');
+      if (a.readOnly) {
+        return { kind: 'locked', why: terminal ? 'belongs to a terminal that takes no input' : 'is read-only (if it opens a list or a calendar, click it and choose there)' };
+      }
+      if (terminal) return { kind: 'terminal' };
+      return { kind: Object.hasOwn(DATES, type) ? 'date' : 'field' };
+    }
+    const host = editingHost(a);
+    return host ? { kind: 'rich', host } : { kind: 'other' };
+  }
+
+  const lockedError = (el, why) => ERR('no_element', `${labelIn(el)} ${why}. Nothing was cleared or typed.`);
 
   /** Does focus on a mean typing goes where el says: el itself, inside it, or label el's control? */
   function owns(el, a) {
@@ -1956,10 +2019,24 @@ export function cctetherPageLib() {
 
   /** The focused element is a frame cctether can't look into (e.g. another site's card field). */
   const blindFocus = (a) => isFrameEl(a) && !frameDoc(a);
+  /** Nothing has the focus. (The body can be what is edited: many editors are such a page in a frame.) */
+  const nowhere = (a) => !a || (isRootEl(a) && !a.isContentEditable);
 
+  /** Fields that hold a password: a page can show it by making the field a plain one, also while typing. */
+  const secrets = new WeakSet();
+  function holdsPassword(el) {
+    if (el.type === 'password' || /\b(current|new)-password\b/.test(el.getAttribute('autocomplete') ?? '')) secrets.add(el);
+    return secrets.has(el);
+  }
+
+  /** Focus an element for typing. o.write: something is to be cleared or typed. */
   function focus(o) {
     const el = resolve(o);
     if (el.__error) return el;
+    // Before it gets the focus, which can open things. (Whether it is read-only shows afterwards:
+    // some pages keep a field read-only until then, against the browser's autofill.)
+    const no = typingKind(el);
+    if (o.write && no.always) return lockedError(el, no.why);
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
     if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
@@ -1968,10 +2045,7 @@ export function cctetherPageLib() {
     try { el.focus({ preventScroll: true }); } catch { /* not focusable */ }
     const a = deepActive();
     const focused = owns(el, a);
-    return {
-      focused, desc: labelIn(el), editable: isEditable(focused ? a : el), ref: focused ? ref(a) : null, doc: docToken,
-      target: ref(el), blind: focused && blindFocus(a),
-    };
+    return { focused, desc: labelIn(el), ref: focused ? ref(a) : null, doc: docToken, target: ref(el), blind: focused && blindFocus(a) };
   }
 
   /** After clicking el to focus it: did focus go to it? Then the focused element, as from active(). */
@@ -1979,19 +2053,15 @@ export function cctetherPageLib() {
     const el = resolve(o);
     if (el.__error) return el;
     const a = deepActive();
-    if (!owns(el, a)) return { ok: false, now: a && !isRootEl(a) ? labelIn(a) : 'nothing' };
+    if (!owns(el, a)) return { ok: false, now: nowhere(a) ? 'nothing' : labelIn(a) };
     return { ok: true, ...active() };
   }
 
-  /** Describe the focused element. */
+  /** The focused element. */
   function active() {
     const a = deepActive();
-    if (!a || isRootEl(a)) return { none: true };
-    const v = valueText(a);
-    return {
-      none: false, desc: labelIn(a), editable: isEditable(a), value: v == null ? null : clip(v, 300), password: a.type === 'password',
-      ref: ref(a), doc: docToken, blind: blindFocus(a),
-    };
+    if (nowhere(a)) return { none: true };
+    return { none: false, desc: labelIn(a), ref: ref(a), doc: docToken, blind: blindFocus(a) };
   }
 
   /**
@@ -2004,9 +2074,23 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const a = deepActive();
     if (a !== el) {
-      return ERR('no_element', `Stopped ${o.when || 'typing'}: the focus moved from ${labelIn(el)} to ${a && !isRootEl(a) ? labelIn(a) : 'nothing'}. Check the page (read_page or screenshot) before trying again.`);
+      return ERR('no_element', `Stopped ${o.when || 'typing'}: the focus moved from ${labelIn(el)} to ${nowhere(a) ? 'nothing' : labelIn(a)}. Check the page (read_page or screenshot) before trying again.`);
     }
     return el;
+  }
+
+  /**
+   * What the pinned element is (typingKind), asked once it has the focus, as getting it can change
+   * that: a text box turns into a date field, one that was read-only can be written. Refuses what
+   * can't be written if o.write.
+   */
+  function pinnedKind(o) {
+    const el = pinned(o);
+    if (el.__error) return el;
+    const { kind, code, why } = typingKind(el);
+    if (o.write && kind === 'locked') return lockedError(el, why);
+    holdsPassword(el); // remembered for valueOf
+    return { kind, monaco: code?.name === 'Monaco', what: kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '' };
   }
 
   const checkFocus = (o) => {
@@ -2014,63 +2098,174 @@ export function cctetherPageLib() {
     return el.__error ? el : { ok: true };
   };
 
-  /** Select the whole content of the pinned field, so the next key press replaces it. */
-  function selectAllInFocused(o) {
-    const a = pinned(o);
-    if (a.__error) return a;
-    if (a.localName === 'input' || a.localName === 'textarea') {
-      try { a.select(); } catch { /* some input types can't be selected */ }
-      return { kind: 'field', len: a.value.length };
+  /** pinned(), and it is still what it was (o.kind): right before anything is cleared or typed. */
+  function ready(o) {
+    const el = pinned(o);
+    if (el.__error) return el;
+    const now = typingKind(el);
+    if (now.kind !== o.kind) {
+      return ERR('no_element', `Stopped ${o.when || 'typing'}: ${labelIn(el)} ${now.why ?? 'is something else now than when it got the focus'}. Check the page (read_page or screenshot) before trying again.`);
     }
-    const host = editingHost(a);
-    if (host) {
-      const doc = host.ownerDocument;
-      const range = doc.createRange();
-      range.selectNodeContents(host);
-      const sel = (doc.defaultView || window).getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-      return { kind: 'editable', len: host.innerText.replace(/\n$/, '').length };
-    }
-    return { kind: 'other', len: 0 };
+    return { el, ...now };
   }
 
-  function focusedLength(o) {
-    const a = pinned(o);
-    if (a.__error) return a;
-    if (a.localName === 'input' || a.localName === 'textarea') return a.value.length;
-    const host = editingHost(a);
-    return host ? host.innerText.replace(/\n$/, '').length : 0;
+  const checkReady = (o) => {
+    const t = ready(o);
+    return t.__error ? t : { ok: true };
+  };
+
+  /**
+   * The first and last visible character of an editable area's own text, as points for a Range, or
+   * null if it has none. Parts of it that can't be edited don't count: a placeholder, a button.
+   */
+  function textEnds(host) {
+    const nodes = [];
+    const w = host.ownerDocument.createTreeWalker(host, 4 /* NodeFilter.SHOW_TEXT */);
+    for (let n = w.nextNode(); n; n = w.nextNode()) if (SEEN_RE.test(n.data)) nodes.push(n);
+    const counts = (n) => n.parentElement.isContentEditable && n.parentElement.checkVisibility({ visibilityProperty: true });
+    const first = nodes.find(counts);
+    if (!first) return null;
+    const last = nodes.findLast(counts);
+    return { first: [first, first.data.search(SEEN_RE)], last: [last, last.data.search(LAST_SEEN_RE) + 1] };
   }
 
-  /** Last resort for clearing: set the value directly and fire an input event. */
+  const SOMETHING = 'img, svg, picture, video, audio, canvas, iframe, object, table, hr, input, button, [contenteditable=false]';
+
+  /** The lines a code editor shows now (only those in view exist), or null if it can't be read. */
+  function shownLines({ box, root, line }) {
+    if (line) {
+      const lines = [...root.querySelectorAll(line)].filter((l) => l.closest(box) === root).map((l) => l.textContent.replace(/\u00a0/g, ' '));
+      return lines.length ? lines : null; // none: not drawn yet, or not shown
+    }
+    const own = root.innerText || root.editContext.text;
+    return own || !(root.localName === 'canvas' || root.querySelector('canvas')) ? own.split('\n') : null;
+  }
+
+  /**
+   * Before clearing: { len: 0 } if there is nothing to clear, { unread: true } for an editor that
+   * can't be read. A field's text is selected here; everywhere else real keys do it (its own
+   * script knows what "everything" is, also what isn't drawn).
+   */
+  function clearStart(o) {
+    const t = ready(o);
+    if (t.__error) return t;
+    if (t.kind === 'field') {
+      try { t.el.select(); } catch { /* some input types can't be selected */ }
+      return { len: t.el.value.length };
+    }
+    if (t.kind === 'code') {
+      const lines = shownLines(t.code);
+      // One that draws its lines may show empty ones only because of where it is scrolled to.
+      return lines ? { len: t.code.line ? 1 : lines.join('').length } : { unread: true };
+    }
+    return { len: SEEN_RE.test(t.host.innerText ?? '') || /\n./s.test(t.host.innerText ?? '') || t.host.querySelector(SOMETHING) ? 1 : 0 };
+  }
+
+  /**
+   * Right before Backspace: may it be pressed? In an editable area only if all of its text is
+   * selected and nothing outside it: a page can take the select-all keys for something else, for
+   * all its cells or cards, and Backspace would delete those. { nothing: true }: it has no text.
+   */
+  function clearReady(o) {
+    const t = ready(o);
+    if (t.__error) return t;
+    if (t.kind !== 'rich') return { ok: true };
+    const { host } = t;
+    const root = host.getRootNode();
+    const sel = (root.getSelection ? root : host.ownerDocument).getSelection();
+    const ends = textEnds(host);
+    if (!ends && (!sel?.rangeCount || sel.isCollapsed)) return { nothing: true };
+    const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
+    const all = range && !range.collapsed && host.contains(range.startContainer) && host.contains(range.endContainer)
+      && (!ends || (range.comparePoint(...ends.first) === 0 && range.comparePoint(...ends.last) === 0));
+    return all ? { ok: true } : ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+  }
+
+  /** After Backspace: how much text is left (1: some). */
+  function clearLeft(o) {
+    const t = ready(o);
+    if (t.__error) return t;
+    if (t.kind === 'field') return { left: t.el.value.length };
+    if (t.kind === 'rich') return { left: textEnds(t.host) ? 1 : 0 };
+    const lines = shownLines(t.code);
+    return { left: lines && lines.length === 1 && !SEEN_RE.test(lines[0].replace(/[¶¤·]/g, '')) ? 0 : 1 };
+  }
+
+  /** Set a field's value as its page would see it done by the user. The setter of the element's own window: a page may hook the element's own one. */
+  function setValue(el, value, inputType) {
+    const w = el.ownerDocument.defaultView || window;
+    const proto = el.localName === 'input' ? w.HTMLInputElement.prototype : w.HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  /** Last resort for clearing a field: set the value directly and fire an input event. */
   function forceClear(o) {
-    const a = pinned(o);
-    if (a.__error) return a;
-    if (a.localName === 'input' || a.localName === 'textarea') {
-      // The value setter of the element's own window (a page may hook the element's own one).
-      const w = a.ownerDocument.defaultView || window;
-      const proto = a.localName === 'input' ? w.HTMLInputElement.prototype : w.HTMLTextAreaElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, 'value').set.call(a, '');
-      a.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
-      a.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    }
-    const host = editingHost(a);
-    if (host) {
-      host.textContent = '';
-      host.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
-      return true;
-    }
-    return false;
+    const t = ready(o);
+    if (t.__error) return t;
+    setValue(t.el, '', 'deleteContentBackward');
+    return { left: t.el.value.length };
   }
+
+  /** Set a date or time field. The browser drops a value in another format: try it on a spare one first. */
+  function setDate(o) {
+    const t = ready(o);
+    if (t.__error) return t;
+    const spare = t.el.ownerDocument.createElement('input');
+    spare.type = t.el.type;
+    spare.value = o.text;
+    if (o.text !== '' && spare.value === '') {
+      return ERR('bad_args', `${labelIn(t.el)} was left as it was: it takes ${DATES[t.el.type]}, whatever format it shows.`);
+    }
+    setValue(t.el, spare.value, 'insertReplacementText');
+    return { value: t.el.value };
+  }
+
+  /** What a code editor showed before text went in: { ref, lines }. */
+  let shownBefore = null;
+  function codeBefore(o) {
+    const t = ready(o);
+    if (t.__error) return t;
+    shownBefore = { ref: ref(t.el), lines: shownLines(t.code) };
+    return { read: shownBefore.lines !== null };
+  }
+
+  /**
+   * Hand text over as one paste, without the user's clipboard. { taken }: whether the editor took
+   * it (it may still have changed nothing: codeAfter). What it showed before is noted first.
+   */
+  function pasteInto(o) {
+    const before = codeBefore(o);
+    if (before.__error) return before;
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', o.text);
+    const e = new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true, composed: true });
+    return { taken: !deepActive().dispatchEvent(e) };
+  }
+
+  /** What a code editor shows now, wherever the focus is: { changed, last } (last: a line with o.last is in view), or { unread }. */
+  function codeAfter(o) {
+    const el = resolve(o.pin);
+    if (el.__error) return el;
+    const code = codeEditor(el);
+    const lines = code && shownLines(code);
+    if (!lines || !shownBefore?.lines || shownBefore.ref !== o.pin.ref) return { unread: true };
+    return { changed: lines.join('\n') !== shownBefore.lines.join('\n'), last: !!o.last && lines.some((l) => l.includes(o.last)) };
+  }
+
+  /** Wait until the page has drawn itself: true, or false after a second without that. (Uses nothing kept for one call: see api.) */
+  const drawn = () => new Promise((r) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => r(true)));
+    setTimeout(() => r(false), 1000);
+  });
 
   /** The value of the pinned element (wherever the focus is now). */
   function valueOf(o) {
     const el = resolve(o.pin);
     if (el.__error) return el;
     const v = valueText(el);
-    return { value: v == null ? null : clip(v, 300), password: el.type === 'password' };
+    return holdsPassword(el) ? { empty: !el.value } : { value: v == null ? null : clip(v, 300), empty: v != null && !v.trim() };
   }
 
   // ---- select_option ---------------------------------------------------------------------------
@@ -2830,7 +3025,8 @@ export function cctetherPageLib() {
     readText, interactive, html, find, point, pointNow, pressCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
-    focus, focusedOn, active, checkFocus, selectAllInFocused, focusedLength, forceClear, valueOf, selectOption,
+    focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,
+    clearStart, clearReady, clearLeft, forceClear, setDate, codeBefore, pasteInto, codeAfter, drawn,
     ddTarget, ddOptions, ddPick, ddFinal, ddShown, ddSettling, visibleOptions,
     scrollerInfo, scrollerStep, scrollerRestore, mainScroller,
     waitCheck,

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Terminal</title>
+<style>
+  body { margin: 20px; font: 14px sans-serif; }
+  .xterm { position: relative; width: 600px; height: 200px; background: #000; color: #eee; }
+  .xterm textarea { position: absolute; opacity: 0; left: 0; top: 0; width: 8px; height: 16px; border: 0; padding: 0; resize: none; }
+</style>
+</head>
+<body>
+<div class="xterm" id="t"><textarea class="xterm-helper-textarea" aria-label="Terminal input"></textarea><pre id="screen"></pre></div>
+<p><input id="other" aria-label="Other"></p>
+<script>
+  // Takes input the way xterm.js does. ?sr: with its screen reader support on, it leaves inserted
+  // text alone. ?slow=n: every key keeps the page busy for n ms.
+  const q = new URLSearchParams(location.search);
+  const sr = q.has('sr');
+  const slow = Number(q.get('slow') ?? 0);
+  const ta = document.querySelector('textarea');
+  let got = ''; // what the program behind the terminal received
+  let onData = () => {};
+  const send = (s) => { got += s; document.getElementById('screen').textContent = got.slice(-200); onData(s); };
+  let byKey = false; // the last key press was dealt with at keydown
+  let byPress = false; // or at keypress
+  let down = false;
+  const KEYS = { Enter: '\r', Tab: '\t', Backspace: '\x7f', Escape: '\x1b', ArrowUp: '\x1b[A' };
+  ta.addEventListener('keydown', (e) => {
+    for (const end = performance.now() + slow; performance.now() < end;) { /* busy */ }
+    byKey = byPress = false;
+    down = true;
+    const s = e.ctrlKey && /^[a-z]$/.test(e.key) ? String.fromCharCode(e.key.charCodeAt(0) - 96) : KEYS[e.key];
+    if (!s) return;
+    byKey = true;
+    e.preventDefault();
+    send(s);
+  });
+  ta.addEventListener('keypress', (e) => {
+    if (byKey) return;
+    e.preventDefault();
+    if (!e.charCode) return;
+    send(String.fromCharCode(e.charCode));
+    byPress = true;
+  });
+  ta.addEventListener('keyup', () => { down = false; });
+  ta.addEventListener('input', (e) => {
+    if (e.data && e.inputType === 'insertText' && (!e.composed || !down) && !sr && !byPress) send(e.data);
+  });
+  document.getElementById('t').addEventListener('mousedown', (e) => { e.preventDefault(); ta.focus(); });
+</script>
+</body>
+</html>
