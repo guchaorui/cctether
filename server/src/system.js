@@ -3,7 +3,7 @@
 // `run` so tests can fake it.
 
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -223,6 +223,9 @@ export function isListening(port, timeoutMs = 1000) {
   });
 }
 
+/** The command that shows which process listens on a port. */
+export const whoListens = (port) => (process.platform === 'linux' ? `ss -ltnp 'sport = :${port}'` : `lsof -nP -iTCP:${port} -sTCP:LISTEN`);
+
 /** The next port after `port` that is free now, to name in an advice. */
 export async function freePortAfter(port) {
   for (let i = 1; i <= 50; i++) {
@@ -240,6 +243,9 @@ export async function freePortAfter(port) {
 // --- Claude Code ---------------------------------------------------------------------------
 
 export function claudeConfigFile(env = process.env) {
+  // Where an old Claude Code had it. Today's still uses that file if it is there.
+  const older = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), '.config.json');
+  if (existsSync(older)) return older;
   return env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, '.claude.json') : join(homedir(), '.claude.json');
 }
 
@@ -402,14 +408,24 @@ export function unitCommand(text, env = process.env) {
 
 /**
  * The service unit that uses the settings in `dir`, or null.
- * @returns {{ path: string, ours: boolean, command: (string|null)[] } | null}  ours: written by setup
+ * @returns {{ path: string, ours: boolean, command: (string|null)[] } | null}  path: the file with its
+ *   command; ours: that is written by setup
  */
 export function readUnit(dir, env = process.env) {
   const path = unitFile(env);
   let text;
   try { text = readFileSync(path, 'utf8'); } catch { return null; }
   if (resolve(unitConfigDir(text) ?? configDir({})) !== resolve(dir)) return null;
-  return { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
+  const unit = { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
+  // Changes made with `systemctl --user edit` are in files next to it, and the last ExecStart counts.
+  try {
+    for (const f of readdirSync(`${path}.d`).sort()) {
+      const changes = join(`${path}.d`, f);
+      const command = f.endsWith('.conf') ? unitCommand(readFileSync(changes, 'utf8'), env) : [];
+      if (command.length) Object.assign(unit, { path: changes, ours: false, command });
+    }
+  } catch {}
+  return unit;
 }
 
 /** The config folder a unit file's service uses, if it says so (CCTETHER_HOME), else null. */

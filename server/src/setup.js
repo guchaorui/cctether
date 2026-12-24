@@ -155,9 +155,10 @@ export async function runSetup(c) {
     // 2. Key ----------------------------------------------------------------------------------
     out.step(2, t('step.key'));
     // Before anything is saved or asked: a service that runs well stays as it is.
-    const wantedPort = opts.port ?? loadConfig(c.dir)?.port ?? DEFAULT_PORT;
+    const before = loadConfig(c.dir);
+    const wantedPort = opts.port ?? before?.port ?? DEFAULT_PORT;
     if (await portTaken(P, wantedPort) && !(await unitMayHavePort({ P, env, runFn }))) {
-      out.line(await portTakenText(t, wantedPort, setupHow));
+      out.line(await portTakenText(t, { P, cfg: before, port: wantedPort, env, runFn, how: setupHow }));
       return 1;
     }
     let { cfg, created } = initConfig(c.dir, { port: opts.port });
@@ -242,7 +243,7 @@ export async function runSetup(c) {
         : await yn(t(remote || hadUnit ? 'service.ask.remote' : 'service.ask.local'), remote || hadUnit);
       if (!want) out.line(hadUnit ? t('service.stays', { path: unitPath, rm: shellJoin(['rm', unitPath]) }) : t('service.skipped'));
       else {
-        const r = await installService({ c, t, out, yn, runFn, P, self, unitPath, cfg });
+        const r = await installService({ c, t, out, yn, runFn, env, P, self, unitPath, cfg, setupHow });
         managed = r.managed;
         if (!r.ok) problems = true;
       }
@@ -418,7 +419,7 @@ async function installFromNpx({ c, t, out, yn, runFn, env }) {
  * Write and start the systemd user service. Returns { ok, managed }: managed means systemd now runs
  * this cctether; ok is false when something failed (a kept unit isn't a failure).
  */
-async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) {
+async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cfg, setupHow }) {
   const unitArgs = { nodePath: process.execPath, cliPath: self.cliPath, configDir: c.dir, socketPath: P.socket };
   let content;
   try {
@@ -470,7 +471,7 @@ async function installService({ c, t, out, yn, runFn, P, self, unitPath, cfg }) 
     if (!up) {
       const detail = (r.stderr || r.error?.message || '').trim().split('\n')[0] || `systemctl --user start ${sys.UNIT_NAME}`;
       out.line(t('service.failed', { detail }));
-      if (await portTaken(P, cfg.port)) out.line(await portTakenText(t, cfg.port, sys.setupCommand(c.cliPath, c.env)));
+      if (await portTaken(P, cfg.port)) out.line(await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how: setupHow }));
       return { ok: false, managed: false };
     }
   }
@@ -657,7 +658,7 @@ async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, manage
   const up = await waitForService(P, cfg);
   st = up ? await adminRequest(P.socket, { cmd: 'status' }) : null;
   if (!st?.ok) {
-    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, cfg.port, setupHow) : t('check.startFailed'));
+    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how: setupHow }) : t('check.startFailed'));
     return false;
   }
   out.line(t(restarting ? 'check.restarted' : 'check.started', { version: st.version, port: st.port }));
@@ -688,7 +689,18 @@ async function unitMayHavePort({ P, env, runFn }) {
   return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
 }
 
-const portTakenText = async (t, port, how) => t('port.taken', { port, cmd: `${how} --port ${await sys.freePortAfter(port)}` });
+/**
+ * What to say and do about a taken port. The service of these settings can have it and only be out
+ * of reach for commands (its control socket was deleted, it hangs): then a restart helps, and another
+ * port would only mean pairing again.
+ * @param {object | null} cfg  the settings, if there are any yet
+ */
+async function portTakenText(t, { P, cfg, port, env, runFn, how }) {
+  const own = cfg && (await checkAddress({ url: localUrl({ port }), key: cfg.key, extensionId: cfg.extensionIds[0], timeoutMs: 3000 })).ok;
+  if (!own) return t('port.taken', { port, cmd: `${how} --port ${await sys.freePortAfter(port)}` });
+  const bySystemd = sys.readUnit(P.dir, env) && sys.serviceActive(runFn);
+  return t('port.own', { port, socket: P.socket, what: t(bySystemd ? 'port.own.systemd' : 'port.own.process', { cmd: sys.whoListens(port) }) });
+}
 
 /** The port in the connection code, when that has a local address: the browser's end of an SSH tunnel can differ. */
 function localPort(cfg) {
@@ -764,7 +776,7 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   const taken = !st?.ok && await portTaken(P, cfg.port);
   if (!st?.ok && !taken) st = await adminRequest(P.socket, { cmd: 'status' }); // it was just starting, maybe
   if (!st?.ok) {
-    if (taken) out.line(await portTakenText(t, cfg.port, how));
+    if (taken) out.line(await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }));
     else if (badUnit?.gone) out.line(t('check.service.downNow'));
     else out.line(t('check.service.down', { how: unit ? 'systemctl --user start cctether' : 'cctether daemon' }));
     if (badUnit) out.line(badUnit.text);
@@ -779,7 +791,7 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   const wrong = bySystemd ? badUnit : badEntry;
   if (st.version !== version && !wrong) out.line(t('check.service.old', { running: st.version, version, how: restart }));
   if (st.port !== cfg.port) {
-    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, cfg.port, how) : t('check.service.port', { running: st.port, port: cfg.port, how: wrong ? how : restart }));
+    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }) : t('check.service.port', { running: st.port, port: cfg.port, how: wrong ? how : restart }));
   }
   if (badUnit) out.line(badUnit.text);
   if (badEntry) out.line(badEntry.text);

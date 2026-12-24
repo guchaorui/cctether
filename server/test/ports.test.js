@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { existsSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { sandbox, freePort } from './sandbox.js';
 import { sleep, EXT_ID } from './helpers.js';
@@ -65,6 +65,27 @@ test('check names a taken port, and says what is true when the service is only s
   assert.match(taken.out, TAKEN(sb.port));
   assert.doesNotMatch(taken.out, /To start it now/, 'it can’t start');
   await release();
+});
+
+test('the service of these settings, out of reach for commands, isn’t taken for another program', async (t) => {
+  for (const [systemd, mode] of [[true, 'ssh'], [false, 'local']]) {
+    const sb = await sandbox(t, { systemd, claude: false });
+    assert.equal((await sb.setup({ yes: true, mode })).code, 0);
+    const { pid } = await adminRequest(sb.P.socket, { cmd: 'status' });
+    t.after(() => { try { process.kill(pid); } catch {} });
+    unlinkSync(sb.P.socket);
+    const c = await sb.check();
+    assert.equal(c.code, 3);
+    assert.ok(c.out.includes(`✗ The cctether service runs (port ${sb.port}), but it doesn’t answer commands. Maybe ${sb.P.socket} was deleted.`), c.out);
+    assert.doesNotMatch(c.out, /already used|--port/, 'another port would only mean pairing again');
+    assert.match(c.out, systemd ? /Restart it:\n\s+systemctl --user restart cctether\n/ : /was deleted\. End its process[^\n]*:\n\s+(ss|lsof) .*\d/);
+    assert.match((await sb.check({ lang: 'zh' })).out, /cctether 服务在运行（\d+ 端口），可是不回应命令/);
+    if (systemd) continue; // there setup goes on: it restarts the service itself
+    const again = await sb.setup({ yes: true, mode });
+    assert.equal(again.code, 1);
+    assert.match(again.out, /doesn’t answer commands/);
+    assert.doesNotMatch(again.out, /already used|--port/);
+  }
 });
 
 test('setup says so when the port turns out to be taken only at the start', async (t) => {

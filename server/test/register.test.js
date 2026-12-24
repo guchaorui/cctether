@@ -270,6 +270,17 @@ test('setup leaves every other entry alone with --yes, and asks without', async 
   assert.equal(w.entry().command, w.pair.node, 'Enter replaces it');
 });
 
+test('an old Claude Code’s settings file, which newer ones go on using, is read where it is', async (t) => {
+  const w = await withPair(t);
+  assert.equal((await w.run({ yes: true, mcp: false })).code, 0);
+  const older = join(w.sb.env.CLAUDE_CONFIG_DIR, '.config.json');
+  writeFileSync(older, JSON.stringify({ mcpServers: { cctether: { type: 'stdio', command: '/gone/cctether', args: ['mcp'], env: w.own } } }));
+  w.set(null); // the usual file knows nothing of it
+  assert.match((await w.sb.check()).out, /Claude Code can’t start cctether: \/gone\/cctether/);
+  rmSync(older);
+  assert.doesNotMatch((await w.sb.check()).out, /Claude Code/);
+});
+
 test('setup --yes replaces an entry whose file is gone only if setup itself made it; else it says so and fails', async (t) => {
   const w = await withPair(t);
   const gone = join(w.sb.root, 'v20', 'bin');
@@ -453,6 +464,20 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   assert.doesNotMatch(yours.out, /cctether setup/);
   await sb.setup({ yes: true, mode: 'ssh' });
   assert.equal(readFileSync(sb.unitPath, 'utf8'), mine);
+
+  // What `systemctl --user edit` adds counts, as for systemd: here it mends the unit, here it breaks it.
+  const edited = join(`${sb.unitPath}.d`, 'override.conf');
+  mkdirSync(dirname(edited));
+  writeFileSync(sb.unitPath, unit('/gone/cctether.js'));
+  writeFileSync(edited, `[Service]\nExecStart=\nExecStart=${process.execPath} ${CLI} daemon --takeover\n`);
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
+  writeFileSync(sb.unitPath, unit(CLI));
+  writeFileSync(edited, '[Service]\nExecStart=\nExecStart=/gone/cctether daemon\n');
+  const broken = await sb.check();
+  assert.match(broken.out, /doesn’t exist any more: \/gone\/cctether\./);
+  assert.ok(broken.out.includes(`You wrote ${edited} yourself`), 'setup can’t put that right');
+  writeFileSync(edited, '[Service]\nNice=5\n');
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
 
   // The unit of other settings is none of its business.
   writeFileSync(sb.unitPath, unit('/gone/cctether.js').replaceAll(sb.dir, '/other/settings'));

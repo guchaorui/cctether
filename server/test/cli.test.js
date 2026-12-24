@@ -161,6 +161,7 @@ test('rotate and stop name the systemd command when the background service is me
   unlinkSync(paths(u.dir, u.env).socket);
   const r = u.run('rotate');
   assert.match(r.out, /may still work until it is restarted:\n\s+systemctl --user restart cctether\n/);
+  assert.match(u.run('stop').out, /^Not stopped: no service answers[^\n]*\nTo stop that: systemctl --user stop cctether\n$/, 'it still runs');
 });
 
 test('the service on a taken port: says so in a line, with a port that is free', async (t) => {

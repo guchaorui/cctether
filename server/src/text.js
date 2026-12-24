@@ -46,6 +46,9 @@ const EN = {
   'key.exists': '{ok} Using the existing key (fingerprint {fp}) from {path}',
 
   'port.taken': '{bad} Port {port} on this computer is already used by another program, or by a cctether with other settings (another user’s, for example). Choose another port:\n    {cmd}',
+  'port.own': '{bad} The cctether service runs (port {port}), but it doesn’t answer commands. Maybe {socket} was deleted. {what}',
+  'port.own.systemd': 'Restart it:\n    systemctl --user restart cctether\n  If that doesn’t help, end the process that this shows:\n    {cmd}',
+  'port.own.process': 'End its process, and Claude Code starts a new one when it needs it. This shows which one it is:\n    {cmd}',
 
   'step.mode': 'How will your browser reach this computer?',
   'mode.local': 'Chrome runs on this computer',
@@ -207,6 +210,9 @@ const ZH = {
   'key.exists': '{ok} 沿用已有的密钥（指纹 {fp}），在 {path}',
 
   'port.taken': '{bad} 这台电脑的 {port} 端口已经被别的程序占着，或者被用另一套设置的 cctether 占着（比如别的用户的）。换一个端口：\n    {cmd}',
+  'port.own': '{bad} cctether 服务在运行（{port} 端口），可是不回应命令。可能是 {socket} 被删掉了。{what}',
+  'port.own.systemd': '请重启它：\n    systemctl --user restart cctether\n  如果没有用，请结束下面这条命令显示的进程：\n    {cmd}',
+  'port.own.process': '请结束它的进程，Claude Code 用到时会再启动一个新的。这条命令能看出是哪个进程：\n    {cmd}',
 
   'step.mode': '浏览器怎么连到这台电脑？',
   'mode.local': 'Chrome 就在这台电脑上',

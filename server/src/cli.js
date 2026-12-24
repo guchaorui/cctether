@@ -6,7 +6,7 @@ import { configDir, paths, loadConfig, saveConfig, initConfig, newKey, serverUrl
 import { encodePairingCode, keyFingerprint } from './pairing.js';
 import { adminRequest } from './control.js';
 import { createLogger } from './log.js';
-import { isListening } from './system.js';
+import { isListening, whoListens } from './system.js';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const CLI_PATH = fileURLToPath(new URL('../bin/cctether.js', import.meta.url));
@@ -84,9 +84,6 @@ function parseArgs(argv) {
 
 const out = (s = '') => process.stdout.write(s + '\n');
 const err = (s = '') => process.stderr.write(s + '\n');
-
-/** The command that shows which process listens on a port. */
-const whoListens = (port) => (process.platform === 'linux' ? `ss -ltnp 'sport = :${port}'` : `lsof -nP -iTCP:${port} -sTCP:LISTEN`);
 
 async function notifyDaemon(P) {
   const r = await adminRequest(P.socket, { cmd: 'reload' });
@@ -269,6 +266,12 @@ export async function main(argv) {
         const { systemdBringsBack } = await import('./shim.js');
         const comesBack = await systemdBringsBack(dir);
         const r = await adminRequest(P.socket, { cmd: 'stop' });
+        if (!r?.ok && comesBack) {
+          // It runs, but its control socket is gone, or systemd is between two tries to start it.
+          out('Not stopped: no service answers, but systemd runs the background service or is about to start it.');
+          out('To stop that: systemctl --user stop cctether');
+          return 0;
+        }
         out(r?.ok ? 'Stopped.' : 'Not running.');
         if (comesBack) out('The background service will start it again in a few seconds. To keep it stopped: systemctl --user stop cctether');
         return 0;
