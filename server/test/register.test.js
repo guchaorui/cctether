@@ -362,6 +362,43 @@ test('an entry is never lost: whatever step of replacing it fails, it is back af
   assert.deepEqual(w.entry(), mine);
 });
 
+test('Ctrl-C, or a terminal that is closed, while an entry is replaced: it ends setup, but only when the entry is safe', async (t) => {
+  const port = String(await freePort());
+  const l = layout(t);
+  const file = l.script('claude/.claude.json', '');
+  // Like Claude Code's, and the signal reaches it and setup, or only setup, at the step it is told.
+  l.script('bin/claude', `#!${process.execPath}
+    const fs = require('fs');
+    const [, step, ...rest] = process.argv.slice(2);
+    const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(file)}, 'utf8'));
+    const save = (entry) => { cfg.mcpServers = entry ? { cctether: entry } : {}; fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify(cfg)); };
+    if (process.env.AT === step) {
+      process.kill(process.ppid, process.env.SIGNAL);
+      if (process.env.BOTH) { process.kill(process.pid, process.env.SIGNAL); setInterval(() => {}, 1000); return; }
+    }
+    if (step === 'remove') save(null);
+    else if (cfg.mcpServers.cctether) process.exitCode = 1;
+    else if (step === 'add-json') save(JSON.parse(rest.at(-1)));
+    else save({ type: 'stdio', command: rest[rest.indexOf('--') + 1], args: rest.slice(rest.indexOf('--') + 2), env: { CCTETHER_HOME: ${JSON.stringify(l.at('c'))} } });
+  `);
+  const old = { type: 'stdio', command: '/gone/v22/bin/cctether', args: ['mcp'], env: { CCTETHER_HOME: l.at('c') } };
+  for (const SIGNAL of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    for (const [AT, BOTH, stays] of [['remove', '', false], ['add', '', false], ['add', '1', true]]) {
+      const name = `${SIGNAL} at ${AT}${BOTH && ', also for claude'}`;
+      writeFileSync(file, JSON.stringify({ mcpServers: { cctether: old } }));
+      const r = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--mode', 'local', '--port', port, '--no-service'], {
+        env: { HOME: l.root, PATH: l.at('bin'), CCTETHER_HOME: l.at('c'), CLAUDE_CONFIG_DIR: l.at('claude'), LANG: 'C.UTF-8', AT, BOTH, SIGNAL }, encoding: 'utf8', timeout: 60_000,
+      });
+      assert.equal(r.signal, SIGNAL, `${name}\n${r.stdout}${r.stderr}`);
+      const entry = JSON.parse(readFileSync(file, 'utf8')).mcpServers.cctether;
+      if (stays) assert.deepEqual(entry, old, name);
+      else assert.deepEqual(entry?.args.at(-2), CLI, name);
+      assert.match(r.stdout, stays ? /It still has the one from before/ : /✓ Replaced the “cctether” server/, name);
+      assert.doesNotMatch(r.stdout, /started|Started/, `${name}: nothing after that`);
+    }
+  }
+});
+
 // --- check: does the unit, does Claude Code start this copy? --------------------------------
 
 /** Another copy of the package (its version only). */

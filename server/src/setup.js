@@ -29,9 +29,11 @@ export function createStyle(enabled) {
   return { bold, dim, green, red, yellow, cyan, ok: green('✓'), bad: red('✗'), warn: yellow('!'), dot: dim('·') };
 }
 
+/** The left margin of what setup and check print. */
+const BODY = '     ';
+
 /** Text shared by setup and check: prints lines with a fixed left margin. */
 export function createPrinter(write, style) {
-  const BODY = '     ';
   return {
     blank: () => write(''),
     title: (s, sub) => { write(''); write(`  ${style.bold(s)}`); if (sub) write(`  ${style.dim(sub)}`); },
@@ -110,7 +112,7 @@ export async function runSetup(c) {
     if (opts.yes) return yesAnswer;
     for (let tries = 0; ; tries++) {
       if (tries >= MAX_TRIES) throw new TooManyTries();
-      const a = (await c.ask(`${BODY_PROMPT(style)}${question} ${style.dim(`[${def ? t('setup.yes') : t('setup.no')}]`)} `)).trim().toLowerCase();
+      const a = (await c.ask(`${BODY_PROMPT(style)}${question.replace(/\n/g, `\n${BODY}`)} ${style.dim(`[${def ? t('setup.yes') : t('setup.no')}]`)} `)).trim().toLowerCase();
       if (!a) return def;
       if (['y', 'yes', '是', '好', '要'].includes(a)) return true;
       if (['n', 'no', '否', '不', '不要'].includes(a)) return false;
@@ -309,7 +311,7 @@ class TooManyTries extends Error {}
 /** Failures that can come from a server that can't reach its own public address. */
 const HAIRPIN_REASONS = new Set(['timeout', 'refused', 'closed', 'error']);
 
-const BODY_PROMPT = (style) => `     ${style.cyan('?')} `;
+const BODY_PROMPT = (style) => `${BODY}${style.cyan('?')} `;
 
 function isLocalUrl(u) {
   try {
@@ -522,8 +524,12 @@ async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, cust
   if (r.ok) out.line(oldForm ? t('claude.withNode') : own && gone ? t('claude.wasGone', { path: gone }) : t('claude.added'));
   else if (r.saved) out.line(t('claude.lost', { detail: r.detail, path: r.saved, cmd: `claude mcp add-json -s user cctether "$(cat ${shellJoin([r.saved])})"` }));
   else out.line(t('claude.notReplaced', { detail: r.detail, old }));
+  if (r.signal) process.kill(process.pid, r.signal);
   return r.ok;
 }
+
+/** What ends setup from outside: Ctrl-C, `kill`, and a terminal or SSH connection that is closed. */
+const END_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 const firstLine = (r) => (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0];
 
@@ -531,14 +537,16 @@ const firstLine = (r) => (r.stderr || r.stdout || r.error?.message || '').trim()
  * Put a new registration in the place of the old one. `claude mcp add` doesn't overwrite, so the old
  * one has to go first; if the new one can't be added then, the old one is put back.
  * @param {object} old  the old registration as it stands in Claude Code's file
- * @returns {Promise<{ ok: boolean, detail?: string, saved?: string }>}  saved: it could not be put
- *   back; this file has it
+ * @returns {Promise<{ ok: boolean, detail?: string, saved?: string, signal?: string }>}  saved: it could
+ *   not be put back; this file has it. signal: one that came meanwhile and is still to be obeyed
  */
 async function replaceRegistration({ runFn, env, addArgs, old, dir }) {
-  // Ctrl-C ends the running `claude`, but must not end setup between taking away and putting back.
-  const hold = () => {};
-  process.on('SIGINT', hold);
-  try {
+  // Nothing may end setup between taking away and putting back. (Ctrl-C and a closed terminal also
+  // end the `claude` that is running: then the old one is put back.)
+  let signal;
+  const hold = (s) => { signal ??= s; };
+  for (const s of END_SIGNALS) process.on(s, hold);
+  const replace = async () => {
     runFn('claude', ['mcp', 'remove', '-s', 'user', 'cctether']);
     const r = runFn('claude', addArgs);
     if (r.status === 0) return { ok: true };
@@ -552,8 +560,14 @@ async function replaceRegistration({ runFn, env, addArgs, old, dir }) {
     const saved = join(dir, 'claude-code-entry.json');
     writeFileSync(saved, JSON.stringify(old) + '\n', { mode: 0o600 });
     return { ok: false, detail, saved };
+  };
+  try {
+    const result = await replace();
+    // One that came while `claude` ran is told in the next turn of the event loop: this lets a whole one pass.
+    for (let i = 0; i < 2; i++) await new Promise(setImmediate);
+    return { ...result, signal };
   } finally {
-    process.off('SIGINT', hold);
+    for (const s of END_SIGNALS) process.off(s, hold);
   }
 }
 
