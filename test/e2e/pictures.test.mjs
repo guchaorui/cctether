@@ -583,6 +583,30 @@ test('resize_viewport behind a set_color_scheme that takes long comes back in ti
   await closeTabs(tab);
 });
 
+test('a picture that has gone away with its page, twice in a row, does not keep a pause waiting', async () => {
+  const tab = await newTab('/blocks');
+  const goTo = (path) => ui.evaluate(`chrome.tabs.update(${tab}, { url: ${js(base)} + '${path}' }).then(() => 1)`);
+  await spy('lost = 2');
+  const running = call('screenshot', { tab, selector: '#b' });
+  await until(() => spy('pictures.length === 1'), 'the picture');
+  await goTo('/blocks?one');
+  assert.equal((await running).code, 'navigated');
+  // The one that puts the size of the tab right, and the page goes again.
+  await until(() => spy('pictures.length === 2'), 'the picture that gives the tab its size');
+  await goTo('/blocks?two');
+  await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).lanes.size`), 'the tab to be free');
+  await sleep(1500);
+  const from = Date.now();
+  await setPaused(true);
+  assert.ok(Date.now() - from < 2000, `${Date.now() - from} ms`);
+  assert.equal(await attached(tab), false);
+  await setPaused(false);
+  const page = await pageOf(tab);
+  await ok('screenshot', { tab });
+  await looksRight(tab, page, 'afterwards');
+  await closeTabs(tab);
+});
+
 test('a viewport call on a page that does not answer comes back in time', async () => {
   const tab = await newTab('/blocks');
   await ok('resize_viewport', { tab, width: 440, height: 600 });

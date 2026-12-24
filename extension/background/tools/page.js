@@ -8,7 +8,7 @@ import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
-  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt, crashedError,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
@@ -463,8 +463,6 @@ async function tabSize(tabId) {
   return t?.width > 0 && t.height > 0 ? { width: t.width, height: t.height } : null;
 }
 
-/** How long after the page has gone its picture may still come. */
-const PICTURE_LOST_MS = 1000;
 /** Calls resolve(GONE) once the page has gone, and what was asked of it has had that long to answer. Returns off(). */
 const GONE = 'gone';
 const pageGone = (s, resolve) => s.on((m, p) => { if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS, GONE); });

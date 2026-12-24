@@ -34,6 +34,8 @@ const INPUT_LOST_MS = 1000;
  * sent to the tab in that time; only Chrome's bar stays that much longer.
  */
 const PICTURE_REST_MS = 10_000;
+/** How long after the page has gone its picture may still come. */
+export const PICTURE_LOST_MS = 1000;
 /** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
 const POST_DATA_KEEP = 20000;
 
@@ -338,8 +340,16 @@ class TabSession {
     });
     if (method === 'Page.captureScreenshot') {
       const over = () => { if (this.picture === answered) this.picture = null; };
+      // With its page the answer can go away for good. (Then it must not keep others waiting, nor a pause.)
+      let settled;
+      const lost = new Promise((resolve) => {
+        settled = this.on((m, p) => {
+          if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS);
+          else if (m === 'Inspector.targetCrashed') resolve();
+        });
+      });
       // (Cut off by the end of the debugging, also when Chrome or the user ended it: see dropSession.)
-      const answered = this.picture = p.then(over, (e) => { if (!e.detached) over(); });
+      const answered = this.picture = Promise.race([p, lost]).then(over, (e) => { if (!e.detached) over(); }).finally(settled);
       this.pictureAt = Date.now();
     }
     // The session can end some time before Chrome detaches (detach): what waits here ends with it.
