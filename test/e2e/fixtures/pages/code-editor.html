@@ -18,7 +18,8 @@
   // the focus is on a hidden input, a textarea or (?ec) an element with an EditContext; the lines
   // are drawn with the next frame. Typed text counts as single key presses: new lines are
   // indented, brackets closed. A paste goes in as it is. ?ro: read-only: it takes everything and
-  // changes nothing. ?nopaste: leaves a paste to the browser.
+  // changes nothing. ?nopaste: leaves a paste to the browser. ?still: what it draws first stays, as
+  // in a window that isn't drawn.
   const q = new URLSearchParams(location.search);
   let doc = 'function f() {\n  one();\n}';
   let from = doc.length; // the selection
@@ -34,6 +35,7 @@
   root.prepend(input);
 
   const draw = () => requestAnimationFrame(() => {
+    if (q.has('still') && root.querySelector('.view-line')) return;
     root.querySelector('.view-lines').replaceChildren(...doc.split('\n').map((l) => {
       const d = document.createElement('div');
       d.className = 'view-line';

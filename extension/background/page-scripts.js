@@ -2084,7 +2084,7 @@ export function cctetherPageLib() {
   /**
    * What the pinned element is (typingKind), asked once it has the focus, as getting it can change
    * that: a text box turns into a date field, one that was read-only can be written. Refuses what
-   * can't be written if o.write.
+   * can't be written if o.write. desc: itself, not the box around it that may have been the target.
    */
   function pinnedKind(o) {
     const el = pinned(o);
@@ -2092,7 +2092,7 @@ export function cctetherPageLib() {
     const { kind, code, why } = typingKind(el);
     if (o.write && kind === 'locked') return lockedError(el, why);
     holdsPassword(el); // remembered for valueOf
-    return { kind, monaco: code?.name === 'Monaco', what: kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '' };
+    return { kind, monaco: code?.name === 'Monaco', desc: labelIn(el) + (kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '') };
   }
 
   const checkFocus = (o) => {

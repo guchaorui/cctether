@@ -218,7 +218,7 @@ test('what can\'t be written is refused before anything is touched, however it g
   assert.equal(await inPage('late.textContent'), 'old');
   // What the focus makes of it counts: one that is read-only until then, one that turns into a date field.
   assert.match(await ok('type', { selector: '#until', text: 'me' }), /Its value is now "me"\.$/);
-  assert.match(await ok('type', { selector: '#turns', text: '2026-02-03', clear: true }), /^Set textbox "Turns" to "2026-02-03"\. Its value is now "2026-02-03"\.$/);
+  assert.match(await ok('type', { selector: '#turns', text: '2026-02-03', clear: true }), /^Set date "Turns" to "2026-02-03"\. Its value is now "2026-02-03"\.$/);
   // Nothing to write, only Enter: that works on a button as before.
   assert.match(await ok('type', { selector: '#btn', text: '', submit: true }), /Pressed Enter\./);
   assert.ok((await inPage('log')).includes('pressed'));
@@ -316,6 +316,12 @@ test('clear never takes the cells of a sheet for the text of the helper that has
   assert.equal(await inPage('doc'), 'old text and more');
 });
 
+test('a target that has several fields in it: the answer names the one that was cleared and typed into', async () => {
+  await open('/password');
+  await inPage("document.body.id = 'all', document.querySelector('label').insertAdjacentHTML('beforebegin', '<div id=box><input aria-label=One value=1><input id=two aria-label=Two value=2></div>'), two.focus(), 1");
+  assert.equal(await ok('type', { selector: '#box', text: 'x', clear: true }), 'Typed 1 character into textbox "Two" (after clearing it). Its value is now "x".');
+});
+
 test('clear when the text is selected already, and what a field shows but does not tell', async () => {
   await open('/rich');
   await inPage('plain.focus(), getSelection().selectAllChildren(plain), 1');
@@ -342,7 +348,7 @@ test('a code editor is really emptied, whichever hidden input it has and however
     assert.equal(await ok('type', { selector: '.inputarea, .native-edit-context', text: 'const a = 1;', clear: true }), `Typed 12 characters into textbox ${label} (after clearing it).`, kind);
     assert.equal(await inPage('doc'), 'const a = 1;');
     // Through the box around it, which needs a click.
-    assert.match(await ok('type', { selector: '#ed', text: 'two', clear: true }), /^Typed 3 characters into div "const a = 1;" \(Monaco code editor\) \(after clearing it\)\.$/);
+    assert.equal(await ok('type', { selector: '#ed', text: 'two', clear: true }), `Typed 3 characters into textbox ${label} (after clearing it).`);
     assert.equal(await inPage('doc'), 'two');
     // Whatever has the focus.
     assert.equal(await ok('type', { text: 'x' }), `Typed 1 character into textbox ${label}.`);
@@ -393,6 +399,17 @@ test('several lines go into Monaco as one paste, with nothing added', async () =
   }
 });
 
+test('a code editor in a tab that is not drawn: no word about read-only, and no error for what may have gone in', async () => {
+  await open('/code-editor.html?ec&still');
+  await ok('click', { selector: '#ed' });
+  // Chrome draws no frame of it (its window is covered, or the computer is busy).
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const { lib } = s; s.lib = (fn, ...a) => (fn === 'drawn' ? Promise.resolve(false) : lib.call(s, fn, ...a)); })()`);
+  assert.equal(await ok('type', { text: '\n// a\n// b' }), `Sent 10 characters to textbox "Editor content" (Monaco code editor). cctether can't read what it shows now: take a screenshot.`);
+  assert.equal(await ok('type', { text: '!' }), `Sent 1 character to textbox "Editor content" (Monaco code editor). cctether can't read what it shows now: take a screenshot.`);
+  assert.equal(await inPage('doc'), 'function f() {\n  one();\n}\n// a\n// b!');
+  assert.match(await fails('type', { text: 'x', clear: true }, 'no_element'), /^Pressed the select-all keys and Backspace in textbox "Editor content" .*, but the page is not being drawn, so cctether can't see whether it is empty now\. Nothing was typed\. Take a screenshot\.$/);
+});
+
 test('an editor of its own make with an EditContext: cleared if what it shows can be read, else refused', async () => {
   await open('/context');
   assert.equal(await ok('type', { selector: '#dom', text: 'new', clear: true }), 'Typed 3 characters into textbox "Own" (after clearing it).');
@@ -422,6 +439,7 @@ test('a terminal gets key presses, in both its modes: everything arrives, line b
     await ok('type', { text: 'a\r\nb\u0003\u001b[A\u007f' });
     assert.equal(await inPage('got'), 'a\rb\u0003\u001b[A\u007f');
     await inPage('got = "", 1');
+    assert.match(await ok('type', { text: '' }), /^Typed 0 characters into textbox "Terminal input" \(terminal\)\.$/);
     // What can't be pressed, or takes too long, or makes no sense there: not one key.
     assert.match(await fails('type', { text: 'ok 😀' }, 'bad_args'), /^Nothing was typed\. .* can't carry emoji/);
     assert.match(await fails('type', { text: 'x'.repeat(2001) }, 'bad_args'), /at most 2000 characters per call \(this has 2001\)/);
