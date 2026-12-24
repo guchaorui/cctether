@@ -1803,13 +1803,42 @@ export function cctetherPageLib() {
     return { x: r.left, y: r.top, width: r.width, height: r.height, desc: labelIn(el), vw: vw(), vh: vh(), cut, box: cutByBox(el), ...(late && { late, ref: ref(el), doc: docToken }) };
   }
 
+  /**
+   * The room beside the page's scrollbars, if it has any and would look the same in a window of that
+   * size with none: { width, height } or null. It wouldn't if it keeps that strip free itself, or if a
+   * width or height that an @media rule asks for lies in between. (Null also if a style sheet can't be
+   * read: one from another site. What scripts do at which width can't be told.)
+   */
+  function roomBesideBars() {
+    const se = document.scrollingElement; // (its client size is that of the window without the bars)
+    if (!se) return null;
+    const [w, h, cw, ch] = [vw(), vh(), se.clientWidth, se.clientHeight];
+    if ((cw >= w && ch >= h) || !(cw > 0 && ch > 0)) return null;
+    if (/stable/.test(getComputedStyle(document.documentElement).scrollbarGutter)) return null;
+    const between = (n) => (n >= cw && n <= w && cw < w) || (n >= ch && n <= h && ch < h);
+    const hit = (cond) => /aspect-ratio/i.test(cond) || (/orientation/i.test(cond) && w > h !== cw > ch)
+      || (/width|height/i.test(cond) && [...cond.matchAll(/([\d.]+)(px|r?em)/gi)].some(([, n, unit]) => between(n * (/px/i.test(unit) ? 1 : 16))));
+    let left = 100000;
+    const inRules = (rules) => {
+      for (const r of rules) {
+        if (--left < 0 || (r.media && hit(r.media.mediaText)) || (r.styleSheet && inSheet(r.styleSheet)) || (r.cssRules?.length && inRules(r.cssRules))) return true;
+      }
+      return false;
+    };
+    const inSheet = (sheet) => !sheet.disabled && (hit(sheet.media.mediaText) || inRules(sheet.cssRules));
+    const inTree = (root) => [...root.styleSheets, ...root.adoptedStyleSheets].some(inSheet)
+      || [...root.querySelectorAll('*')].some((el) => (el.shadowRoot && inTree(el.shadowRoot)) || (el.localName === 'source' && hit(el.media ?? '')));
+    try { return inTree(document) ? null : { width: cw, height: ch }; } catch { return null; }
+  }
+
   function metrics(o) {
     const se = document.scrollingElement || document.documentElement;
     return {
       ...(o && o.shot ? shotState(!!o.page) : {}),
       dpr: window.devicePixelRatio || 1,
       vw: vw(), vh: vh(),
-      cw: se.clientWidth, ch: se.clientHeight, // without the scrollbars
+      cw: se.clientWidth, // without the scrollbar
+      room: o && o.shot ? roomBesideBars() : null,
       hidden: document.hidden,
       scrollX: window.scrollX, scrollY: window.scrollY,
       docW: Math.max(se.scrollWidth, document.documentElement.clientWidth),
@@ -1888,11 +1917,13 @@ export function cctetherPageLib() {
    * has each of them once, where it is at the current scroll position. For each: where on the page,
    * and which parts of it are on top (`seen`, a grid of points): one can lie behind the content, or be
    * a big box that shows only something in a corner (`parts`: the places of what was met in it).
-   * What is outside the window can't be looked up: it counts as on top. So do the last ones if there
-   * are very many.
+   * What is outside the window can't be looked up: it counts as on top. So do the biggest ones if
+   * looking takes long: on a page with very many of them, one point alone can take milliseconds.
    */
   function barsShown(els) {
-    let left = 4000;
+    const end = performance.now() + 200;
+    const [sx, sy, W, H] = [window.scrollX, window.scrollY, vw(), vh()];
+    let looking = true;
     return els.map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
       .filter(({ r }) => r.w >= 1 && r.h >= 1)
       .sort((a, b) => a.r.w * a.r.h - b.r.w * b.r.h)
@@ -1903,9 +1934,10 @@ export function cctetherPageLib() {
         const seen = [];
         const parts = new Set();
         for (let k = 0; k < rows * cols; k++) {
-          const x = Math.min(r.x + (k % cols) * step, r.x + r.w - 1) - window.scrollX;
-          const y = Math.min(r.y + Math.floor(k / cols) * step, r.y + r.h - 1) - window.scrollY;
-          const hit = x >= 0 && y >= 0 && x < vw() && y < vh() && left-- > 0 ? pageElementFromPoint(x, y) : null;
+          const x = Math.min(r.x + (k % cols) * step, r.x + r.w - 1) - sx;
+          const y = Math.min(r.y + Math.floor(k / cols) * step, r.y + r.h - 1) - sy;
+          const hit = looking && x >= 0 && y >= 0 && x < W && y < H ? pageElementFromPoint(x, y) : null;
+          if (hit) looking = performance.now() < end;
           seen.push(!hit || composedContains(el.deref(), hit));
           if (hit && seen.at(-1)) parts.add(hit);
         }
