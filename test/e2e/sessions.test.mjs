@@ -404,6 +404,7 @@ const TRACE = `(() => {
   wrap('tabGroups', ['get', 'query', 'update']);
   wrap('windows', ['get', 'getLastFocused', 'create', 'update']);
   wrap('debugger', ['attach', 'detach', 'sendCommand']);
+  wrap('management', ['getAll']);
   chrome.runtime.onMessage.addListener((m) => {
     if (m.type !== 'setPaused' || !m.paused) return;
     t.mark = t.calls.length;
@@ -830,6 +831,18 @@ test('an old call does nothing in the session of a new one, and a pause also sto
   assert.match((await click).text, /^Clicked button "Go" at \(\d+, \d+\)\. What the page did next is not known: cctether no longer has the tab \(the user paused cctether\)\.$/);
   assert.ok(Date.now() - t1 < 5000);
   await setPaused(false);
+  // The lists of tabs and extensions: what Chrome only told after the pause is not handed over.
+  for (const [tool, what] of [['list_tabs', 'tabs\\.query'], ['list_extensions', 'management\\.getAll']]) {
+    await hold(what);
+    const listing = call(tool, {}, 'session-new-one');
+    await held();
+    await setPaused(true);
+    await setPaused(false);
+    await letGo();
+    const { code, text } = await listing;
+    assert.equal(code, 'paused', text);
+    assert.doesNotMatch(text, /127\.0\.0\.1|installed/);
+  }
   // Opening a tab, too: it waits without the debugger's help.
   const opening = call('open_tab', { url: `${base}/never` }, 'session-new-one');
   await until(() => ui.evaluate(`chrome.tabs.query({}).then((ts) => ts.some((t) => t.pendingUrl === ${js(`${base}/never`)}))`), 'the page to be asked for');
@@ -1054,7 +1067,7 @@ test('input on one tab: one call after the other, in time or not at all', async 
   const late = await sw.evaluate(`self.cctether.runTool('type', { tab: ${tab}, selector: '#a', text: 'late' }, { startedAt: Date.now() - 27_700 })
     .then(() => null, (e) => ({ code: e.code, message: e.message }))`);
   assert.equal(late?.code, 'busy', js(late));
-  assert.match(late.message, new RegExp(`^Not done: earlier clicks, typing or scrolling on tab ${tab} took so long that this call's turn did not come in time\\. Try again\\.$`));
+  assert.match(late.message, new RegExp(`^Not done: earlier clicks, typing, scrolling or long screenshots on tab ${tab} took so long that this call's turn did not come in time\\. Try again\\.$`));
   const tooLate = await sw.evaluate(`self.cctether.runTool('evaluate', { tab: ${tab}, expression: 'clicks = 100', timeout_ms: 1000 }, { startedAt: Date.now() - 4_100 })
     .then(() => null, (e) => ({ code: e.code, message: e.message }))`);
   assert.deepEqual(tooLate, { code: 'timeout', message: 'Not done: the time for this call ran out before cctether got to it. Try again.' });

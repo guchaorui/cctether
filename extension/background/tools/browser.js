@@ -156,7 +156,7 @@ export function lostTab({ paused, since }, tabId) {
 
 // ---- list_tabs ---------------------------------------------------------------------------------
 
-export async function listTabs(_args, { sessionId = null } = {}) {
+export async function listTabs(_args, { sessionId, paused }) {
   const tabs = await sharedTabs();
   let current = await currentTab(sessionId);
   let which = '"current" is the tab used when you don\'t pass `tab`';
@@ -190,6 +190,7 @@ export async function listTabs(_args, { sessionId = null } = {}) {
     }
   }
   lines.push(`Browser: ${await browserVersion()}. cctether extension ${chrome.runtime.getManifest().version}.`);
+  if (paused()) throw pausedError(); // what Chrome only told after the pause is not handed over
   return { content: [{ type: 'text', text: lines.join('\n') }] };
 }
 
@@ -521,8 +522,9 @@ function extLine(e) {
   return `- ${q(e.name, 80)} v${e.version} id=${e.id}: ${bits.join(', ')}`;
 }
 
-export async function listExtensions() {
+export async function listExtensions(_args, { paused }) {
   const all = await chrome.management.getAll();
+  if (paused()) throw pausedError();
   all.sort((a, b) => (a.installType === 'development' ? 0 : 1) - (b.installType === 'development' ? 0 : 1) || a.name.localeCompare(b.name));
   const n = all.filter((e) => e.installType === 'development').length;
   const text = [`${all.length} extension${all.length === 1 ? '' : 's'} installed (${n} unpacked):`, ...all.map(extLine)].join('\n');
