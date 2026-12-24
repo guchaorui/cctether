@@ -63,14 +63,14 @@ export async function readEvalFile(file, dir) {
   p = resolve(dir, p);
   if (!p.endsWith('.js')) fail(`${JSON.stringify(file)} is not a .js file: \`file\` takes a JavaScript file (a browser script, run like \`expression\`).`);
   const ok = await privateDir(dir);
-  if (ok === null) fail(`The scripts directory ${dir} does not exist. Write the script there first (the directory may need to be created).`);
+  if (ok === null) fail(`The scripts directory ${dir} does not exist. Make it with mode 700 and write the script into it.`);
   // A link would make "the scripts directory" whatever it points to (a project, a home).
   if (!ok) fail(`The scripts directory ${dir} is not a private directory of this user (it is a link, or others can use it), so \`file\` is off. Make it a plain directory with mode 700, or pass the script as \`expression\`.`);
   let root;
   try {
     root = await realpath(dir);
   } catch {
-    fail(`The scripts directory ${dir} does not exist. Write the script there first (the directory may need to be created).`);
+    fail(`The scripts directory ${dir} does not exist. Make it with mode 700 and write the script into it.`);
   }
   let real;
   try {

@@ -78,7 +78,8 @@ test('evaluate file: refuses anything outside the scripts directory', async () =
   await rejects('dir.js', /not a regular file/);
   execFileSync('mkfifo', [join(dir, 'fifo.js')]);
   await rejects('fifo.js', /not a regular file/);
-  await assert.rejects(readEvalFile('a.js', join(base, 'nope')), /does not exist/);
+  // (What the message says has to work: a folder made without the mode would be refused next.)
+  await assert.rejects(readEvalFile('a.js', join(base, 'nope')), /\/nope does not exist\. Make it with mode 700 and write the script into it\.$/);
 });
 
 test('evaluate file: limits on size, characters, encoding and emptiness; no contents in messages', async () => {
