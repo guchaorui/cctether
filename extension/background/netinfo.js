@@ -225,8 +225,11 @@ export const safeHeaders = (h) => (h?.[REDACTED] ? h : redactHeaders(h));
 
 // ---- addresses and request bodies -------------------------------------------------------------
 
+/** The same text as a string of its own: a piece cut from a long string keeps all of that in memory. */
+export const ownCopy = (t) => JSON.parse(JSON.stringify(t));
+
 /** An address as kept: a long data: one, which is its whole content, as its start and its length. */
-export const shortUrl = (url) => (/^data:/i.test(url) && url.length > 300 ? `${url.slice(0, 200)}… (${url.length} characters)` : url);
+export const shortUrl = (url) => (/^data:/i.test(url) && url.length > 300 ? ownCopy(`${url.slice(0, 200)}… (${url.length} characters)`) : url);
 
 /** A NUL, or many control characters: not text. (Some text has a few: SignalR ends its messages with one.) */
 const looksBinary = (t) => t.includes('\0') || (t.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0) > 1 + t.length / 10;

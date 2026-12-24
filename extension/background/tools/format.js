@@ -1,6 +1,7 @@
 // Turn CDP console/exception payloads into short plain text.
 
 import { clip } from './util.js';
+import { shortUrl } from '../netinfo.js';
 
 function previewValue(pr) {
   if (pr.type === 'string') return JSON.stringify(pr.value ?? '');
@@ -101,10 +102,10 @@ export function exceptionToText(d) {
   return lines.slice(0, 6).join('\n') + (lines.length > 6 ? '\n    …' : '');
 }
 
-/** "url:line" from a stack trace or explicit url/line (CDP lines are 0-based). */
+/** "url:line" from a stack trace or explicit url/line (CDP lines are 0-based); a long data: address shortened. */
 export function location(url, lineNumber, stackTrace) {
   const f = stackTrace?.callFrames?.find((c) => c.url) ?? null;
-  const u = url || f?.url || '';
+  const u = shortUrl(url || f?.url || '');
   const line = url ? lineNumber : f?.lineNumber;
   if (!u) return '';
   return Number.isInteger(line) ? `${u}:${line + 1}` : u;

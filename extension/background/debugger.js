@@ -14,7 +14,7 @@ import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, restrictedMessage } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
-import { redactHeaders, cookieLists, shortUrl, ExtraInfoMatcher } from './netinfo.js';
+import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
 const PROTOCOL = '1.3';
 export const WORLD_NAME = 'cctether';
@@ -149,7 +149,7 @@ function consoleText(type, args) {
   return text;
 }
 
-const capText = (t) => (t.length > CONSOLE_TEXT_MAX ? `${t.slice(0, CONSOLE_TEXT_MAX)}… (${t.length} chars)` : t);
+const capText = (t) => ownCopy(t.length > CONSOLE_TEXT_MAX ? `${t.slice(0, CONSOLE_TEXT_MAX)}… (${t.length} chars)` : t);
 
 export function isContextGone(e) {
   return e instanceof CdpError && /Cannot find context|context was destroyed|Execution context|Inspected target navigated|No frame/i.test(e.cdpMessage);
@@ -592,7 +592,7 @@ class TabSession {
       method: p.request.method,
       type: netType(p.type),
       requestHeaders: redactHeaders(p.request.headers),
-      postData: pd ? pd.slice(0, POST_DATA_KEEP) : null,
+      postData: pd ? ownCopy(pd.slice(0, POST_DATA_KEEP)) : null,
       postDataLength: pd ? pd.length : 0,
       hasPostData: !!p.request.hasPostData,
       wallTime: p.wallTime ? p.wallTime * 1000 : Date.now(),

@@ -453,6 +453,28 @@ test('network: data: addresses are kept short, with their length; a failed reque
   await close(tab);
 });
 
+test('what is cut from long messages, addresses and bodies does not stay in memory', async () => {
+  const used = async () => {
+    await sw.send('HeapProfiler.enable');
+    for (let i = 0; i < 2; i++) { await sw.send('HeapProfiler.collectGarbage'); await sleep(200); }
+    return (await sw.send('Runtime.getHeapUsage')).usedSize / 1e6;
+  };
+  const tab = await open(page('<script>window.longOne = "x".repeat(1e6);</script>'));
+  const before = await used();
+  // 4 messages of 1 MB, 4 images whose address is 1 MB (each also a message with that address), 40 bodies of 60 kB.
+  await ok('evaluate', { tab, timeout_ms: 30000, expression: `(async () => {
+    for (let i = 0; i < 4; i++) { console.log(i + longOne); new Image().src = 'data:image/png;base64,' + btoa('no ' + i) + longOne; }
+    for (let i = 0; i < 40; i++) await fetch('/', { method: 'POST', body: i + longOne.slice(0, 60000) });
+    return 1;
+  })()` });
+  const lines = await until('console_messages', { tab, pattern: 'data:image' }, (t) => /^4 of 4 /.test(t));
+  assert.match(lines, /\(data:image\/png;base64,[^\n]{170,190}… \(1000\d\d\d characters\)[^\n]*\)/);
+  assert.match(await ok('network_requests', { tab, limit: 100 }), /POST/);
+  const kept = await used() - before;
+  assert.ok(kept < 2, `${kept.toFixed(1)} MB`);
+  await close(tab);
+});
+
 test('network: a WebSocket that never opened has failed, and says why', async () => {
   const tab = await open(page(''));
   await inPage(tab, `(async () => {
