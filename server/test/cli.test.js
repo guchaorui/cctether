@@ -50,6 +50,21 @@ async function user(t, { systemctl = 'inactive' } = {}) {
   };
 }
 
+test('a command whose output nobody reads any more ends quietly', async (t) => {
+  const u = await user(t);
+  assert.equal(u.run('init').code, 0);
+  for (const args of [['check'], ['status'], ['--help']]) {
+    const c = spawn(process.execPath, [CLI, ...args], { env: u.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    c.stdout.destroy();
+    let err = '';
+    c.stderr.setEncoding('utf8').on('data', (s) => { err += s; });
+    const [code, signal] = await new Promise((r) => { c.once('close', (...a) => r(a)); });
+    assert.equal(err, '', args.join(' '));
+    assert.equal(signal, null);
+    assert.ok(code !== null && code < 4, `${args.join(' ')}: exit code ${code}`);
+  }
+});
+
 test('--help and --version, wherever they stand, print and do nothing else', async (t) => {
   const u = await user(t);
   for (const args of [['rotate', '--help'], ['pair', '-h'], ['stop', '--help'], ['setup', '--yes', '--help'], ['--help'], ['daemon', '--port', '-h'], ['check', '--nonsense', '-h']]) {

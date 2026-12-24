@@ -91,6 +91,12 @@ async function notifyDaemon(P) {
 }
 
 export async function main(argv) {
+  // Whoever read this has gone (`cctether check | head`): nobody is left to tell, but what was begun
+  // is done to its end. Only an MCP client that has gone needs no server any more.
+  process.stdout.on('error', (e) => {
+    if (e.code !== 'EPIPE') throw e;
+    if (argv.includes('mcp')) process.exit();
+  });
   // Before anything else, wherever it stands: who asks for help must not start the command by it.
   if (argv.includes('--help') || argv.includes('-h')) {
     out(HELP);
