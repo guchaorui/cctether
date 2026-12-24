@@ -73,6 +73,11 @@ const PAGES = {
       for (let i = 1; i < 50; i++) document.write('<tr><td id="r' + i + '">Row ' + i + '</td></tr>');
       document.write('</tbody></table>');
     </script>`),
+  // Green at 768 px and more, red below; blue in quirks mode, whose <html> is narrower than the window.
+  '/breakpoint': html('Breakpoint', `<style>body { margin: 0; height: 3000px; background: #f00 } @media (width >= 48rem) { body { background: #0f0 } }</style>`),
+  '/quirks': '<title>Quirks</title><style>html { width: 400px; overflow: hidden } body { margin: 0; height: 300px; overflow: auto } div { height: 3000px; background: #00f }</style><div id="box"></div>',
+  '/many': html('Many', `<style>.head { position: sticky; top: 0; height: 20px; background: #eee } i { display: inline-block; width: 40px; height: 12px; border: 1px solid }</style><body>
+    <script>document.body.innerHTML = Array.from({ length: 1500 }, (_, i) => '<section><div class="head">' + i + '</div>' + '<i></i>'.repeat(40) + '</section>').join('');</script>`),
   '/boxes': html('Boxes', `<style>body { margin: 0; height: 2000px } .box { position: absolute; width: 300px; height: 200px } .box > div { background: linear-gradient(#fff, #00f) }</style>
     <div class="box" id="tall" style="top: 0; left: 0; overflow: auto"><div id="long" style="height: 900px"></div></div>
     <div class="box" id="flat" style="top: 0; left: 320px; overflow: auto"><div id="wide" style="width: 900px; height: 100px"></div></div>
@@ -99,9 +104,8 @@ before(async () => {
   const without = await shownHeight();
   await ok('find', { tab: kept, selector: '#a' });
   await until(async () => (await shownHeight()) < without, "Chrome's bar");
-  let last;
-  await until(async () => { const h = last; last = await shownHeight(); await sleep(150); return h === last; }, 'the bar to be all there');
-  withBar = last;
+  await sizeKept();
+  withBar = await shownHeight();
 });
 
 beforeEach(async () => {
@@ -169,7 +173,13 @@ async function newTab(path, { active = true } = {}) {
   const id = await ui.evaluate(`chrome.tabs.create({ url: ${js(base + path)}, active: ${active} }).then((t) => t.id)`);
   await until(() => ui.evaluate(`chrome.tabs.get(${id}).then((t) => t.status === 'complete' && !t.pendingUrl)`), `tab ${id} to load`);
   await share(id);
+  if (active) await sizeKept(); // (the bar slides into each new tab, on a Mac step by step)
   return id;
+}
+/** Wait until the tab in front keeps its size. */
+async function sizeKept() {
+  let last;
+  await until(async () => { const h = last; last = await shownHeight(); await sleep(150); return h === last; }, 'the tab to keep its size');
 }
 const closeTabs = (...tabs) => ui.evaluate(`Promise.allSettled(${js(tabs)}.map((id) => chrome.tabs.remove(id))).then(() => true)`);
 const shownHeight = () => ui.evaluate('chrome.tabs.query({ active: true }).then(([t]) => t.height)');
@@ -248,6 +258,15 @@ async function drawn(page, points = []) {
   if (!data) return { size: 'nothing', px: [] };
   return { size: pngSize(data).join('×'), px: await pixels(data, points) };
 }
+/** A full-page picture of /blocks: each block once, at its place. (Disturbed, Chrome fills it with copies of what is in the window.) */
+async function showsAllBlocks(image, what) {
+  const [w, h] = pngSize(image.data);
+  const k = h / 3001;
+  const px = await pixels(image.data, [[20, 45], [20, 165], [20, 290], ...Array.from({ length: 24 }, (_, i) => [20, 500 + i * 100])].map(([x, y]) => [Math.round(x * k), Math.round(y * k)]));
+  const want = [[0, 0, 255], [255, 0, 0], [0, 255, 0], ...Array(24).fill([255, 255, 255])];
+  assert.ok(want.every((c, i) => like(px[i], c)), `${what}: ${w}×${h} ${js(px)}`);
+}
+const shotNumber = (text) => Number(/This is screenshot (\d+)/.exec(text)[1]);
 const ownSize = (tab) => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.width + '×' + t.height)`);
 /** The tab must look as the user had it: the whole of it filled, and the page at its place and scale. */
 async function looksRight(tab, page, what) {
@@ -311,7 +330,7 @@ test('letting go of a tab in the middle of a picture: the call ends at once, the
   };
   for (const [name, [act, code, undo]] of Object.entries(WAYS)) {
     for (const shot of [{ selector: '#a' }, {}]) {
-      await ok('find', { tab, selector: '#a' });
+      await ok('screenshot', { tab }); // (the first one after such an end makes sure of the size)
       await sw.evaluate('Object.assign(self.spy, { busy: 1200, calls: [], pictures: [] }), true');
       const running = call('screenshot', { tab, ...shot });
       await inPicture();
@@ -360,6 +379,31 @@ test('a picture that Chrome does not get done: the debugger lets go after 2 s, a
     assert.notEqual((await drawn(page)).size, await ownSize(tab), 'this test is about a tab at a wrong size');
     await ok(next[0], { tab, ...next[1] });
     await looksRight(tab, page, next[0]);
+  }
+  await closeTabs(tab);
+});
+
+test('the debugger let go by Chrome in the middle of a picture: the next one puts the tab right, also if other calls come before it', async () => {
+  const tab = await newTab('/blocks');
+  const page = await pageOf(tab);
+  // As when the user closes Chrome's bar: Chrome cuts off the command, then says it has detached.
+  const cutOff = `chrome.debugger.detach({ tabId: ${tab} }).then(() => { chrome.debugger.onDetach.dispatch({ tabId: ${tab} }, 'target_closed'); return 1; })`;
+  for (const between of [false, true]) {
+    await ok('find', { tab, selector: '#a' });
+    await spy('busy = 700');
+    const running = call('screenshot', { tab, selector: '#a' });
+    await inPicture();
+    await sw.evaluate(cutOff);
+    assert.equal((await running).code, 'no_tab');
+    await until(() => Promise.race([page.evaluate('true'), sleep(50)]), 'the page to answer');
+    assert.notEqual((await drawn(page)).size, await ownSize(tab), 'this test is about a tab at a wrong size');
+    if (between) {
+      await ok('find', { tab, selector: '#a' });
+      await sw.evaluate(cutOff);
+    }
+    const { image } = await ok('screenshot', { tab, format: 'png' });
+    assert.equal(pngSize(image.data).join('×'), await ownSize(tab));
+    await looksRight(tab, page, `${between}`);
   }
   await closeTabs(tab);
 });
@@ -417,13 +461,17 @@ test('the window resized in the middle of a picture', async () => {
       await ok('find', { tab, selector });
       const before = await ownSize(tab);
       await spy('busy = 400');
-      const running = ok('screenshot', { tab, selector });
+      const running = ok('screenshot', { tab, ...(by === 60 ? { selector } : { full_page: true }), format: 'png' });
       await inPicture();
       await sleep(50);
       await ui.evaluate(`chrome.windows.update(${windowId}, { width: ${width + by}, height: ${height + by} }).then(() => 1)`);
-      await running;
+      const { image, text } = await running;
       assert.notEqual(await ownSize(tab), before);
       await looksRight(tab, page, 'after the picture');
+      // The picture is one of what was asked for, and its points can be used.
+      if (by === 60) assert.ok((await pixels(image.data, [[2, 2], [397, 177]])).every((p) => like(p, [0, 0, 255])));
+      else await showsAllBlocks(image, 'resized');
+      await ok('click', { tab, x: 5, y: 5, screenshot: shotNumber(text) });
     }
   } finally {
     await ui.evaluate(`chrome.windows.update(${windowId}, { width: ${width}, height: ${height} }).then(() => 1)`);
@@ -468,6 +516,7 @@ test('a full-page picture leaves the page laid out as it was, scrollbars and all
   const page = await pageOf(tab);
   const layout = () => page.evaluate('[document.documentElement.clientWidth, innerWidth, innerHeight].join()');
   await page.evaluate("document.querySelector('#flat').remove(); document.body.insertAdjacentHTML('beforeend', '<div id=right style=\"left: auto; right: 0; top: 1000px; width: 30px; height: 700px; background: #f0f\"></div>'); document.body.style.cssText = 'position: relative; height: 3000px'");
+  const own = await layout();
   for (const viewport of [null, { width: 500, height: 350 }]) {
     if (viewport) await ok('resize_viewport', { tab, ...viewport });
     const before = await layout();
@@ -477,13 +526,41 @@ test('a full-page picture leaves the page laid out as it was, scrollbars and all
       // As in the window: the element at the right edge is where it was measured.
       const at = args.selector ? [[1, 5], [w - 2, 5]] : [[w - 2, Math.round((h * 1100) / 3001)]];
       assert.ok((await pixels(image.data, at)).every((p) => like(p, [255, 0, 255])), js([args, await pixels(image.data, at)]));
-      assert.equal(await layout(), before, js(args));
+      // (With a size set by resize_viewport they are gone until the reset: that size counts, see below.)
+      if (!viewport) assert.equal(await layout(), before, js(args));
     }
   }
   await ok('resize_viewport', { tab, reset: true });
+  assert.equal(await layout(), own);
   await page.evaluate('scrollTo(0, 0)');
   await looksRight(tab, page, 'afterwards');
   await closeTabs(tab);
+});
+
+test('a full-page picture shows the layout of the size that the page has, also right at a breakpoint', async () => {
+  const tab = await newTab('/breakpoint');
+  const page = await pageOf(tab);
+  const color = async (args) => (await pixels((await ok('screenshot', { tab, format: 'png', ...args })).image.data, [[5, 5]]))[0];
+  await ok('resize_viewport', { tab, width: 768, height: 600 });
+  assert.deepEqual(await color(), [0, 255, 0]);
+  assert.deepEqual(await color({ full_page: true }), [0, 255, 0]);
+  await ok('resize_viewport', { tab, width: 767, height: 600 });
+  assert.deepEqual(await color({ full_page: true }), [255, 0, 0]);
+  // The window itself, with a breakpoint at its width.
+  await ok('resize_viewport', { tab, reset: true });
+  const setBreakpoint = (css) => page.evaluate(`document.querySelector('style').textContent = 'body { margin: 0; height: 3000px; background: #f00 } @media ' + ${css} + ' { body { background: #0f0 } }'`);
+  for (const css of ["'(min-width: ' + innerWidth + 'px)'", "'screen { @media (width >= ' + innerWidth + 'px)'"]) {
+    await setBreakpoint(css);
+    assert.deepEqual(await color({ full_page: true }), [0, 255, 0], css);
+  }
+  await closeTabs(tab);
+  // An <html> that is narrower than the window: that is not because of scrollbars.
+  const other = await newTab('/quirks');
+  const its = await pageOf(other);
+  await its.evaluate('window.widths = []; addEventListener("resize", () => widths.push(innerWidth)); 1');
+  await ok('screenshot', { tab: other, full_page: true });
+  assert.ok(!(await its.evaluate('widths')).includes(400));
+  await closeTabs(other);
 });
 
 // ---- waiting for a picture -----------------------------------------------------------------------
@@ -515,7 +592,8 @@ test('a call that runs out of time behind another picture: "busy", without a pic
   await sleep(100);
   assert.ok(!(await spy('calls')).includes('tabs.update'));
   // Its own time is over while it waits for Chrome: not brought to the front after that either.
-  await ok('find', { tab, selector: '#a' });
+  await sw.evaluate('self.spy.deaf = false, true');
+  await ok('screenshot', { tab }); // (the first one after a pause in the middle of a picture makes sure of the size)
   await sw.evaluate('Object.assign(self.spy, { deaf: true, calls: [], pictures: [] }), true');
   await shorterWaits('(ms) => (ms === 8000 ? 6000 : ms)');
   const slow = await late({ selector: '#a' }, budget - 4000);
@@ -565,10 +643,47 @@ test('a tab in the background: a very flat element too is drawn at once, without
   const r = await ok('screenshot', { tab, selector: '#b', format: 'png' });
   assert.match(r.text, / Chrome drew nothing for the tab in the background, so cctether brought it to the front\.$/);
   assert.equal(await isActive(tab), true);
-  // (One in front may have another size than in the background: that is put right with a picture too.)
-  assert.equal(await spy('pictures.filter((p) => p.clip?.height === 130).length'), 1, 'asked for once');
+  // One at a time: the next only when Chrome has answered. (There is a next: see below.)
+  const asked = await spy('pictures');
+  assert.ok(asked.every((p, i) => !i || asked[i - 1].end <= p.at), js(asked));
   await looksRight(tab, page, 'in front now');
   await closeTabs(tab, front);
+});
+
+test('a tab that comes to the front in the middle of a picture: it is taken again, as Chrome fills the first with copies of the window', async () => {
+  const front = await newTab('/blocks?front');
+  const toFront = (tab) => ui.evaluate(`chrome.tabs.update(${tab}, { active: true }).then(() => 1)`);
+  for (const by of ['the user', 'cctether']) {
+    await toFront(front);
+    const tab = await newTab('/blocks', { active: false });
+    await ok('find', { tab, selector: '#a' });
+    await sw.evaluate('Object.assign(self.spy, { busy: 700, calls: [], pictures: [] }), true');
+    if (by === 'cctether') await shorterWaits('(ms) => (ms === 8000 ? 200 : ms)');
+    const running = ok('screenshot', { tab, full_page: true, format: 'png' });
+    await inPicture();
+    await sleep(50);
+    if (by === 'the user') await toFront(tab);
+    const { image, text } = await running;
+    await shorterWaits(null);
+    assert.equal(await isActive(tab), true);
+    await showsAllBlocks(image, by);
+    if (by === 'cctether') assert.match(text, /so cctether brought it to the front\.$/);
+    else assert.doesNotMatch(text, /to the front/);
+    await looksRight(tab, await pageOf(tab), by);
+    await closeTabs(tab);
+  }
+  await closeTabs(front);
+});
+
+test("the first picture after cctether attaches, while Chrome's bar slides in: right, and its points can be used", async () => {
+  const tab = await newTab('/blocks');
+  await setPaused(true);
+  await until(async () => (await shownHeight()) > withBar, 'the bar to go', 12_000);
+  await setPaused(false);
+  const { image, text } = await ok('screenshot', { tab, full_page: true, format: 'png' });
+  await showsAllBlocks(image, 'first');
+  await ok('click', { tab, x: 5, y: 5, screenshot: shotNumber(text) });
+  await closeTabs(tab);
 });
 
 // ---- points on a picture --------------------------------------------------------------------------
@@ -577,6 +692,7 @@ test('pictures of a zoomed page show the right part of it, and a click on a mark
   const tab = await newTab('/marks?pane&box');
   const page = await pageOf(tab);
   const zoom = (z) => ui.evaluate(`chrome.tabs.setZoom(${tab}, ${z}).then(() => 1)`);
+  const own = Number((await ownSize(tab)).split('×')[0]);
   /** marks: [col, row, x, y], x, y being where its middle should be, as part of the picture's width and height. */
   const check = async (what, { image, text }, marks, click = true) => {
     const [w, h] = pngSize(image.data);
@@ -597,13 +713,13 @@ test('pictures of a zoomed page show the right part of it, and a click on a mark
         await ok('resize_viewport', { tab, ...(viewport ?? { reset: true }) });
         await page.evaluate('scrollTo(0, 400)');
         const what = `${z}, ${viewport ? 'resized' : 'as it is'}`;
-        const [W, H, docW, docH] = await page.evaluate('[innerWidth, innerHeight, document.documentElement.clientWidth, document.documentElement.scrollHeight]');
+        const [W, H, docW, docH, paneW] = await page.evaluate("[innerWidth, innerHeight, document.documentElement.clientWidth, document.documentElement.scrollHeight, document.querySelector('#pane').clientWidth]");
         if (viewport) assert.deepEqual([W, H], [440, 300], what);
-        else assert.ok(Math.abs(W - 780 / z) < 2, `${what}: ${W}`);
+        else assert.ok(Math.abs(W - own / z) < 2, `${what}: ${W}`);
         await check(`${what}, viewport`, await ok('screenshot', { tab, format: 'png' }), [[0, 5], [4, 5], [1, 7]].map(([c, r]) => [c, r, (c * 80 + 10) / W, (r * 80 + 10 - 400) / H]));
         await check(`${what}, element`, await ok('screenshot', { tab, selector: '#box', format: 'png' }), [[0, 0], [2, 1], [1, 1]].map(([c, r]) => [c, r, (c * 80 + 10) / 300, (r * 80 + 10) / 200]));
         await check(`${what}, page`, await ok('screenshot', { tab, full_page: true, format: 'png' }), [[0, 0], [4, 39], [3, 30]].map(([c, r]) => [c, r, (c * 80 + 10) / Math.max(docW, 900), (r * 80 + 10) / docH]));
-        await check(`${what}, stitched`, await ok('screenshot', { tab, selector: '#pane', full_page: true, format: 'png' }), [[0, 0], [1, 6], [2, 11]].map(([c, r]) => [c, r, (c * 80 + 10) / 225, (r * 80 + 10) / 900]), false);
+        await check(`${what}, stitched`, await ok('screenshot', { tab, selector: '#pane', full_page: true, format: 'png' }), [[0, 0], [1, 6], [2, 11]].map(([c, r]) => [c, r, (c * 80 + 10) / paneW, (r * 80 + 10) / 900]), false);
       }
     }
   } finally {
@@ -685,6 +801,18 @@ test('a point of a full-page picture, with the page scrolled since: not where a 
   await click(1300, at(120, 1425), /div#overlay, which does not scroll with the page, now covers/);
   await page.evaluate("document.querySelector('#overlay').remove(); document.querySelector('#menu').remove()");
   await click(1300, at(600, 1100), /is on something that is gone now\./);
+  await closeTabs(tab);
+});
+
+test('a page with very many sticky elements: a full-page picture does not keep it busy for long', async () => {
+  const tab = await newTab('/many');
+  await ok('find', { tab, selector: '.head' });
+  const [plain, whole] = await sw.evaluate(`(async () => {
+    const s = self.cctether.existingSession(${tab});
+    const took = async (page) => { const t0 = performance.now(); await s.lib('metrics', [{ shot: true, page }]); return performance.now() - t0; };
+    return [await took(false), await took(true)];
+  })()`);
+  assert.ok(whole < plain + 1500, `${whole} ms, and ${plain} ms without them`);
   await closeTabs(tab);
 });
 
