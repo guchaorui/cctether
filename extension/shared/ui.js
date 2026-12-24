@@ -8,12 +8,15 @@ import { resolveLang, translator, localeOf, formatWait } from './i18n.js';
 // ---------------------------------------------------------------------------------------------
 // DOM
 
+/** Elements with a handler from h(): never turned into another one, as the handler would stay. */
+const wired = new WeakSet();
+
 /** Tiny element builder: h('div', { class: 'x', onclick: fn }, child, 'text', [more]) */
 export function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props ?? {})) {
     if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    if (k.startsWith('on') && typeof v === 'function') { el.addEventListener(k.slice(2), v); wired.add(el); }
     else if (k === 'class') el.className = v;
     else if (k === 'dataset') Object.assign(el.dataset, v);
     else if (v === true) el.setAttribute(k, '');
@@ -23,11 +26,42 @@ export function h(tag, props = {}, ...children) {
   return el;
 }
 
-/** Replace el's children, skipping false/null/undefined. */
+/**
+ * Give el these children, skipping false/null/undefined. Only what differs is touched, and nothing
+ * that stays is moved: updates come at any moment while Claude works, and what the user has
+ * focused, selected or is pressing must still be the same element afterwards.
+ */
 export function setChildren(el, ...children) {
-  el.replaceChildren();
-  append(el, children);
+  const next = document.createDocumentFragment();
+  append(next, children);
+  patch(el, next);
 }
+
+function patch(el, next) {
+  const news = [...next.childNodes];
+  let old = el.firstChild;
+  const drop = () => { const gone = old; old = old.nextSibling; gone.remove(); };
+  news.forEach((n, i) => {
+    let same = old;
+    while (same && !same.isEqualNode(n)) same = same.nextSibling;
+    if (same) {
+      while (old !== same) drop();
+      old = old.nextSibling;
+    } else if (old && alike(old, n) && !news.slice(i + 1).some((later) => later.isEqualNode(old))) {
+      const cur = old;
+      old = old.nextSibling;
+      if (cur.nodeType === Node.TEXT_NODE) { cur.data = n.data; return; }
+      for (const { name } of [...cur.attributes]) if (!n.hasAttribute(name)) cur.removeAttribute(name);
+      for (const { name, value } of n.attributes) if (cur.getAttribute(name) !== value) cur.setAttribute(name, value);
+      patch(cur, n);
+    } else {
+      el.insertBefore(n, old);
+    }
+  });
+  while (old) drop();
+}
+
+const alike = (a, b) => a.nodeName === b.nodeName && !wired.has(a) && !wired.has(b);
 
 function append(el, children) {
   for (const c of children.flat(Infinity)) {
@@ -50,13 +84,34 @@ export function rich(text) {
 /** Fill [data-i18n] / [data-i18n-<attr>] elements under root. */
 export function applyStatic(root, t) {
   for (const el of root.querySelectorAll('[data-i18n]')) {
-    el.replaceChildren(rich(t(el.dataset.i18n)));
+    setChildren(el, rich(t(el.dataset.i18n)));
   }
   for (const attr of ['title', 'aria-label', 'placeholder']) {
     for (const el of root.querySelectorAll(`[data-i18n-${attr}]`)) {
       el.setAttribute(attr, t(el.getAttribute(`data-i18n-${attr}`)));
     }
   }
+}
+
+/**
+ * draw(), put off while a mouse button is down: a click needs the thing that was pressed to be
+ * under the pointer still when the button comes up, and an update can move it or take it away.
+ * For a second at most, which is longer than a click: some releases are never reported (a context
+ * menu, another window).
+ */
+export function afterPress(draw) {
+  let press = null;
+  let due = false;
+  const release = () => {
+    clearTimeout(press);
+    press = null;
+    if (due) setTimeout(draw); // after the click, which comes right behind the release
+    due = false;
+  };
+  addEventListener('pointerdown', () => { clearTimeout(press); press = setTimeout(release, 1000); }, true);
+  addEventListener('pointerup', release, true);
+  addEventListener('pointercancel', release, true);
+  return () => { if (press === null) draw(); else due = true; };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -282,10 +337,15 @@ export async function loadState() {
     chrome.storage.local.get([KEYS.settings, KEYS.pairing]),
     chrome.storage.session.get([KEYS.status, KEYS.activity]),
   ]);
+  const pairing = local[KEYS.pairing] ?? null;
+  const status = { ...DEFAULT_STATUS, ...session[KEYS.status] };
+  // The service worker of a paired browser connects as soon as it runs. Until it has said so (the
+  // browser has just started, the code was saved this moment) there is no status, or an old one.
+  if (pairing && status.conn === 'unpaired') status.conn = 'connecting';
   return {
     settings: { ...DEFAULT_SETTINGS, ...local[KEYS.settings] },
-    pairing: local[KEYS.pairing] ?? null,
-    status: { ...DEFAULT_STATUS, ...session[KEYS.status] },
+    pairing,
+    status,
     activity: Array.isArray(session[KEYS.activity]) ? session[KEYS.activity] : [],
   };
 }
@@ -308,12 +368,6 @@ export async function send(type, params = {}) {
   } catch (e) {
     return { ok: false, error: 'no_reply', detail: String(e?.message ?? e) };
   }
-}
-
-/** Save the language choice. The service worker owns the rest of settings; merge, don't replace. */
-export async function setLanguage(lang) {
-  const { [KEYS.settings]: cur } = await chrome.storage.local.get(KEYS.settings);
-  await chrome.storage.local.set({ [KEYS.settings]: { ...DEFAULT_SETTINGS, ...cur, lang } });
 }
 
 /** Language helpers bound to current settings. */

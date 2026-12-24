@@ -37,9 +37,8 @@ export const GROUP_TITLE = 'cctether';
  *           'debugger_canceled' = the user clicked "Cancel" on Chrome's "started debugging this browser" bar.
  */
 export const DEFAULT_SETTINGS = { lang: 'auto', paused: false, pausedReason: null };
-// Writers: settings.lang is a pure UI preference and is written by the settings page directly
-// (read-merge-write of the whole Settings object). Everything else in Settings is written by the
-// service worker. Both sides must merge with the stored object, never overwrite it with defaults.
+// Only the service worker writes Settings, one change after another: two writers would each put
+// back what the other has just changed. The settings page asks for a language with 'setLang'.
 
 /**
  * @typedef {'unpaired'|'connecting'|'connected'|'disconnected'|'replaced'} ConnState
@@ -99,6 +98,7 @@ export const DEFAULT_STATUS = {
  *   { type: 'pair', code }            → { ok, fingerprint, server } | { ok:false, error: 'invalid_code'|'insecure_url' }
  *   { type: 'unpair' }                → { ok }
  *   { type: 'setPaused', paused }     → { ok }
+ *   { type: 'setLang', lang }         → { ok } | { ok:false, error: 'bad_lang' }   (lang as in Settings)
  *   { type: 'reconnect' }             → { ok }   (also used after 'replaced')
  *   { type: 'shareTab', tabId }       → { ok } | { ok:false, error: 'restricted_url'|'no_tab' }
  *   { type: 'unshareTab', tabId }     → { ok }
@@ -108,6 +108,7 @@ export const MSG = {
   pair: 'pair',
   unpair: 'unpair',
   setPaused: 'setPaused',
+  setLang: 'setLang',
   reconnect: 'reconnect',
   shareTab: 'shareTab',
   unshareTab: 'unshareTab',

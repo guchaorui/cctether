@@ -1,7 +1,7 @@
 // Toolbar popup: connection state, the current tab, pause, recent activity.
 
 import {
-  h, rich, icon, setChildren, applyStatic, statusView, retryText, stateBadge,
+  h, rich, icon, setChildren, afterPress, applyStatic, statusView, retryText, stateBadge,
   loadState, onStateChange, send, languageFor, setDocumentLanguage, MSG, REPO_URL,
 } from '../shared/ui.js';
 import { formatClock } from '../shared/i18n.js';
@@ -16,7 +16,7 @@ let tabInfo = null;    // { shared, restricted } from the service worker
 let tabBusy = false;
 let tabFailed = false;
 let busyAction = null;
-let retryEl = null;
+let zoom = 1;          // Chrome's default page zoom, which popups follow
 
 // The popup normally acts on the active tab. `?tabId=` lets tests render it for a specific tab.
 const forcedTabId = Number(new URLSearchParams(location.search).get('tabId')) || null;
@@ -24,15 +24,30 @@ const forcedTabId = Number(new URLSearchParams(location.search).get('tabId')) ||
 async function main() {
   settingsBtn.append(icon('settings', { size: 18 }));
   settingsBtn.addEventListener('click', openSettings);
-  state = await loadState();
-  await refreshTab();
-  render();
+  const shown = firstRender();
+  // Listening from the start, as a change during the first render would never be shown; but what
+  // is shown first has to be complete.
   onStateChange(async (keys) => {
+    await shown;
     state = await loadState();
     if (keys.has('status')) await refreshTab();
     render();
   });
+  await shown;
   setInterval(tick, 500);
+}
+
+async function firstRender() {
+  state = await loadState();
+  await Promise.all([refreshTab(), readZoom()]);
+  // Asking about the tab has started the service worker if it wasn't running (the browser has just
+  // been opened): only now is there a status.
+  state = await loadState();
+  render();
+}
+
+async function readZoom() {
+  try { zoom = (await chrome.tabs.getZoomSettings()).defaultZoomFactor || 1; } catch { /* 1, then */ }
 }
 
 async function refreshTab() {
@@ -49,14 +64,15 @@ async function refreshTab() {
 }
 
 function tick() {
-  if (!retryEl || !state) return;
-  const { t } = languageFor(state.settings);
-  retryEl.textContent = retryText(Number(retryEl.dataset.at), t);
+  const retry = app.querySelector('.retry');
+  if (retry) setChildren(retry, retryText(Number(retry.dataset.at), languageFor(state.settings).t));
 }
 
 // ---------------------------------------------------------------------------------------------
 
-function render() {
+const render = afterPress(draw);
+
+function draw() {
   const { lang, t } = languageFor(state.settings);
   setDocumentLanguage(lang, t);
   applyStatic(document, t);
@@ -65,7 +81,6 @@ function render() {
   const paired = view.kind !== 'unpaired';
   const showDebugNote = view.kind === 'connected' && state.status.attachedTabs > 0;
 
-  retryEl = null;
   setChildren(app,
     renderStatus(view, t, showDebugNote),
     paired && renderTab(t),
@@ -75,11 +90,20 @@ function render() {
   fitHeight();
 }
 
-// Chrome caps popups at 600px. Drop the oldest activity rows rather than make the popup scroll.
+/**
+ * Chrome cuts a popup off at 600 px and at whole pixels (both in its own pixels, whatever the
+ * default page zoom) and makes the rest scroll. Rather than that, the oldest activity goes, at a
+ * high zoom all of it, and the page ends on a whole pixel.
+ */
 const MAX_HEIGHT = 600;
 function fitHeight() {
+  const height = () => Math.ceil((app.getBoundingClientRect().bottom + scrollY) * zoom - 0.01);
   const rows = [...app.querySelectorAll('.log-row')];
-  while (rows.length > 3 && document.documentElement.getBoundingClientRect().height > MAX_HEIGHT) rows.pop().remove();
+  for (const part of [...rows.slice(1).reverse(), app.querySelector('.activity')]) {
+    if (height() <= MAX_HEIGHT) break;
+    part?.remove();
+  }
+  document.body.style.minHeight = `${(height() + 0.02) / zoom}px`; // (+ 0.02: never a hair short of the pixel)
 }
 
 function renderStatus(view, t, debugNote = false) {
@@ -95,11 +119,8 @@ function renderStatus(view, t, debugNote = false) {
   );
 
   const footActions = view.actions.filter((a) => a.kind !== 'ghost');
-  let retry = null;
-  if (view.retryAt) {
-    retry = h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
-    retryEl = retry;
-  }
+  const retry = view.retryAt
+    && h('span', { class: 'retry', 'data-at': view.retryAt, 'aria-live': 'off' }, retryText(view.retryAt, t));
 
   return h('section', { class: `status tone-${view.tone}`, 'data-kind': view.kind },
     head,
@@ -167,8 +188,8 @@ function renderTab(t) {
   const button = restricted
     ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: true }, t('tabs.share'))
     : shared
-      ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.unshareLabel'), onclick: () => toggleShare(false) }, t('tabs.unshare'))
-      : h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.shareLabel'), onclick: () => toggleShare(true) }, t('tabs.share'));
+      ? h('button', { type: 'button', class: 'btn btn-sm btn-secondary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.unshareLabel'), onclick: (e) => toggleShare(false, e) }, t('tabs.unshare'))
+      : h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: tabBusy || !tabInfo, 'aria-label': t('tabs.shareLabel'), onclick: (e) => toggleShare(true, e) }, t('tabs.share'));
 
   const card = h('div', { class: `tab-card${shared ? ' is-shared' : ''}${restricted ? ' is-restricted' : ''}` },
     avatar(host, restricted),
@@ -186,13 +207,16 @@ function renderTab(t) {
   // The tab-group hint is first-run help: shown until something has been shared.
   let foot = null;
   if (tabFailed) foot = h('p', { class: 'msg tone-danger tab-msg' }, icon('alert', { size: 14 }), h('span', {}, t('tabs.failed')));
-  else if (restricted) foot = h('p', { class: 'note tab-msg' }, icon('lock', { size: 14 }), h('span', {}, t('tabs.restricted')));
+  else if (restricted) foot = h('p', { class: 'note tab-msg' }, icon('lock', { size: 14 }), h('span', {}, rich(t(isFile(tab) ? 'tabs.restrictedFile' : 'tabs.restricted'))));
   else if (!shared && count === 0) foot = h('p', { class: 'note tab-msg' }, icon('info', { size: 14 }), h('span', {}, t('tabs.hint')));
 
   return h('section', { class: 'tab-section' }, headRow, card, foot);
 }
 
-async function toggleShare(share) {
+async function toggleShare(share, click) {
+  // The second click of a double-click: "Stop sharing" has taken the place of "Share" by then, or
+  // the other way round.
+  if (click.detail > 1) return;
   tabBusy = true;
   tabFailed = false;
   render();
@@ -223,6 +247,11 @@ function hostOf(url) {
   } catch {
     return '';
   }
+}
+
+/** Local files are closed to extensions until the user turns on a switch. */
+function isFile({ url, pendingUrl }) {
+  return (pendingUrl || url || '').startsWith('file:');
 }
 
 function isRestrictedUrl(url) {
