@@ -1884,6 +1884,38 @@ export function cctetherPageLib() {
     return n;
   }
 
+  /** el and what is around it (as shown), up to something that takes up half of the viewport. */
+  function* nearby(el) {
+    for (let n = el, i = 0; n && i < 5000; n = outward(n), i++) {
+      if (n.nodeType !== 1) continue;
+      const r = n.getBoundingClientRect();
+      if (isRootEl(n) || r.width * r.height > (vw() * vh()) / 2) return;
+      yield n;
+    }
+  }
+
+  /** Can c be seen, or is it just being faded in? (Buttons that a row shows under the mouse are often there all the time, transparent.) */
+  function shownNow(c) {
+    return c.checkVisibility({ opacityProperty: true, checkOpacity: true }) || fades(c);
+  }
+  const fades = (c) => [...nearby(c)].some((n) => n.getAnimations().some((a) => a.transitionProperty === 'opacity' || a.animationName));
+
+  /** The next frame, or 200 ms without one. By then a page's scripts have done what they do when the mouse arrives. */
+  const nextFrame = () => new Promise((r) => {
+    requestAnimationFrame(r);
+    setTimeout(r, 200);
+  });
+
+  /** After the mouse left: wait until the control o.ctl has faded out or gone, or nothing about it changes any more (then it stays). */
+  async function clickAway(o) {
+    for (const until = performance.now() + 500; performance.now() < until;) {
+      await nextFrame();
+      const c = o.doc === docToken ? refEl(o.ctl) : null;
+      if (!c || !c.checkVisibility({ opacityProperty: true, checkOpacity: true }) || !fades(c)) break;
+    }
+    return true;
+  }
+
   /** How a message names a control that Claude may want instead. */
   const named = (c) => `${labelIn(c)} (ref ${ref(c)})`;
   const IF_MEANT = 'If you mean that one, click it by its ref.';
@@ -1894,6 +1926,8 @@ export function cctetherPageLib() {
    * taken. Further fields of the answer:
    * - refuse: why there is no such place (then nothing may be pressed);
    * - ctl: the control a press there goes to (its number), and rival: its name if it lies over el;
+   * - other: that is another one than el, and what is known of it: { seen, near }: whether it can be
+   *   seen, and whether the mouse is there already (so it may be there only because of that);
    * - cx, cy: el's middle, to tell whether it has moved;
    * - note: what the result has to add.
    */
@@ -1915,13 +1949,17 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, cx: p.x, cy: p.y, refuse: null, note: '' };
+    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '' };
+    const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))) });
     if (p.covered) {
       if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
         const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
         out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it and does not scroll with the page${scrolled ? ' (scrolling did not bring it out)' : ''}, ${what}. `
           + `Close or move what covers it first (look at a screenshot).${isFrameEl(hit) ? '' : ` ${IF_MEANT}`}`;
-      } else if (ctl && !composedContains(ctl, el) && !previews(ctl, linkAround(el), el, box, hit)) out.rival = named(ctl);
+      } else if (ctl && !composedContains(ctl, el) && !previews(ctl, linkAround(el), el, box, hit)) {
+        out.rival = named(ctl);
+        out.other = other();
+      }
       return out;
     }
     const taken = takenBy(el, wayTo(el, hit, p.x, p.y) ?? []);
@@ -1943,6 +1981,7 @@ export function cctetherPageLib() {
       return out;
     }
     out.note = `${labelIn(taken)} in it got the click.`;
+    out.other = other();
     return out;
   }
 
@@ -1950,11 +1989,12 @@ export function cctetherPageLib() {
 
   /**
    * After the mouse went to o.x, o.y and right before the press, with no scrolling: does the click
-   * still go where clickPoint (whose answer o is) said? { why } if not. { moved: true }: the element
+   * still go where clickPoint (whose answer o is) said it would? { why } if not. { moved: true }: the element
    * isn't there any more, measure again. Else covered (what gets the click if something is over it)
    * and off (it is disabled). o.strict: nothing may be over it.
    */
-  function clickCheck(o) {
+  async function clickCheck(o) {
+    await nextFrame();
     const el = resolve({ ref: o.ref, doc: o.doc });
     if (el.__error && o.doc !== docToken) return el;
     const hit = deepElementFromPoint(o.x, o.y);
@@ -1967,7 +2007,7 @@ export function cctetherPageLib() {
     const m = measure(el);
     const way = wayTo(el, hit, o.x, o.y);
     const from = refEl(o.ctl) ?? linkAround(el);
-    const newOne = (c) => ref(c) !== o.ctl && !(m.box && previews(c, from, el, m.box, hit));
+    const newOne = (c) => (ref(c) !== o.ctl || (o.other?.seen === false && shownNow(c))) && !(m.box && previews(c, from, el, m.box, hit));
     const would = (c, how) => ({ why: `${named(c)} ${how}`, meant: IF_MEANT });
     if (way) {
       const taken = takenBy(el, way);
@@ -3081,11 +3121,95 @@ export function cctetherPageLib() {
         els.push(el);
       }
     } else if (o && o.x != null) els = scrollChainAt(o.x, o.y);
+    out.from = positions(els);
     out.chain = els.map((sc) => ({
       ref: ref(sc), desc: scrollDesc(sc), top: Math.round(sc.scrollTop), left: Math.round(sc.scrollLeft),
       maxTop: sc.scrollHeight - sc.clientHeight, maxLeft: sc.scrollWidth - sc.clientWidth,
     }));
     return out;
+  }
+
+  /**
+   * What there is at (x, y) that may use the wheel for itself without cctether seeing it (a map
+   * zooms, a PDF or another site's frame scrolls), or null.
+   */
+  function wheelUser(x, y) {
+    if (isPdf()) return 'a PDF';
+    const hit = deepElementFromPoint(x, y);
+    if (isFrameEl(hit)) return `${frameName(hit)}, which cctether can't look into`;
+    if (hit?.localName === 'canvas') return 'a drawn area (canvas), like a map or a chart';
+    return ['embed', 'object'].includes(hit?.localName) ? `an embedded document (<${hit.localName}>)` : null;
+  }
+
+  /** The wheel events since wheelWatch, and how to stop looking. */
+  let wheel = null;
+
+  /** scrollState() at (x, y) before the wheel turns there; from now on note what the page does with the event. */
+  function wheelWatch(o) {
+    wheelUnwatch();
+    const st = { events: [], user: wheelUser(o.x, o.y), offs: [] };
+    for (const d of allDocs()) {
+      const w = d.defaultView;
+      if (!w) continue;
+      const on = (e) => { if (e.isTrusted) st.events.push(e); };
+      w.addEventListener('wheel', on, { capture: true, passive: true });
+      st.offs.push(() => w.removeEventListener('wheel', on, { capture: true }));
+    }
+    wheel = st;
+    return scrollState(o);
+  }
+
+  function wheelUnwatch() {
+    for (const off of wheel?.offs ?? []) { try { off(); } catch { /* frame gone */ } }
+    wheel = null;
+  }
+
+  /** Where the areas are, to the fraction of a px: slow movements begin and end with less than one. */
+  const positions = (els) => [window.scrollX, window.scrollY, ...els.flatMap((el) => [el.scrollLeft, el.scrollTop])].join();
+
+  /**
+   * Wait until nothing moves any more, for some frames and some time (a tab in the background may
+   * draw few), at most o.ms. from: the positions before; if nothing has moved from there, the wait is
+   * longer, as the movement may only be about to begin. Returns whether it stands still.
+   */
+  async function standstill(where, from, ms) {
+    let last = from ?? where();
+    let since = performance.now();
+    let frames = 0;
+    for (const until = since + ms; performance.now() < until;) {
+      await nextFrame();
+      frames++;
+      const now = where();
+      if (now !== last) {
+        last = now;
+        since = performance.now();
+        frames = 0;
+      } else if (frames >= 4 && performance.now() - since > (now === from ? 300 : 100)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * After the wheel turned: scrollState() of the areas o.chain once everything stands still.
+   * still: whether it does; user: what may have used the wheel (see wheelUser), if anything.
+   */
+  async function wheelRest(o) {
+    const els = () => o.chain.map((n) => (o.doc === docToken ? refEl(n) : null)).filter(Boolean);
+    const still = await standstill(() => positions(els()), o.from, o.ms);
+    const taken = wheel?.events.some((e) => e.defaultPrevented) ? 'something in the page that uses the wheel itself, as maps do to zoom' : null;
+    const user = wheel?.user ?? taken;
+    wheelUnwatch();
+    return { ...scrollState(o), still, user };
+  }
+
+  /** Where the element o.ref is once the page stands still (at most o.ms), and scrollState(). */
+  async function scrolledTo(o) {
+    const el = resolve(o);
+    if (el.__error) return el;
+    await standstill(() => { const r = el.getBoundingClientRect(); return [positions([]), r.left, r.top].join(); }, null, o.ms);
+    cache = {};
+    const r = topRect(el);
+    return { ...scrollState({}), at: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, seen: el.isConnected && !where(el) };
   }
 
   function scrollTo(o) {
@@ -3310,7 +3434,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
     focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,
@@ -3318,13 +3442,15 @@ export function cctetherPageLib() {
     ddTarget, ddOptions, ddPick, ddFinal, ddShown, ddSettling, visibleOptions,
     scrollerInfo, scrollerStep, scrollerRestore, mainScroller,
     waitCheck, isPdf,
-    scrollState, scrollTo, scrollByJs,
+    scrollState, scrollTo, scrolledTo, wheelWatch, wheelRest, scrollByJs,
   };
   // What one call worked out about frames and positions is kept for that call only.
   for (const k of Object.keys(api)) {
     const f = api[k];
     api[k] = (...a) => {
-      try { return f(...a); } finally { cache = {}; }
+      let r;
+      try { r = f(...a); } finally { cache = {}; }
+      return r instanceof Promise ? r.finally(() => { cache = {}; }) : r;
     };
   }
   return api;

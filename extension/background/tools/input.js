@@ -208,12 +208,20 @@ const FOLLOW_MAX = 2;
  * { dialog } if the move opened one. Throws if the click would go to another control.
  */
 async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
-  const over = (why, meant = '') => new ToolError('no_element', `Did not click ${p.desc}: ${why} when the mouse went over it${meant ? `, so it would get the click. ${meant} Else t` : '. T'}ake a screenshot and check before trying again.`);
+  const over = (why, meant = '') => new ToolError('no_element', `Did not click ${p.desc}: ${why} when the mouse went over it${meant ? `, so that would get the click. ${meant} Else t` : '. T'}ake a screenshot and check before trying again.`);
+  if (p.other?.near) {
+    // Another control would get the click, and the mouse is there already. If that one is only there
+    // because of that, it isn't what was meant (and would be pressed when a refused click is repeated).
+    const moved = await s.input(deadline, [mouse('mouseMoved', 0, 0, { modifiers })]);
+    if (moved.dialog) return { dialog: moved.dialog };
+    await s.lib('clickAway', [{ ctl: p.ctl, doc: p.doc }]);
+    p = clickable(await bringIn(s, tab.id, 'clickPoint', { ref: p.ref, doc: p.doc }), strict);
+  }
   const { ctl } = p;
   for (let follow = 0; ; follow++) {
     const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
-    const c = await s.lib('clickCheck', [{ ref: p.ref, doc: p.doc, x: p.x, y: p.y, cx: p.cx, cy: p.cy, ctl: p.ctl, desc: p.desc, strict }]);
+    const c = await s.lib('clickCheck', [{ ref: p.ref, doc: p.doc, x: p.x, y: p.y, cx: p.cx, cy: p.cy, ctl: p.ctl, other: p.other, desc: p.desc, strict }]);
     if (c.why) throw over(c.why, c.meant);
     if (!c.moved) return { ...p, covered: c.covered, off: c.off };
     if (follow === FOLLOW_MAX) throw over('it moved away each time');
@@ -1050,20 +1058,40 @@ function scrollSummary(st) {
 const movedArea = (a, b) => a.chain.find((c, i) => b.chain[i] && (c.top !== b.chain[i].top || c.left !== b.chain[i].left)) ?? null;
 const sameScroll = (a, b) => a.page.x === b.page.x && a.page.y === b.page.y && !movedArea(a, b);
 
-export async function scroll({ tab, s, deadline }, args) {
-  const hasEl = args.ref != null || args.selector != null || args.text != null;
+/** How long a movement may take: smooth wheel scrolling 0.2 s, that of some sites more than a second. */
+const REST_MS = 3000;
+
+export async function scroll(ctx, args) {
+  // A tab in the background draws hardly anything: the wheel would move it only after the answer,
+  // under the next call's hands.
+  return whilePainting(ctx.s, ctx.tab.id, () => scrollNow(ctx, args));
+}
+
+/** Call a function of the page library that waits for the page to stand still. */
+const rest = ({ s, deadline }, fn, arg, max = REST_MS) => {
+  const ms = Math.max(0, Math.min(max, deadline - Date.now()));
+  return s.lib(fn, [{ ...arg, ms }], { timeoutMs: ms + 5000 });
+};
+
+async function scrollNow(ctx, args) {
+  const { tab, s, deadline } = ctx;
+  const hasEl = isEl(args);
   checkElementArgs(args);
   if (hasEl && (args.x != null || args.y != null || args.screenshot != null)) throw bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x`, `y`), not both.');
   if (hasEl && args.direction == null) {
-    const r = await bringIn(s, tab.id, 'scrollTo', { ref: args.ref, selector: args.selector, text: args.text });
-    const st = await s.lib('scrollState', [{}]);
-    return { content: [text(`Scrolled ${r.desc} into view; its centre is now at (${r.x}, ${r.y}). ${scrollSummary(st)}`)] };
+    let r = await bringIn(s, tab.id, 'scrollTo', elTarget(args));
+    let st = await rest(ctx, 'scrolledTo', { ref: r.ref, doc: r.doc }, 1000);
+    if (!st.seen) { // something else was still moving the page
+      r = await bringIn(s, tab.id, 'scrollTo', { ref: r.ref, doc: r.doc });
+      st = await rest(ctx, 'scrolledTo', { ref: r.ref, doc: r.doc }, 1000);
+    }
+    return { content: [text(`Scrolled ${r.desc} into view; its centre is now at (${st.at.x}, ${st.at.y}). ${scrollSummary(st)}`)] };
   }
   const dir = args.direction ?? 'down';
   let x;
   let y;
   if (hasEl) {
-    const p = await bringIn(s, tab.id, 'point', { ref: args.ref, selector: args.selector, text: args.text });
+    const p = await bringIn(s, tab.id, 'point', elTarget(args));
     ({ x, y } = p);
   } else if (args.x != null || args.y != null || args.screenshot != null) {
     ({ x, y } = await pointArg(s, tab.id, args));
@@ -1075,7 +1103,7 @@ export async function scroll({ tab, s, deadline }, args) {
   }
   // The scrolling areas at that point, found once: afterwards the same areas are read again (the
   // content under the point moves, so asking the point again could name other areas).
-  const before = await s.lib('scrollState', [{ x, y }]);
+  const before = await s.lib('wheelWatch', [{ x, y }]);
   const again = { chain: before.chain.map((c) => c.ref), doc: before.doc };
   const vertical = dir === 'up' || dir === 'down';
   const amount = args.amount ?? Math.max(1, Math.round((vertical ? before.page.vh : before.page.vw) * 0.8));
@@ -1083,25 +1111,19 @@ export async function scroll({ tab, s, deadline }, args) {
   const dy = vertical ? (dir === 'up' ? -amount : amount) : 0;
   const wheel = await s.input(deadline, [mouse('mouseWheel', x, y, { deltaX: dx, deltaY: dy })]);
   if (wheel.dialog) throw dialogError(tab.id, wheel.dialog);
-  // Wheel scrolling may be animated: wait until the position stops changing.
-  let after = before;
-  let stableSince = Date.now();
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < 1500) {
-    await new Promise((r) => setTimeout(r, 60));
-    const now = await s.lib('scrollState', [again]);
-    if (now.lost) { after = now; break; }
-    if (!sameScroll(now, after)) { after = now; stableSince = Date.now(); }
-    if (Date.now() - stableSince > (sameScroll(after, before) ? 300 : 150)) break;
-  }
+  let after = await rest(ctx, 'wheelRest', { ...again, from: before.from });
+  const { still, user } = after;
+  const unseen = !after.lost && user && sameScroll(after, before); // that took the wheel, not what cctether can see
   // Nothing moved: scroll with script instead (not if an area is gone: what to move is unclear).
-  if (!after.lost && sameScroll(after, before) && Date.now() < deadline) {
+  if (!after.lost && !user && sameScroll(after, before) && Date.now() < deadline) {
     if (await s.lib('scrollByJs', [{ ...again, dx, dy }])) after = await s.lib('scrollState', [again]);
   }
   const lines = [];
   const inner = after.lost ? null : movedArea(after, before);
   if (after.lost) {
     lines.push(`The scrolling area at (${r0(x)}, ${r0(y)}) changed or went away while scrolling; take a screenshot to see where things are now.`);
+  } else if (unseen) {
+    lines.push(`cctether saw nothing scroll, but at (${r0(x)}, ${r0(y)}) is ${user}: it may have reacted. Take a screenshot to see. To scroll the page itself, pass a point (x, y) next to it.`);
   } else if (sameScroll(after, before)) {
     lines.push(`Nothing scrolled ${dir}: the page${before.chain.length ? ' and the scrollable areas at that point are' : ' is'} already at the ${{ up: 'top', down: 'bottom', left: 'left edge', right: 'right edge' }[dir]}, or the area at (${r0(x)}, ${r0(y)}) can't scroll.`);
   } else if (inner) {
@@ -1110,6 +1132,7 @@ export async function scroll({ tab, s, deadline }, args) {
     const moved = vertical ? Math.abs(after.page.y - before.page.y) : Math.abs(after.page.x - before.page.x);
     lines.push(`Scrolled ${dir} ${moved} px.`);
   }
+  if (!still && !sameScroll(after, before)) lines.push('It is still moving.');
   lines.push(scrollSummary(after));
   return { content: [text(lines.join(' '))] };
 }
