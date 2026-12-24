@@ -13,6 +13,8 @@ const settingsBtn = document.getElementById('open-settings');
 let state = null;      // { settings, pairing, status, activity }
 let tab = null;        // chrome.tabs.Tab for the tab the popup was opened on
 let tabInfo = null;    // { shared, restricted } from the service worker
+let asked = 0;         // questions about the tab so far, and the latest of them that is answered
+let answered = 0;
 let tabBusy = false;
 let tabFailed = false;
 let busyAction = null;
@@ -46,14 +48,14 @@ async function main() {
 
 async function firstRender() {
   state = await loadState();
-  const asked = refreshTab();
+  const first = refreshTab();
   // Not for ever: without a picture there is no Pause either.
-  await Promise.all([Promise.race([asked, new Promise((r) => { setTimeout(r, 1000); })]), readZoom()]);
+  await Promise.all([Promise.race([first, new Promise((r) => { setTimeout(r, 1000); })]), readZoom()]);
   // Asking about the tab has started the service worker if it wasn't running (the browser has just
   // been opened): only now is there a status.
   state = await loadState();
   render();
-  if (!tabInfo) asked.then(render);
+  if (!tabInfo) first.then(render);
 }
 
 async function readZoom() {
@@ -61,14 +63,17 @@ async function readZoom() {
 }
 
 async function refreshTab() {
+  const mine = ++asked;
   let now = null;
   try {
     now = forcedTabId
       ? await chrome.tabs.get(forcedTabId)
       : (await chrome.tabs.query({ active: true, currentWindow: true }))[0] ?? null;
   } catch { /* it is gone */ }
-  if (!tabInfo) tab = now; // else both together, below: the address and what is allowed on it
+  if (!tabInfo && mine > answered) tab = now; // else both together, below: the address and what is allowed on it
   const r = now && state.pairing ? await send(MSG.tabInfo, { tabId: now.id }) : {};
+  if (mine < answered) return; // a page that changes asks often, and an older answer can come last
+  answered = mine;
   tab = now;
   tabInfo = r.ok ? { shared: !!r.shared, restricted: !!r.restricted } : null;
 }
@@ -237,6 +242,7 @@ async function toggleShare(share, click) {
     else tabFailed = true;
   }
   await refreshTab();
+  state = await loadState(); // the number of shared tabs, together with the card
   render();
 }
 

@@ -421,7 +421,7 @@ test('the popup follows its tab: a page that is still loading, and the next one'
   const pages = http.createServer(async (req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
     if (req.url === '/slow') { res.write('<!doctype html>'); await slow; }
-    res.end(`<title>${req.url === '/slow' ? 'Loaded at last' : 'The next page'}</title>`);
+    res.end(`<title>${{ '/slow': 'Loaded at last', '/next': 'The next page' }[req.url] ?? 'The third page'}</title>`);
   });
   await new Promise((r) => { pages.listen(0, '127.0.0.1', r); });
   try {
@@ -438,6 +438,17 @@ test('the popup follows its tab: a page that is still loading, and the next one'
     await until(async () => await title() === 'Loaded at last', 'its title');
     await tab.goto(`${base}/next`);
     await until(async () => await title() === 'The next page', 'the title of the next page');
+    // The answer to the first question comes after those to all the later ones.
+    await sw.evaluate(`{ self.realGet = chrome.tabs.get; let n = 0;
+      chrome.tabs.get = async (id) => { if (!n++) await new Promise((r) => { setTimeout(r, 1000); }); return realGet.call(chrome.tabs, id); }; }`);
+    try {
+      await tab.goto(`${base}/third`);
+      await until(async () => await title() === 'The third page', 'the title of the third page', 900);
+      await sleep(1200);
+      assert.equal(await title(), 'The third page');
+    } finally {
+      await sw.evaluate('chrome.tabs.get = realGet, true');
+    }
     await tab.close();
   } finally {
     finish();
