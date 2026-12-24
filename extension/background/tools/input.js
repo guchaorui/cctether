@@ -60,7 +60,7 @@ async function targetPoint(s, tabId, args, where = 'point') {
   if (hasXY) {
     const p = await pointArg(s, tabId, args);
     const r = await s.lib('at', [{ x: p.x, y: p.y }]);
-    return { x: p.x, y: p.y, desc: r.desc, point: true, covered: null, from: p.from, off: r.off };
+    return { x: p.x, y: p.y, desc: r.desc, point: true, covered: null, from: p.from, off: r.off, foreign: r.foreign };
   }
   if (!hasEl) throw bad('Pass `ref`, `selector` or `text` (or `x` and `y`) to say where.');
   return bringIn(s, tabId, where, { ref: args.ref, selector: args.selector, text: args.text });
@@ -245,6 +245,9 @@ async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
   }
 }
 
+/** Before the mouse goes to a frame of another site (foreign) in a tab that whilePainting has just made draw. */
+const foreignDrawn = async (s, foreign) => !!foreign && s.painting > 0 && s.lib('foreignDrawn');
+
 /** p (from clickPoint), if there may be a click at all. */
 function clickable(p, strict) {
   if (p.refuse) throw new ToolError('no_element', p.refuse);
@@ -261,6 +264,8 @@ export async function click(ctx, args) {
 async function clickNow(ctx, args) {
   const { tab, s, deadline } = ctx;
   let p = await targetPoint(s, tab.id, args, 'clickPoint');
+  // (An element is looked at once more below; a point on a screenshot is checked again here.)
+  if (await foreignDrawn(s, p.foreign) && p.point) p = await targetPoint(s, tab.id, args);
   // Found by its text, or in a frame (where a point is worked out through the frame), the element
   // itself must be what gets the click. Otherwise (ref or selector in the page) something that is
   // no control of its own may lie over it: the click goes ahead and the result says what got it.
@@ -1125,6 +1130,7 @@ async function scrollNow(ctx, args) {
   // content under the point moves, so asking the point again could name other areas).
   const before = await s.lib('wheelWatch', [{ x, y }]);
   const again = { chain: before.chain.map((c) => c.ref), doc: before.doc };
+  await foreignDrawn(s, before.foreign);
   const vertical = dir === 'up' || dir === 'down';
   const amount = args.amount ?? Math.max(1, Math.round((vertical ? before.page.vh : before.page.vw) * 0.8));
   const dx = vertical ? 0 : dir === 'left' ? -amount : amount;

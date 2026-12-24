@@ -127,7 +127,7 @@ const MAP = `<div id="map" style="width:600px;height:200px;background:#cde">zoom
 PAGES['/map'] = page('Map', MAP);
 PAGES['/map-long'] = page('Map', MAP + LONG);
 PAGES['/canvas'] = page('Chart', '<canvas id="c" width="600" height="200"></canvas>');
-PAGES['/inner'] = page('Inner', `${LONG}<script>onscroll = () => parent.postMessage(scrollY, '*');</script>`);
+PAGES['/inner'] = page('Inner', `${LONG}<script>onscroll = () => parent.postMessage(scrollY, '*'); onclick = () => parent.postMessage('click', '*');</script>`);
 PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="listbox" aria-expanded="true" aria-controls="list" aria-label="Plan">Basic</button>
   <div id="list" role="listbox" style="height:200px;width:300px;overflow:auto;overflow-anchor:none">${Array.from({ length: 300 }, (_, i) => `<div class="part"><div role="option" id="o${i}" class="opt">Plan ${i}</div></div>`).join('')}</div>
   <script>list.addEventListener('click', (e) => { plan.textContent = e.target.textContent; plan.setAttribute('aria-expanded', 'false'); });</script>`,
@@ -458,29 +458,46 @@ test('scroll to an element that the page moves, or replaces, once it comes into 
 });
 
 test('scrolling over a map, a canvas, another site\'s frame or a PDF: no "already at the bottom", and the page is not scrolled on top of it', async () => {
-  const scroll = async (path) => {
+  const scroll = async (path, want) => {
     await open(path);
     await sleep(300); // for the frame
     const t = await ok('scroll', { x: 300, y: 120, direction: 'down', amount: 150 });
-    const state = await inPage('[scrollY, document.getElementById("map")?.textContent ?? window.inner]');
+    // (A frame of another site may still be on its way: that can't be seen from here.)
+    let state;
+    for (const until = Date.now() + 3000; ;) {
+      state = await inPage('[scrollY, document.getElementById("map")?.textContent ?? window.inner]');
+      if (state[1] === want || Date.now() > until) break;
+      await sleep(50);
+    }
     await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
     return [t, state];
   };
   const maybe = (what) => new RegExp(`^cctether saw nothing scroll, but at \\(300, 120\\) is ${what}: it may have reacted\\. Take a screenshot to see\\. To scroll the page itself, pass a point \\(x, y\\) next to it\\. Page scroll position: x=0, y=0 `);
   for (const path of ['/map', '/map-long']) {
-    const [t, state] = await scroll(path);
+    const [t, state] = await scroll(path, 'zoom 9');
     assert.match(t, maybe('something in the page that uses the wheel itself, as maps do to zoom'));
     assert.deepEqual(state, [0, 'zoom 9']);
   }
-  assert.match((await scroll('/canvas'))[0], maybe('a drawn area \\(canvas\\), like a map or a chart'));
+  assert.match((await scroll('/canvas', 0))[0], maybe('a drawn area \\(canvas\\), like a map or a chart'));
   for (const path of ['/frame', '/frame-long']) {
-    const [t, state] = await scroll(path);
+    const [t, state] = await scroll(path, 150);
     assert.match(t, maybe('frame "Map", which cctether can\'t look into'));
     assert.deepEqual(state, [0, 150]);
   }
   const [pdf, at] = [await ok('open_tab', { tab: undefined, url: `${base}/doc.pdf` }), { x: 300, y: 120, direction: 'down', amount: 150 }];
   tab = Number(pdf.match(/tab (\d+)/)[1]);
   assert.equal(await ok('scroll', at), "Turned the mouse wheel down by 150 px over the PDF. cctether can't see how far it has scrolled: take a screenshot.");
+});
+
+test('a click on another site\'s frame in a tab in the background gets there', async () => {
+  // (In a browser with a window, a tab that is not drawn yet loses it: see CCTETHER_HEADED.)
+  for (const args of [{ x: 300, y: 120 }, { selector: '#f' }, { x: 300, y: 120 }, { selector: '#f' }]) {
+    await open('/frame');
+    assert.match(await ok('click', args), /frame "Map"/);
+    for (let i = 0; i < 40 && await inPage('window.inner') !== 'click'; i++) await sleep(50);
+    assert.equal(await inPage('window.inner'), 'click', js(args));
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
 });
 
 // ---- select_option ----------------------------------------------------------------------------------------------

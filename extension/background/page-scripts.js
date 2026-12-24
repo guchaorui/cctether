@@ -1910,6 +1910,17 @@ export function cctetherPageLib() {
   }
   const fades = (c) => [...nearby(c)].some((n) => n.getAnimations().some((a) => a.transitionProperty === 'opacity' || a.animationName));
 
+  /**
+   * Wait until a frame of another site is drawn. A tab in the background has to begin drawing
+   * first: until then Chrome doesn't know what is where in it, and what the mouse does there gets
+   * lost. (Measured with a window: right after loading all of it is lost with 0.15 s, none with 0.35 s.)
+   */
+  async function foreignDrawn() {
+    const t0 = performance.now();
+    for (let i = 0; i < 5 || performance.now() - t0 < 400; i++) await nextFrame();
+    return true;
+  }
+
   /** The next frame, or 200 ms without one. By then a page's scripts have done what they do when the mouse arrives. */
   const nextFrame = () => new Promise((r) => {
     requestAnimationFrame(r);
@@ -1994,7 +2005,7 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '', off: false };
+    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '', off: false, foreign: isFrameEl(hit) };
     const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
       out.off = letsThrough(el, hit);
@@ -2142,7 +2153,7 @@ export function cctetherPageLib() {
     }
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
-    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl) };
+    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl), foreign: isFrameEl(hit) };
   }
 
   function elementRect(o) {
@@ -3230,7 +3241,7 @@ export function cctetherPageLib() {
     }
     st.timer = setTimeout(() => { if (wheel === st) wheelUnwatch(); }, 20_000); // nobody came to ask
     wheel = st;
-    return scrollState(o);
+    return { ...scrollState(o), foreign: isFrameEl(deepElementFromPoint(o.x, o.y)) };
   }
 
   function wheelUnwatch() {
@@ -3518,7 +3529,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, elementRect, metrics, shotCheck, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
     focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,
