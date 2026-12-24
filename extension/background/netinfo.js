@@ -32,21 +32,43 @@ const TOKEN_HEADERS = new Set([
   'x-xsrf-token', 'x-csrf-token', 'x-csrftoken', 'csrf-token', 'xsrf-token', 'x-api-key', 'api-key',
   'x-auth-token', 'x-access-token', 'x-amz-security-token', 'x-goog-api-key', 'set-cookie2',
 ]);
-/** Shown although they end in "key": not credentials, and wanted when looking at caching. Full names only. */
-const PLAIN_KEYS = new Set(['sec-websocket-key', 'surrogate-key', 'cache-key', 'x-cache-key', 'idempotency-key', 'x-idempotency-key']);
-/** Shown too: how much of a rate limit is left ("x-ratelimit-token-remaining"). */
-const RATE_LIMIT = /^(x[-_])?ratelimit[-_](.*[-_])?(limit|remaining|reset|used|policy)$/;
-const SECRET_WORDS = new Set(['secret', 'apikey', 'jwt', 'password', 'passwd', 'csrf', 'xsrf']);
+/** Shown although a word in them says otherwise: not credentials, and wanted when looking at caching or a login. Full names only. */
+const PLAIN_NAMES = new Set([
+  'sec-websocket-key', 'surrogate-key', 'cache-key', 'x-cache-key', 'idempotency-key', 'x-idempotency-key',
+  'authentication-info', 'proxy-authentication-info', 'signature-input', 'signature-agent',
+]);
+/** Shown too: the numbers of a rate limit ("x-ratelimit-remaining-tokens"). After "ratelimit" only these words. */
+const RATE_LIMIT = /(^|[-_])rate[-_]?limit([-_](limit|remaining|reset|used|policy|tokens?|requests?|input|output|month|day|hour|minute|second))+$/;
+const RATE_NUMBER = /[-_](limit|remaining|reset|used|policy)([-_]|$)/;
+const SECRET_WORDS = new Set([
+  'secret', 'apikey', 'jwt', 'password', 'passwd', 'csrf', 'xsrf', 'authorization', 'authentication', 'bearer', 'dpop',
+  'credential', 'credentials', 'signature', 'session', 'sessionid', 'sid', 'otp',
+]);
+/** These only at the end: "x-wp-nonce", but not "x-pass-count". */
+const SECRET_ENDS = new Set(['key', 'auth', 'nonce', 'ticket', 'pin', 'pass']);
+
+const secretWords = (words) => SECRET_ENDS.has(words[words.length - 1])
+  || words.some((w, i) => w.includes('token') || SECRET_WORDS.has(w) || (w === 'api' && words[i + 1] === 'key'));
 
 /** Is a header's value a secret, going by its name (in lower case)? The rule is in SPEC §5.2. */
 function secretHeader(name) {
   if (TOKEN_HEADERS.has(name)) return true;
-  if (PLAIN_KEYS.has(name) || RATE_LIMIT.test(name)) return false;
-  const words = name.split(/[-_]/);
-  const last = words[words.length - 1];
-  return name.includes('token') || last === 'key' || last === 'auth'
-    || words.some((w, i) => SECRET_WORDS.has(w) || (w === 'api' && words[i + 1] === 'key'));
+  if (PLAIN_NAMES.has(name) || name.startsWith('access-control-') || (RATE_LIMIT.test(name) && RATE_NUMBER.test(name.replace(/^.*?rate[-_]?limit/, '')))) return false;
+  return secretWords(name.split(/[-_]/));
 }
+
+/**
+ * Sec-WebSocket-Protocol: the names in it are wanted ("graphql-transport-ws"). But a page can't send any other header
+ * with a WebSocket, so some put their token there, bare or after a word like "bearer": what is long or looks random is
+ * hidden, and everything when one of the names has a word for a secret in it.
+ */
+function redactSubprotocols(value) {
+  const names = String(value ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (names.some((s) => secretWords(lowerAscii(s).split(/[-_.]/)))) return hidden(value);
+  const random = (s) => s.length > 40 || (s.length >= 16 && s.replace(/\D/g, '').length > 2);
+  return names.map((s) => (random(s) ? hidden(s) : tidy(s, NAME_MAX))).join(', ');
+}
+
 /** Authorization schemes shown by name (canonical spelling); anything else is hidden whole. */
 const AUTH_SCHEMES = new Map([
   'Basic', 'Bearer', 'Digest', 'Negotiate', 'NTLM', 'DPoP', 'Token', 'OAuth', 'HOBA', 'Mutual',
@@ -208,7 +230,8 @@ export function redactHeaders(headers, { blocked, exempted } = {}) {
         }
         return redactSetCookieLine(l);
       }).join('\n');
-    } else if (name === 'authorization' || name === 'proxy-authorization') out[key] = values.map(redactAuthorization).join('\n');
+    } else if (/(^|[-_])authorization$/.test(name)) out[key] = values.map(redactAuthorization).join('\n');
+    else if (name === 'sec-websocket-protocol') out[key] = values.map(redactSubprotocols).join('\n');
     else if (secretHeader(name)) out[key] = values.map(hidden).join('\n');
     else out[key] = values.map((l) => tidy(l, HEADER_MAX)).join('\n');
   }

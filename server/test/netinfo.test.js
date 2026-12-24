@@ -130,7 +130,10 @@ test('headers named like a secret are hidden', () => {
     'X-Parse-Session-Token', 'X-Algolia-API-Key', 'X-JWT', 'X-Password', 'X-Passwd', 'X-CSRF', 'x-xsrf', 'X-Api-Key-Id',
     'x_api_key', 'API_KEY', 'x-amz-server-side-encryption-customer-key', 'x-goog-iam-authorization-token', 'Key',
     // Near the exceptions, but not them: those are full names, and a rate limit's own words.
-    'x-surrogate-key', 'my-cache-key', 'sec-websocket-key2-key', 'x-ratelimit-token', 'x-ratelimit-api-key', 'ratelimited-token-limit', 'my-ratelimit-token-limit',
+    'x-surrogate-key', 'my-cache-key', 'sec-websocket-key2-key', 'x-ratelimit-token', 'x-ratelimit-api-key', 'ratelimited-token-limit',
+    // A login's session, proof, signature or one-time code.
+    'Authentication', 'X-Authentication', 'Session-Id', 'X-Session-Id', 'X-SessionId', 'X-Session', 'X-SID', 'Mcp-Session-Id', 'X-Wp-Nonce', 'DPoP',
+    'DPoP-Nonce', 'Signature', 'X-Signature', 'X-Hub-Signature-256', 'X-Credential', 'X-Credentials', 'X-Bearer', 'X-Ticket', 'X-Pass', 'X-Pin', 'X-Otp',
   ]) assert.ok(isHidden(name), name);
   // Several values: each hidden.
   const h = redactHeaders({ 'X-Vault-Token': 'S3CR3T\nhunter2' });
@@ -153,7 +156,28 @@ test('ordinary headers stay visible, also those with "key", "auth" or a rate lim
     // The exceptions, by their full names.
     'Sec-WebSocket-Key', 'Surrogate-Key', 'Cache-Key', 'X-Cache-Key', 'Idempotency-Key', 'X-Idempotency-Key',
     'RateLimit-Policy', 'X-RateLimit-Token-Remaining', 'x-ratelimit-tokens-limit', 'ratelimit-tokens-reset', 'X_RateLimit_Token_Used',
+    'x-ratelimit-remaining-tokens', 'anthropic-ratelimit-input-tokens-remaining', 'my-ratelimit-token-limit', 'Rate-Limit-Remaining',
+    'access-control-allow-credentials', 'signature-input', 'proxy-authenticate', 'proxy-authentication-info', 'x-bypass-cache', 'x-pinned', 'x-passenger', 'x-pass-count',
   ]) assert.ok(!isHidden(name), name);
+});
+
+test('an Authorization header under another name keeps the scheme only', () => {
+  const h = redactHeaders({ 'X-Forwarded-Authorization': 'Bearer S3CR3T', 'X-Authorization': 'tok_live_42' });
+  noSecrets(h);
+  assert.deepEqual(Object.values(h), ['Bearer [hidden by cctether, 6 characters]', '[hidden by cctether, 11 characters]']);
+});
+
+test('WebSocket subprotocols: names are shown, what may be a token is not', () => {
+  const shown = (v) => redactHeaders({ 'Sec-WebSocket-Protocol': v })['Sec-WebSocket-Protocol'];
+  for (const v of ['graphql-transport-ws', 'actioncable-v1-json, actioncable-unsupported', 'v4.channel.k8s.io', 'json.reliable.webpubsub.azure.v1', 'mqtt']) assert.equal(shown(v), v);
+  // A word for a secret: the token stands behind it or in the next name, so nothing is shown.
+  for (const v of ['realtime, openai-insecure-api-key.S3CR3T', 'access_token, S3CR3T', 'Authorization,S3CR3T', 'base64url.bearer.authorization.k8s.io.S3CR3T, v4.channel.k8s.io']) {
+    assert.equal(shown(v), `[hidden by cctether, ${v.length} characters]`);
+  }
+  // Bare tokens: long, or with digits all over.
+  assert.equal(shown('0a1b2c3d-1111-4222-8333-444455556666'), '[hidden by cctether, 36 characters]');
+  assert.equal(shown('chat, 7f9c24e8a1b2c3d4'), 'chat, [hidden by cctether, 16 characters]');
+  assert.equal(shown('aQxZ'.repeat(12)), '[hidden by cctether, 48 characters]');
 });
 
 test('safeHeaders redacts anything that was not redacted yet, and only once', () => {
