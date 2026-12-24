@@ -237,7 +237,7 @@ test('navigate says how it ended', async () => {
   for (const path of ['/204', '/download']) {
     assert.equal(await to(path), 'No new page came: the server may have sent a download or an empty response. The tab shows /plain?before.');
   }
-  assert.equal(await to('/plain?before#part'), 'Went to /plain?before#part within the same page (nothing was loaded): "Plain"');
+  assert.equal(await to('/plain?before#part'), 'Went to /plain?before#part within the same page (no new page was loaded): "Plain"');
   assert.equal(await to('/500empty'), 'not_found: Could not load /500empty: net::ERR_HTTP_RESPONSE_CODE_FAILURE (HTTP 500). '
     + `Check the address, and whether the site is reachable from the user's browser. ${LOCAL}`);
   assert.equal(await to(`http://localhost:${closed}/`), `not_found: Could not load http://localhost:${closed}/: net::ERR_CONNECTION_REFUSED. `
@@ -431,6 +431,10 @@ test('a click that changes the address before the page: the content may still be
   assert.equal(await click('#hash'), 'The page changed its URL to /app/two#view: "App".'); // a place in the page
   assert.match(await click('#route'), /^The page changed its URL to \/app\/two#\/inbox: "App"\. Its title is still/); // a page of an app
   assert.equal(await click('#titled'), 'The page changed its URL to /app/three: "Three".');
+  // Going back within such an app is the same.
+  assert.equal(await ok('navigate', { tab, action: 'back' }), 'Went to /app/two#/inbox within the same page (no new page was loaded): "App". '
+    + 'The content may still be changing: wait_for something new before reading it.');
+  assert.match(await ok('navigate', { tab, action: 'forward', wait_for: { text: 'first view' } }), /^Went to \/app\/three within the same page \(no new page was loaded\): "[^"]*" The text/);
 });
 
 // ---- wait_for ----------------------------------------------------------------------------------------
@@ -586,6 +590,8 @@ test('evaluate while the tab waits for another page', async () => {
 
 test('evaluate writes out what it returns', async () => {
   const tab = await newTab('/plain');
+  assert.match(await fails('evaluate', { tab, expression: 'throw { code: 7, why: "x" }' }, 'js_error'), /Uncaught \{code: 7, why: "x"\}/);
+  assert.match(await fails('evaluate', { tab, expression: 'Promise.reject({ code: 8 })' }, 'js_error'), /\{code: 8\}/);
   const value = async (expression) => {
     const text = await ok('evaluate', { tab, expression });
     return { json: text.match(/<untrusted-page-content>\n([^]*)\n<\/untrusted-page-content>/)[1], note: text.split('</untrusted-page-content>')[1] };

@@ -3,7 +3,7 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError } from './errors.js';
-import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, PDF_NOTE, OTHER_PROGRAM } from './util.js';
+import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, timesReturned } from '../tabs.js';
 import {
@@ -29,7 +29,7 @@ function loadedText(t, st, ok, timeoutMs) {
     return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
   }
   if (st?.stopped) return `No new page came: the server may have sent a download or an empty response. The tab shows ${t.url}.`;
-  if (st && !st.committed) return `Went to ${t.url} within the same page (nothing was loaded): ${title}`;
+  if (st && !st.committed) return `Went to ${t.url} within the same page (no new page was loaded): ${title}`;
   if (st && !st.loaded) return stillLoading(t, st);
   return `Loaded ${t.url}${howText(st)}: ${title}${pdf && `.${pdf}`}`;
 }
@@ -195,7 +195,11 @@ export async function navigate(ctx, args) {
     }
     if (st.error) throw notLoaded(t.url, st.error, st.status);
     msg = loadedText(t, st, st.loaded || arrived(st), timeoutMs);
-    if (!args.wait_for) return { content: [text(msg)], tab: t };
+    if (!args.wait_for) {
+      // (The title tells nothing here: when going back, Chrome puts in the one it knows from then.)
+      if (st.sameDoc && !st.committed && arrived(st) && !onlyHash(tab.url, t.url)) msg += `. The ${MAY_CHANGE}`;
+      return { content: [text(msg)], tab: t };
+    }
     const what = waitWhat(args.wait_for);
     if (wait.met) msg = `${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
     else if (st.stopped) msg += ` So it did not wait for ${what}.`;

@@ -2,7 +2,7 @@
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
 import { ToolError, tooLateError } from './errors.js';
-import { q, untrusted, sleep, localNote, PDF_NOTE, OTHER_PROGRAM } from './util.js';
+import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, isMac } from './browser.js';
@@ -118,12 +118,6 @@ async function openedTabs(w, newTabs) {
   return out;
 }
 
-/** Does only the part after # differ, and name a place in the page rather than a page of an app ("#/inbox")? */
-function onlyHash(from, to) {
-  const [a, b] = [from.split('#'), to.split('#')];
-  return a[0] === b[0] && ![a[1], b[1]].some((h) => /^!?\//.test(h));
-}
-
 /** How many further pages settle follows that a page goes on to by itself after it has loaded. */
 const HOPS_MAX = 3;
 
@@ -175,9 +169,8 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       notes.push(`The page ${newPage ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
     }
     if (w.st.mime === 'application/pdf') notes.push(PDF_NOTE);
-    // Pages with a router change the address first, and then what they show.
     if (!newPage && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
-      notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
+      notes.push(`Its title is still the one from before, so the ${MAY_CHANGE}`);
     }
   }
   if (t.url === beforeUrl && newPage && !w.st.committed && w.st.requested && !loading) notes.push(`No new page came: ${OTHER_PROGRAM}`);

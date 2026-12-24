@@ -73,8 +73,17 @@ export function localNote(url) {
   return ` ${host} is the computer the browser runs on, which may not be the one you run on.`;
 }
 
+/** Does only the part after # differ, and name a place in the page rather than a page of an app ("#/inbox")? */
+export function onlyHash(from, to) {
+  const [a, b] = [from.split('#'), to.split('#')];
+  return a[0] === b[0] && ![a[1], b[1]].some((h) => /^!?\//.test(h));
+}
+
 /** What Claude can do with a PDF, where its address and title have been said. */
 export const PDF_NOTE = "It is a PDF, whose text cctether can't read: take a screenshot to see it, and scroll to see more.";
+
+/** For a page that changed its address itself: ones with a router do that first, and then change what they show. */
+export const MAY_CHANGE = 'content may still be changing: wait_for something new before reading it.';
 
 /** Why Chrome let go of the tab and no page came. */
 export const OTHER_PROGRAM = 'the address seems to be one that another program opens (like mailto:), and Chrome may be asking the user about it.';
