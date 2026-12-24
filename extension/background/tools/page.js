@@ -60,7 +60,7 @@ async function navigateWithoutDebugger(ctx, args, timeoutMs) {
 async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading) {
   const { tab } = ctx;
   const t = await tabSummary(tab.id);
-  if (!t.url) {
+  if (!t.shared) {
     // The user may have taken the tab out of the group while it loaded: where it is now is not
     // for Claude to see, and cctether doesn't attach.
     return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
@@ -141,7 +141,7 @@ export async function navigate(ctx, args) {
     const expected = ok ? w.st.commits : Math.max(1, w.st.commits);
     s.resetWorld();
     const t = await tabSummary(tab.id);
-    if (!t.url) throw detachedError(tab.id, s.endReason ?? 'left_group');
+    if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
     let msg = loadedText(t, w.st, ok, timeoutMs);
     if (args.wait_for) msg += ` ${await afterLoad(s, args.wait_for, started + timeoutMs, () => w.st.commits > expected)}`;
     return { content: [text(msg)], tab: t };

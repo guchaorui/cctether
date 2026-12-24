@@ -127,7 +127,7 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
   const t = await tabSummary(tabId);
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
-  if (!t.url || s.released || (s.closed && s.endReason !== 'chrome')) {
+  if (!t.shared || s.released || (s.closed && s.endReason !== 'chrome')) {
     newTabs?.stop();
     if (s.endReason === 'tab_closed') return 'The tab was closed.';
     return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;

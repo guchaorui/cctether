@@ -265,8 +265,8 @@ async function explained(e, { def, args, tab, s, paused, began }) {
   if (paused()) return pausedError(`The user paused cctether while this call was running, which stopped it.${maybe}`);
   const there = await chrome.tabs.get(tab.id).then(() => true, () => false); // onRemoved may still be on its way
   switch (there ? s?.endReason ?? e.detached.endReason : 'tab_closed') {
-    case 'left_group': // by now it may be back (its address is there again)
-      return new ToolError('not_shared', `The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.url ? 'It is shared again now.' : 'To use the tab again, ask the user to share it.'}`);
+    case 'left_group': // by now it may be back
+      return new ToolError('not_shared', `The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.shared ? 'It is shared again now.' : 'To use the tab again, ask the user to share it.'}`);
     case 'tab_closed':
       return new ToolError('no_tab', `Tab ${tab.id} was closed while this call was running.${maybe} Call list_tabs to see the shared tabs.`);
     default:

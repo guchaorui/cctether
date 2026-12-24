@@ -8,15 +8,16 @@ import {
 } from '../tabs.js';
 import { existingSession, session, dialogError, endedWhy } from '../debugger.js';
 
-const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '' });
+const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '', shared: true });
 
 /**
- * A tab's id, title and address. Both are empty once it is closed or not shared any more: what the
- * user does in it then is not Claude's to see.
+ * A tab's id, title and address. shared: false = it is closed or not shared any more, and neither
+ * is told: what the user does in it then is not Claude's to see. (An empty address alone doesn't
+ * say that: a tab whose first load never gave a page, e.g. HTTP 204, has none.)
  */
 export async function tabSummary(tabId) {
   const t = await chrome.tabs.get(tabId).catch(() => null);
-  return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '' };
+  return t && await isShared(t) ? summaryOf(t) : { id: tabId, title: '', url: '', shared: false };
 }
 
 export async function browserVersion() {
@@ -129,7 +130,7 @@ export async function openTab(args, ctx) {
   const t = await tabSummary(id);
   let end = null;
   if (paused()) end = ['paused', 'the user paused cctether'];
-  else if (!t.url) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
+  else if (!t.shared) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
   if (end) {
     const e = new ToolError(end[0], `Opened tab ${id}${blank ? '' : ` and began to load ${clip(url, 300)} in it`}, but then ${end[1]}.`);
     e.tab = t;

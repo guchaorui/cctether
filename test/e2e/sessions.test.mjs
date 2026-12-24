@@ -44,6 +44,7 @@ before(async () => {
   server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
     if (pathname === '/never') return; // a page that never arrives
+    if (pathname === '/nothing') { res.statusCode = 204; res.end(); return; } // no page: the tab keeps the one it has
     res.setHeader('content-type', pathname.endsWith('.pdf') ? 'application/pdf' : 'text/html; charset=utf-8');
     res.end(PAGES[pathname] ?? '');
   });
@@ -803,6 +804,15 @@ test('no title or address of a tab the user has taken back', async () => {
   assert.doesNotMatch(r.text, /private|Plain/);
   const { activity } = await sw.evaluate("chrome.storage.session.get('activity')");
   assert.deepEqual([activity[0].tool, activity[0].tab], ['evaluate', { id: tab, title: '', host: '' }]);
+});
+
+test('a shared tab that never got a page has no address, and is no lost tab for that', async () => {
+  const tab = await ui.evaluate(`chrome.tabs.create({ url: ${js(`${base}/nothing`)}, active: true }).then((t) => t.id)`);
+  await share(tab);
+  assert.equal(await ok('press_key', { tab, key: 'Tab' }, S(9)), 'Pressed Tab. Nothing is focused now.');
+  assert.equal(await tabUrl(tab), '');
+  assert.match(await ok('navigate', { action: 'reload', timeout_ms: 1000 }, S(9)), /^(Loaded|Still loading)/);
+  assert.match(await ok('navigate', { url: `${base}/plain` }, S(9)), /^Loaded .*\/plain \(HTTP 200\): "Plain"$/);
 });
 
 test('a page that does not answer: try again after looking, look first after acting', async () => {
