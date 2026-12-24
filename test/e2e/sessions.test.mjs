@@ -1406,6 +1406,25 @@ test('a frozen page does not reload, but the advice works: close its tab, open t
   assert.match(await ok('find', { selector: '#go' }, S(12)), /button/);
 });
 
+test('a tab that waits for a page from a server that does not answer: that is said, not that the page is busy', async () => {
+  const tab = await newTab('/form?left');
+  await ok('find', { tab, selector: '#go' }, S(12));
+  const never = `${base}/never`;
+  assert.match(await ok('navigate', { url: never, timeout_ms: 300 }, S(12)), /^Still loading after 300 ms: there is no answer yet/);
+  await shorterWaits((ms) => (ms === 10_000 || ms === 5000 ? 200 : ms));
+  const why = `The page did not answer within \\d+ s \\(\\S+\\)\\. The tab is waiting for another page \\("${never}"\\), and Chrome can hold back everything`;
+  assert.match(await fails('find', { selector: '#go' }, S(12), 'timeout'), new RegExp(`^${why}.* until that one has answered\\. Wait for something on the new page \\(wait_for\\), or load another one \\(navigate\\)\\.$`));
+  assert.match(await fails('type', { selector: '#a', text: 'x' }, S(12), 'timeout'), new RegExp(`^${why}.* What was sent may still take effect\\. Wait for something`));
+  // Also when cctether only attaches to the tab now.
+  await setPaused(true);
+  await setPaused(false);
+  assert.match(await fails('find', { selector: '#go' }, S(12), 'timeout'), new RegExp(`^${why}`));
+  await shorterWaits(null);
+  assert.match(await fails('evaluate', { expression: '1' }, S(12), 'timeout'), /^Nothing was run: the tab is waiting for another page \("[^"]*\/never"\)/);
+  assert.match(await ok('navigate', { url: `${base}/form` }, S(12)), /^Loaded .*\/form \(HTTP 200\)/);
+  await ok('find', { selector: '#go' }, S(12));
+});
+
 test('reload_extension leaves an extension alone that the user has switched off', async () => {
   const id = browser.extensionIdsByPath[LOGGER];
   const enabled = () => sw.evaluate(`chrome.management.get('${id}').then((e) => e.enabled)`);

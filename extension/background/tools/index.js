@@ -13,7 +13,7 @@ import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, chec
 import {
   resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
 } from '../tabs.js';
-import { session, inTurn, dialogError, detachedError, takeLostEmulation } from '../debugger.js';
+import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -21,6 +21,7 @@ import {
 import { click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
 import { consoleMessages, networkRequests, handleDialog } from './logs.js';
 import { uploadFile, uploadFiles } from './upload.js';
+import { q } from './util.js';
 
 export { ToolError };
 
@@ -258,6 +259,12 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
   if (e.noAnswer) {
+    const now = await chrome.tabs.get(tab.id).catch(() => null);
+    if (tab.shared && now && underWay(now)) {
+      e.message += ` The tab is waiting for another page (${q(tab.url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered.`
+        + `${again ? '' : ' What was sent may still take effect.'} Wait for something on the new page (wait_for), or load another one (navigate).`;
+      return e;
+    }
     e.message += again ? ' It may be busy or frozen, or show a dialog cctether can\'t see (the user can close that): try again. '
       + 'If it stays like that, close the tab and open its address again (close_tab, open_tab): a frozen page doesn\'t reload.'
       : ' What was sent may still take effect: look at the page (screenshot or read_page) before repeating it.';
