@@ -53,7 +53,7 @@ body { font-size: 14px; background: var(--bg-sunken); }
 .conn[data-kind="paused"] .conn-body,
 .conn[data-kind="replaced"] .conn-body,
 .conn[data-kind="disconnected"] .conn-body { color: var(--text); }
-.conn-body code { background: color-mix(in srgb, var(--tone) 10%, var(--surface)); }
+.conn-body code, .flash code { background: var(--surface); }
 .conn-detail { font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
 .conn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
 .retry-wrap {
@@ -162,6 +162,10 @@ textarea[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px color-mix(in srgb, v
   background: var(--surface);
   color: var(--text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 1px var(--line);
+}
+@media (prefers-color-scheme: dark) {
+  /* --surface is darker than the track here, so the choice would look sunken. */
+  .segmented button[aria-checked="true"] { background: var(--line-strong); }
 }
 
 /* ------------------------------------------------------------------ how it works */
