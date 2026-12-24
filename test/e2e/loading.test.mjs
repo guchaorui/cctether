@@ -282,8 +282,13 @@ test('navigate: a page that asks before it is left', async () => {
   const r = await call('navigate', { tab, url: `${base}/plain`, timeout_ms: 20000 });
   assert.match(r.text, /^A "Leave site\?" \(beforeunload\) dialog is open in tab .* The navigation waits for it\.$/);
   assert.ok(r.ms < 10000, `${r.ms} ms`);
-  await ok('handle_dialog', { tab, accept: false });
+  assert.match(await ok('handle_dialog', { tab, accept: false }), /^Dismissed the beforeunload dialog\.$/);
   assert.equal(new URL(await tabUrl(tab)).pathname, '/unsaved');
+  // Left, but no page comes; and one that comes.
+  await call('navigate', { tab, url: `${base}/204` });
+  assert.match(await ok('handle_dialog', { tab, accept: true }), /^Accepted the beforeunload dialog\.$/);
+  await call('navigate', { tab, url: `${base}/plain` });
+  assert.match(await ok('handle_dialog', { tab, accept: true }), /^Accepted the beforeunload dialog\. The page navigated to \/plain \(HTTP 200\): "Plain"\.$/);
 });
 
 test('navigate: time is up', async () => {
