@@ -99,7 +99,8 @@ function watchNewTabs(tabId) {
 
 /**
  * Tabs this tab opened: matched by CDP Page.windowOpen (Chrome's openerTabId is not reliable).
- * asked: the address the page opened it with, or undefined if that is not clear.
+ * asked: the address the page opened it with, or undefined if that is not clear. shared: whether it
+ * is in the cctether group.
  */
 async function openedTabs(w, newTabs) {
   const { windowOpens } = w.st;
@@ -111,7 +112,7 @@ async function openedTabs(w, newTabs) {
     let t;
     try { t = await chrome.tabs.get(c.id); } catch { continue; }
     const i = left.findIndex((u) => u === c.pendingUrl || u === (t.pendingUrl || t.url));
-    if (i >= 0 || c.openerTabId === newTabs.tabId) out.push({ tab: t, asked: i >= 0 ? left.splice(i, 1)[0] : undefined });
+    if (i >= 0 || c.openerTabId === newTabs.tabId) out.push({ tab: t, asked: i >= 0 ? left.splice(i, 1)[0] : undefined, shared: await isShared(t) });
   }
   // One that was made without its address, and has gone on from there by now: they come in the same order.
   const unclear = out.filter((o) => o.asked === undefined);
@@ -151,23 +152,26 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), lostTab({ paused: () => s.released, since: s.since }, tabId)));
     ({ t, st, to } = await arrivedSummary(s, w, tabId));
     if (!started && t.shared && to !== beforeUrl) { // it begins only now: Chrome can know that first
-      started = await w.until(begun, 300);
+      started = await w.until(begun, 300) || to !== t.url;
       if (started) continue;
     }
     if (!started || loading || arrived(st) || s.closed || s.dialog) break;
     if (hops === HOPS_MAX) { loading = true; break; }
   }
   if (st.committed) s.resetWorld();
+  const opened = newTabs ? await openedTabs(w, newTabs) : [];
+  newTabs?.stop();
+  // From here on nothing is waited for: what is told is told as of now.
   const notes = [];
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
   if (!t.shared || s.taken) {
-    newTabs?.stop();
     if (s.endReason === 'tab_closed' || (!s.taken && !(await chrome.tabs.get(tabId).then(() => true, () => false)))) return 'The tab was closed.';
     return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s, t)})` : ''}.`;
   }
   if (to !== beforeUrl || st.committed) {
-    const another = st.committed || s.closed; // page (Chrome lets go of a tab only for one)
+    const another = st.committed || s.closed; // page: Chrome lets go of a tab only for one
+    const how = another ? 'The page navigated to' : st.sameDoc ? 'The page changed its URL to' : 'The tab is now at'; // (the debugger told nothing)
     const status = st.status ? ` (HTTP ${st.status})` : '';
     let where = loading ? to : t.url;
     if (quiet) {
@@ -180,23 +184,20 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     } else if (st.error) {
       notes.push(`The page went to ${where}, but that could not be loaded: ${st.error}${status}.${quiet ? '' : localNote(t.url)}`);
     } else {
-      notes.push(`The page ${another ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
+      notes.push(`${how} ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
     }
     if (st.mime === 'application/pdf') notes.push(PDF_NOTE);
     // Pages with a router change the address first, and then what they show.
-    if (!another && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
+    if (!another && st.sameDoc && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
       notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
     }
   }
-  if (newTabs) {
-    for (const { tab: nt, asked } of await openedTabs(w, newTabs)) {
-      if (await isShared(nt)) {
-        notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
-      } else { // where that tab is by now is not for Claude to see, only what this page asked for
-        notes.push(`It opened a new tab ${nt.id}${asked ? ` (${asked})` : ''}; that tab is not shared with cctether, so to use it, ${asked ? 'open its URL with open_tab' : 'ask the user to share it'}.`);
-      }
+  for (const { tab: nt, asked, shared } of opened) {
+    if (shared) {
+      notes.push(`It opened a new tab ${nt.id} (${nt.pendingUrl || nt.url || 'loading'}), which is in the cctether group.`);
+    } else { // where that tab is by now is not for Claude to see, only what this page asked for
+      notes.push(`It opened a new tab ${nt.id}${asked ? ` (${asked})` : ''}; that tab is not shared with cctether, so to use it, ${asked ? 'open its URL with open_tab' : 'ask the user to share it'}.`);
     }
-    newTabs.stop();
   }
   if (s.dialog) notes.push(dialogError(tabId, quiet ? { ...s.dialog, message: '' } : s.dialog).message);
   return notes.join(' ');

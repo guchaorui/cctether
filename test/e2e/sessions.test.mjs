@@ -1083,9 +1083,11 @@ test('a dialog in the middle of a click or a key press: the rest of it comes whe
   await shorterWaits('(ms) => (ms === 10_000 ? 1500 : ms)');
   assert.match(await ok('click', { tab, selector: '#go' }, S(10)), /"Now\?"/);
   await sleep(2000);
+  await sw.evaluate('self.trace.calls = [], true');
   await ok('handle_dialog', { tab, accept: true }, S(10));
   await shorterWaits(null);
   await ok('press_key', { tab, key: 'z' }, S(10));
+  assert.equal((await sw.evaluate('self.trace.calls')).filter((c) => /Runtime\.evaluate/.test(c)).length, 1, 'the page is asked once');
   assert.equal(await seen(), 'mousedown go, mouseup go, click go, keydown z, keyup z');
   // A key press with others held: all of them are let go of.
   await page.evaluate('asked = false, 1');

@@ -382,7 +382,7 @@ class TabSession {
         else if (params.type === 'keyDown' || params.type === 'rawKeyDown') down.add(params.code || params.key);
         const answer = this.send(method, params, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
           if (!e.noAnswer) throw e;
-          if (this.dialog) return this.pastDialogs();
+          if (this.dialog) return this.pastDialogs().then((n) => { past = n; });
           unanswered ??= e;
         });
         answers.push(answer);
@@ -459,6 +459,7 @@ class TabSession {
    * - sameDoc: the address (url) changed without a new document since the last commit.
    * - came to nothing (a download, an empty answer, called off, "Leave site?" answered with no):
    *   stopped, if no document had been committed before; else the one that is there goes on.
+   * told counts the news, so that one that came meanwhile is noticed.
    *
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
    * or the time is over. look(): something else that pred depends on has changed. calledOff():
@@ -469,7 +470,7 @@ class TabSession {
   navWatch({ fresh = false, own = false } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
-      pending: false, interactive: false, mime: '', url: null, error: null,
+      pending: false, interactive: false, mime: '', url: null, error: null, told: 0,
     };
     const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
@@ -478,6 +479,7 @@ class TabSession {
     let notify = null;
     let timer = null;
     let turn = 0; // of the last calledOff(); another one if something has happened since
+    let live = true; // until stop()
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
     const ask = () => {
       asked = true;
@@ -501,6 +503,7 @@ class TabSession {
     // Not at once: another navigation may be taking its place, or the document come after all (one
     // from the back/forward cache is reported only after the loading has stopped).
     const calledOff = () => {
+      if (!live) return; // Chrome's answer to the command can come that late
       const mine = ++turn;
       clearTimeout(timer);
       timer = setTimeout(async () => {
@@ -514,6 +517,7 @@ class TabSession {
       }, CALLED_OFF_MS);
     };
     const look = () => {
+      st.told++;
       st.pending = asked || loader != null;
       notify?.();
     };
@@ -616,7 +620,7 @@ class TabSession {
         if (over()) { clearTimeout(time); notify = null; resolve(!!pred(st)); }
       };
     });
-    const stop = () => { turn++; clearTimeout(timer); off(); };
+    const stop = () => { live = false; turn++; clearTimeout(timer); off(); };
     const statusOf = (id) => answers.get(id)?.status ?? null;
     return { st, until, look, calledOff, statusOf, stop };
   }
@@ -850,6 +854,9 @@ class TabSession {
    */
   async activated() {
     const { docGen, mainFrameId } = this;
+    // (Of a page from the back/forward cache, which can have another frame too, Chrome tells a moment later.)
+    await this.waitFor((m, p) => m === 'Page.frameNavigated' && !p.frame.parentId, 100);
+    if (this.docGen !== docGen) return;
     const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
     if (this.docGen !== docGen || frame.id === mainFrameId) return;
     this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });

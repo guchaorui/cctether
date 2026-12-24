@@ -40,25 +40,28 @@ export function stateAt(st, url, loaded) {
 const AGREE_MS = 1000;
 
 /**
- * tabSummary, and what the debugger tells of that page (the state of w, navWatch of session s).
- * Each of the two can know a moment before the other that a further page is on its way, or there:
- * then this waits for the other, so that the address and title of one page don't come with the
- * status of another. Returns { t, st, to }: to is the address the tab is at, or goes to. (Before
- * the first document has come, t has that one as well.)
+ * The page that is in the tab, and what the debugger tells of it (the state of w, navWatch of
+ * session s): { t, st, to }. t is like tabSummary, but always with the address of the page that is
+ * there; to is the one the tab goes to, or the same. Each of the two can know a moment before the
+ * other that a further page is on its way, or there: then this waits for the other, so that the
+ * address and title of one page don't come with the status of another.
  */
 export async function arrivedSummary(s, w, tabId) {
-  const end = Date.now() + AGREE_MS;
-  for (;;) {
-    const { commits } = w.st;
+  let end = null;
+  for (let looks = 1; ; looks++) {
+    const { told } = w.st;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const t = await tabSummary(tabId, tab);
     const st = { ...w.st };
     const to = t.url;
+    if (t.shared) t.url = tab.url || '';
     if (!t.shared || !(st.committed || arrived(st))) return { t, st, to };
-    if (tab.url) t.url = tab.url;
-    if (st.pending && !s.closed) return { t, st, to };
     const now = stateAt(st, t.url, tab.status === 'complete');
-    if ((now === st && st.commits === commits && !underWay(tab)) || s.closed || Date.now() > end) return { t, st: now, to };
+    // What was told while the tab was asked can be newer than its answer: look again. (Of a page
+    // that goes on and on there is always news.)
+    const agree = now === st && (st.told === told || looks > 3) && (st.pending || !underWay(tab));
+    end ??= Date.now() + AGREE_MS;
+    if (agree || s.closed || Date.now() > end) return { t, st: now, to };
     await sleep(30);
   }
 }
@@ -193,6 +196,7 @@ export async function openTab(args, ctx) {
   const lost = lostTab(ctx, id);
   let loaded = false;
   let t;
+  let to;
   let st = null; // without the debugger
   try {
     if (!blank) await chrome.tabs.update(id, { url });
@@ -203,7 +207,8 @@ export async function openTab(args, ctx) {
       if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), lost);
       if (w && s.closed) w.st.loaded = loaded;
       if (!w) { t = await tabSummary(id); break; }
-      ({ t, st } = await arrivedSummary(s, w, id));
+      ({ t, st, to } = await arrivedSummary(s, w, id));
+      if (!st.committed) t.url = to; // rather than the blank page's
       // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
       if (!loaded || s.closed || s.dialog || arrived(st)) break;
       if (hops === 5) { loaded = false; break; }
