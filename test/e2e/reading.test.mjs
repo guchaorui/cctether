@@ -558,6 +558,29 @@ test('content far down that the browser has not drawn yet (content-visibility: a
   await close(lazy);
 });
 
+test('something in a part that is drawn only when it is scrolled in is really the one that gets the click', async () => {
+  // No height reserved (contain-intrinsic-size): all of them grow one frame after the scroll, and push each other down.
+  const parts = Array.from({ length: 40 }, (_, i) => `<section><h2>Section ${i}</h2>${'<p>Some words in this part.</p>'.repeat(3 + (i * 7) % 11)}<button id="b${i}">Buy item ${i}</button></section>`).join('');
+  const url = page(`<style>section { content-visibility: auto }</style><script>window.hits = []; addEventListener('click', (e) => hits.push(e.target.id || e.target.localName), true)</script>
+    <div style="height:4000px">Top</div>${parts}`, 'Shop');
+  for (const active of [false, true]) {
+    for (const [n, by] of [[12, 'text'], [33, 'text'], [12, 'selector'], [33, 'selector']]) {
+      const res = await call('open_tab', { url, active });
+      const tab = res.r.tab.id;
+      const what = by === 'text' ? { text: `Buy item ${n}` } : { selector: `#b${n}` };
+      assert.match(await ok('click', { tab, ...what }), new RegExp(`^Clicked button "Buy item ${n}"`));
+      assert.deepEqual(JSON.parse(content(await inPage(tab, 'hits'))), [`b${n}`], `${by} ${n} ${active ? 'in front' : 'behind'}`);
+      await close(tab);
+    }
+  }
+  const tab = await open(url);
+  const [, x, y] = /^Scrolled button "Buy item 33" into view; its centre is now at \((-?\d+), (-?\d+)\)/.exec(await ok('scroll', { tab, text: 'Buy item 33' }));
+  await sleep(300);
+  const at = JSON.parse(content(await inPage(tab, `(() => { const r = document.querySelector('#b33').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`)));
+  assert.ok(Math.abs(at[0] - x) <= 1 && Math.abs(at[1] - y) <= 1, `said ${x}, ${y}; is at ${at}`);
+  await close(tab);
+});
+
 // ---- finding by text ---------------------------------------------------------------------------
 
 test('text in a long block is found; text spread over a long section still is not', async () => {

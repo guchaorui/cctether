@@ -1601,16 +1601,20 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /** Scroll the element into view and pick the point a user would click. */
+  /**
+   * Scroll the element into view and pick the point a user would click. late: what it is in was
+   * not drawn before, so all of it can still move (see bringIn in tools/input.js).
+   */
   function point(o) {
     const el = resolve(o);
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
+    const late = notLaidOut(el).has(el);
     // Also scroll it in when a scrolling box around it cuts it off (an option far down a list),
     // even if that part of the box is inside the viewport.
     const r0 = el.getBoundingClientRect();
     if (!fullyVisible(el) || cutOff(clipBy(scrollers(el), r0), r0)) scrollIntoViewCentered(el);
-    return pointOf(el);
+    return { ...pointOf(el), late };
   }
 
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
@@ -2575,9 +2579,10 @@ export function cctetherPageLib() {
   function scrollTo(o) {
     const el = resolve(o);
     if (el.__error) return el;
+    const late = notLaidOut(el).has(el);
     scrollIntoViewCentered(el);
     const r = topRect(el);
-    return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), ref: ref(el), doc: docToken, late };
   }
 
   /**
