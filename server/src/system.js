@@ -139,7 +139,7 @@ export function findPair({ cliPath, env = process.env, runFn = run, nodePath = p
   ];
   for (const folder of folders) {
     const dir = folder();
-    if (!dir || isPerShell(dir)) continue;
+    if (!dir || !isAbsolute(dir) || isPerShell(dir)) continue;
     const node = join(dir, 'node');
     const cctether = join(dir, 'cctether');
     if (sameFile(cctether, cliPath) && usableNode(node, nodePath, runFn)) return { node, cctether };
