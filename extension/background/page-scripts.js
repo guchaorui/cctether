@@ -1716,7 +1716,21 @@ export function cctetherPageLib() {
       const viaLabel = el.labels && [...el.labels].some((l) => composedContains(l, hit));
       if (!viaLabel) covered = shortDesc(hit) + inFrame(hit);
     } else if (!hit && framed) covered = 'nothing that cctether can see';
-    return { x, y, desc: labelIn(el), covered, ref: ref(el), doc: docToken, framed, hit, box };
+    const p = { x, y, desc: labelIn(el), covered, ref: ref(el), doc: docToken, framed, hit, box };
+    return { ...p, ...(covered && onItsLabel(el)) };
+  }
+
+  /**
+   * For a checkbox or a radio button with something else where it is: the place on its label, if that
+   * is free. (Bootstrap's buttons to choose from: the real ones, unseen, all lie under the first label.)
+   */
+  function onItsLabel(el) {
+    if (!el.labels || !TO_TICK.has(kindOf(el)) || isOff(el)) return null;
+    for (const l of el.labels) {
+      const m = measure(l);
+      if (!m.__error && !m.covered && controlAt(m.hit) === el) return { x: m.x, y: m.y, hit: m.hit, box: m.box, covered: null };
+    }
+    return null;
   }
 
   /**

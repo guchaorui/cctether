@@ -83,6 +83,11 @@ const PAGES = {
     <ul id="tree" role="tree"><li id="parent" role="treeitem" tabindex="0"><span>Fruit</span><ul role="group"><li id="apple" role="treeitem">Apple</li><li id="pear" role="treeitem">Pear</li></ul></li></ul>`,
   '.box { position: relative; width: 300px; height: 100px; margin: 10px 0; border: 1px solid } .mid { position: absolute; left: 110px; top: 40px } #tree, #tree ul { margin: 0; padding: 0 } #tree li { list-style: none }'),
   // What is common on ordinary pages, and must go on working.
+  // As Bootstrap does buttons to choose from, and Material UI a dropdown (with a field for forms that nobody can see or click).
+  '/choices': page('Choices', `<div id="group"><input type="radio" name="v" id="day" checked><label for="day">Day</label><input type="radio" name="v" id="week"><label for="week">Week</label><input type="radio" name="v" id="month"><label for="month">Month</label></div>
+    <div id="age"><div id="pick" role="combobox" aria-expanded="false" tabindex="0">Twenty</div><input id="form" aria-hidden="true" tabindex="-1" value="20"></div>`,
+  `#group { position: relative; display: inline-flex } #group input { position: absolute; clip: rect(0,0,0,0); pointer-events: none } #group label { padding: 10px 30px; border: 1px solid }
+    #age { position: relative; width: 200px; margin-top: 20px } #pick { padding: 10px; border: 1px solid } #form { position: absolute; left: 0; bottom: 0; width: 100%; opacity: 0; pointer-events: none }`),
   '/common': page('Common', `
     <div id="stretched" class="box"><h3 id="head">Title</h3><p>Some text</p><a id="more" href="#more">Go somewhere</a></div>
     <div id="pointed" class="box" style="cursor:pointer"><h3>Title</h3><a id="cover" href="#cover" aria-label="Open it"></a></div>
@@ -566,6 +571,18 @@ test('a container is no control: what the click goes to is named, and a button a
   assert.match(await ok('click', { selector: '#single' }), /Note: button "Show" in it got the click\.$/);
   assert.match(await ok('click', { selector: '#news' }), /Note: link "Read on" in it got the click\./);
   assert.deepEqual(await got(), ['s1', 'n1']);
+});
+
+test('a choice whose own place is under the label of another one is clicked on its label', async () => {
+  await open('/choices');
+  const chosen = () => inPage('document.querySelector("[name=v]:checked").id');
+  const list = await ok('read_page', { mode: 'interactive' });
+  assert.match(await ok('click', { ref: Number(list.match(/\[(\d+)\] radio "Week"/)[1]) }), /^Clicked radio "Week" at \(\d+, \d+\)\.$/);
+  assert.equal(await chosen(), 'week');
+  assert.match(await ok('click', { text: 'Month' }), /^Clicked radio "Month" at \(\d+, \d+\)\.$/);
+  assert.equal(await chosen(), 'month');
+  assert.match(await ok('click', { selector: '#day' }), /^Clicked radio "Day" at \(\d+, \d+\)\.$/);
+  assert.equal(await chosen(), 'day');
 });
 
 test('what is common on ordinary pages goes on working', async () => {
