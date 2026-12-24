@@ -98,7 +98,7 @@ PAGES['/map-long'] = page('Map', MAP + LONG);
 PAGES['/canvas'] = page('Chart', '<canvas id="c" width="600" height="200"></canvas>');
 PAGES['/inner'] = page('Inner', `${LONG}<script>onscroll = () => parent.postMessage(scrollY, '*');</script>`);
 PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="listbox" aria-expanded="true" aria-controls="list" aria-label="Plan">Basic</button>
-  <div id="list" role="listbox" style="height:200px;width:300px;overflow:auto">${Array.from({ length: 40 }, (_, i) => `<div class="part"><div role="option" id="o${i}" class="opt">Plan ${i}</div></div>`).join('')}</div>
+  <div id="list" role="listbox" style="height:200px;width:300px;overflow:auto;overflow-anchor:none">${Array.from({ length: 300 }, (_, i) => `<div class="part"><div role="option" id="o${i}" class="opt">Plan ${i}</div></div>`).join('')}</div>
   <script>list.addEventListener('click', (e) => { plan.textContent = e.target.textContent; plan.setAttribute('aria-expanded', 'false'); });</script>`,
 '.part { content-visibility: auto; contain-intrinsic-size: auto 10px } .opt { height: 90px }');
 
@@ -369,6 +369,6 @@ test('scrolling over a map, a canvas or another site\'s frame: no "already at th
 
 test('select_option picks an option in a part of the list that is drawn only when it is scrolled in', async () => {
   await open('/late');
-  assert.equal(await ok('select_option', { selector: '#plan', value: 'Plan 31' }), 'Clicked its option "Plan 31". It now shows "Plan 31".');
-  assert.deepEqual(await got(), ['o31']);
+  assert.equal(await ok('select_option', { selector: '#plan', value: 'Plan 200' }), 'Clicked its option "Plan 200". It now shows "Plan 200".');
+  assert.deepEqual(await got(), ['o200']);
 });
