@@ -1474,8 +1474,9 @@ export function cctetherPageLib() {
         e.textContent = `/* ${n} chars removed */`;
         if (e.localName === 'script') scripts++; else styles++;
       }
-      // React and others copy what is typed into the value attribute, passwords too.
-      if (e.localName === 'input' && e.type === 'password' && e.getAttribute('value')) {
+      // React and others copy what is typed into the value attribute, passwords too (also of a
+      // component: <md-outlined-text-field type="password">).
+      if (/^password$/i.test(e.getAttribute('type') || '') && e.getAttribute('value')) {
         const n = e.getAttribute('value').length;
         e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
       }

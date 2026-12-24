@@ -124,19 +124,21 @@ test('read_page html: what is typed in a password field is only a length', async
   const tab = await open(page(`<form><label>Name <input id="user" value="ann"></label>
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label>
     <input id="odd" type="PassWord" value="Zq7-old-value"><input id="long" type="password" value="${'Kx9'.repeat(150)}">
-    <input id="empty" type="password" value=""><input id="shown" type="text" value="seen by everybody"></form>
+    <input id="empty" type="password" value=""><input id="shown" type="text" value="seen by everybody">
+    <x-field id="component" type="password" value="Zq7-in-a-component"></x-field></form>
     <script>pw.addEventListener('input', () => pw.setAttribute('value', pw.value));</script>`));
   const list = await ok('read_page', { tab, mode: 'interactive' });
   await ok('type', { tab, ref: refOf(list, /type=password/), text: 'Tr0ub4dor&3' });
   for (const args of [{}, { selector: 'form' }, { selector: '#pw' }, { selector: '#long' }]) {
     const html = await ok('read_page', { tab, mode: 'html', ...args });
-    for (const secret of ['Tr0u', 'ub4dor', '&3', 'Zq7', 'old-value', 'Kx9']) assert.ok(!html.includes(secret), `${JSON.stringify(args)}: ${secret} in\n${html}`);
+    for (const secret of ['Tr0u', 'ub4dor', '&3', 'Zq7', 'old-value', 'Kx9', 'in-a-component']) assert.ok(!html.includes(secret), `${JSON.stringify(args)}: ${secret} in\n${html}`);
     assert.match(html, /type="password"/);
   }
   const form = await ok('read_page', { tab, mode: 'html', selector: 'form' });
   assert.match(form, /id="pw"[^>]* value="\[hidden by cctether, 11 characters\]"/);
   assert.match(form, /id="odd"[^>]* value="\[hidden by cctether, 13 characters\]"/);
   assert.match(form, /id="long"[^>]* value="\[hidden by cctether, 450 characters\]"/);
+  assert.match(form, /id="component"[^>]* value="\[hidden by cctether, 18 characters\]"/);
   assert.match(form, /id="user" value="ann"/);
   assert.match(form, /id="empty" type="password" value=""/);
   assert.match(form, /id="shown" type="text" value="seen by everybody"/);
