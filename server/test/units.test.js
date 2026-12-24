@@ -1,7 +1,7 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, statSync, writeFileSync, readFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FailureLimiter, clientIp } from '../src/ratelimit.js';
@@ -10,6 +10,13 @@ import { encodePairingCode, decodePairingCode, keyFingerprint } from '../src/pai
 import { initConfig, loadConfig, saveConfig, configDir, isValidServerUrl, serverUrl, trustProxy, socketPath, ConfigError, DEFAULT_EXTENSION_IDS } from '../src/config.js';
 import { TOOLS, mcpToolList } from '../src/tools.js';
 import { parsePairingCode, keyFingerprint as extFingerprint, checkServerUrl, displayServer } from '../../extension/shared/pairing.js';
+
+const temps = [];
+after(() => { for (const d of temps) rmSync(d, { recursive: true, force: true }); });
+const temp = (prefix) => {
+  temps.push(mkdtempSync(join(tmpdir(), prefix)));
+  return temps.at(-1);
+};
 
 test('failure limiter blocks after N failures within the window, then forgets', () => {
   let now = 1_000_000;
@@ -63,8 +70,8 @@ test('trustProxy follows the public address unless set explicitly', () => {
 });
 
 test('control socket path falls back to the private runtime dir when the config path is too long', () => {
-  const long = join(mkdtempSync(join(tmpdir(), 'cct-')), 'x'.repeat(120));
-  const rt = mkdtempSync(join(tmpdir(), 'rt-'));
+  const long = join(temp('cct-'), 'x'.repeat(120));
+  const rt = temp('rt-');
   chmodSync(rt, 0o700);
   const p = socketPath(long, { XDG_RUNTIME_DIR: rt });
   assert.ok(p.startsWith(rt + '/cctether-') && p.endsWith('.sock'), p);
@@ -150,7 +157,7 @@ test('server URL validation matches the extension', () => {
 });
 
 test('config: created with private permissions, round-trips, repairs loose permissions', () => {
-  const dir = join(mkdtempSync(join(tmpdir(), 'cct-')), 'cfg');
+  const dir = join(temp('cct-'), 'cfg');
   const { cfg, created } = initConfig(dir);
   assert.equal(created, true);
   assert.equal(statSync(dir).mode & 0o777, 0o700);
@@ -174,7 +181,7 @@ test('config: created with private permissions, round-trips, repairs loose permi
 });
 
 test('config: cctether’s own extension IDs are always allowed; config.json only adds extra ones', () => {
-  const dir = join(mkdtempSync(join(tmpdir(), 'cct-')), 'cfg');
+  const dir = join(temp('cct-'), 'cfg');
   const STORE = 'mbkadoolgknacadjkfjjajldmllbkdib';
   const SELF = 'nfebjhhcnoilmfjacolkofphfekkjioh';
   assert.deepEqual(DEFAULT_EXTENSION_IDS, [SELF, STORE]);
