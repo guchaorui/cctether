@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { until } from './helpers.js';
 import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
 import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, setupCommand, setupsOwn, unitCommand, UNIT_HEADER } from '../src/system.js';
@@ -168,6 +168,18 @@ test('no folder has both: registered as before, by a path that lasts', (t) => {
   const node = l.node('n/bin/node');
   l.script('n/bin/cctether', '#!/bin/sh\n');
   assert.equal(findPair({ cliPath: CLI, nodePath: node, env: { PATH: '' }, prefix: () => null }), null);
+});
+
+test('a relative folder on the PATH: Claude Code starts in another one, so only full paths are registered', (t) => {
+  const l = layout(t);
+  l.node('tool/bin/node');
+  l.npmInstall('tool');
+  const env = { PATH: relative(process.cwd(), l.at('tool/bin')) };
+  const runFn = () => ({ status: 1, stdout: '', stderr: '' }); // npm doesn't say where its folder is
+  const o = { cliPath: CLI, env, runFn, nodePath: l.node('other/bin/node') };
+  assert.equal(findPair(o), null);
+  const cmd = mcpCommand(locateSelf(o));
+  assert.ok(cmd.slice(0, -1).every((p) => isAbsolute(p)), cmd.join(' '));
 });
 
 test('the registered command serves an MCP client that has no PATH but /usr/bin:/bin', async (t) => {

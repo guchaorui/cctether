@@ -163,7 +163,7 @@ export function locateSelf({ cliPath, env = process.env, runFn = run, nodePath =
   const onPath = found !== null && realpath(found) === real;
   const pair = findPair({ cliPath: real, env, runFn, nodePath, prefix });
   if (pair) return { kind: 'installed', binPath: pair.cctether, pair, cliPath: real, onPath };
-  if (onPath && !isPerShell(dirname(found))) return { kind: 'installed', binPath: found, pair, cliPath: real, onPath };
+  if (onPath && isAbsolute(found) && !isPerShell(dirname(found))) return { kind: 'installed', binPath: found, pair, cliPath: real, onPath };
   if (prefix()) {
     const bin = join(prefix(), 'bin', 'cctether');
     if (realpath(bin) === real) return { kind: 'installed', binPath: bin, pair, cliPath: real, onPath };
