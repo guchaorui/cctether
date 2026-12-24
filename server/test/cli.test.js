@@ -203,6 +203,18 @@ test('stop says so when an open session is going to start the service again', as
   }
 });
 
+test('status doesn’t call a service "not running" that has its port and only doesn’t answer', async (t) => {
+  const u = await user(t);
+  u.run('init', '--port', String(u.port));
+  assert.match(u.run('status').out, /Service: +not running \(it starts automatically/);
+  await u.service();
+  unlinkSync(paths(u.dir, u.env).socket);
+  const r = u.run('status');
+  assert.equal(r.code, 3);
+  assert.doesNotMatch(r.out, /not running/);
+  assert.match(r.out, new RegExp(`Service: +no answer, but something listens on port ${u.port}\\. Run \`cctether check\`: it says what that is and what to do\\.`));
+});
+
 test('the service on a taken port: says so in a line, with a port that is free', async (t) => {
   const u = await user(t);
   const holder = createServer(() => {});

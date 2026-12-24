@@ -189,7 +189,8 @@ export async function main(argv) {
         out(`Key:          fingerprint ${keyFingerprint(cfg.key)}`);
         out(`Proxy:        ${trustProxy(cfg) ? 'behind a local reverse proxy (client addresses from X-Forwarded-For)' : 'none (client addresses from the connection)'}`);
         if (!st?.ok) {
-          out('Service:      not running (it starts automatically when Claude Code uses cctether)');
+          if (await isListening(cfg.port)) out(`Service:      no answer, but something listens on port ${cfg.port}. Run \`cctether check\`: it says what that is and what to do.`);
+          else out('Service:      not running (it starts automatically when Claude Code uses cctether)');
           return 3;
         }
         out(`Service:      running, pid ${st.pid}, version ${st.version}, since ${new Date(st.startedAt).toLocaleString()}`);
