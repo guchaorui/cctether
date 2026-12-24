@@ -560,6 +560,7 @@ export function cctetherPageLib() {
    * The elements in and around the parts of el that Chrome has not laid out because they are far
    * off screen (content-visibility: auto): for those innerText gives nothing, though the user only
    * has to scroll to see them. (It also has those that earlier questions found elsewhere.)
+   * `out`: these parts and what is in them; `around`: what they are in.
    */
   function notLaidOut(el) {
     const later = cache.later ??= { asked: new Set(), out: new Set(), around: new Set(), has: (n) => later.out.has(n) || later.around.has(n) };
@@ -579,8 +580,8 @@ export function cctetherPageLib() {
       return !!box.firstChild && !INLINE.has(box.localName) && getComputedStyle(box).contentVisibility === 'auto' && !box.innerText;
     };
     const add = (part) => {
-      for (const k of allInside(part)) out.add(k);
-      for (let n = part; n && !around.has(n); n = flatParent(n)) around.add(n);
+      for (const k of [part, ...allInside(part)]) out.add(k);
+      for (let n = flatParent(part); n && !around.has(n); n = flatParent(n)) around.add(n);
     };
     if (!laidOut(el) && el.checkVisibility()) add(el);
     else for (const box of [el, ...allInside(el)]) if (!out.has(box) && leavesOut(box)) add(box);
@@ -1603,14 +1604,14 @@ export function cctetherPageLib() {
   }
 
   /**
-   * Scroll the element into view and pick the point a user would click. late: what it is in was
-   * not drawn before, so all of it can still move (see bringIn in tools/input.js).
+   * Scroll the element into view and pick the point a user would click. late: the part of the
+   * page it is in was not drawn before, so it can still move (see bringIn in tools/input.js).
    */
   function point(o) {
     const el = resolve(o);
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
-    const late = notLaidOut(el).has(el);
+    const late = notLaidOut(el).out.has(el);
     // Also scroll it in when a scrolling box around it cuts it off (an option far down a list),
     // even if that part of the box is inside the viewport.
     const r0 = el.getBoundingClientRect();
@@ -2580,7 +2581,7 @@ export function cctetherPageLib() {
   function scrollTo(o) {
     const el = resolve(o);
     if (el.__error) return el;
-    const late = notLaidOut(el).has(el);
+    const late = notLaidOut(el).out.has(el);
     scrollIntoViewCentered(el);
     const r = topRect(el);
     return { desc: labelIn(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), ref: ref(el), doc: docToken, late };
