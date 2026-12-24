@@ -1,12 +1,12 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
-import { q, clip, normalizeUrl, withTimeout } from './util.js';
+import { q, clip, normalizeUrl, withTimeout, localNote, PDF_NOTE } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount,
 } from '../tabs.js';
-import { existingSession, session, dialogError, endedWhy } from '../debugger.js';
+import { existingSession, session, dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 
 const summaryOf = (t) => ({ id: t.id, title: t.title ?? '', url: t.pendingUrl || t.url || '', shared: true });
 
@@ -116,6 +116,7 @@ export async function openTab(args, ctx) {
   await setCurrentTab(id, ctx);
   if (muted) await muteNewTab(id, url, ctx);
   let s = null;
+  let w = null;
   if (!blank) {
     // Attach before loading the page so its requests and console output are recorded from the start.
     try { s = await session(id, ctx); } catch { /* recorded from the first tool call that attaches instead */ }
@@ -123,12 +124,28 @@ export async function openTab(args, ctx) {
     // group, cctether been paused, or the mute been undone while the debugger attached.
     const t0 = await stillAllowed(ctx, id).catch(loadStop(id, url));
     if (muted && mutedBy(t0.mutedInfo) === undefined) throw notLoaded(id, url, 'its mute was undone (by an extension) before the page loaded', 'internal');
-    await chrome.tabs.update(id, { url });
+    w = s?.navWatch({ fresh: true });
   }
   const from = Date.now();
-  const loaded = await waitTabComplete(id, Math.max(0, Math.min(30000, deadline - from)), () => paused() || s?.endReason === 'left_group');
+  const left = () => Math.max(0, Math.min(from + 30000, deadline) - Date.now());
+  let loaded = false;
+  let t;
+  try {
+    if (!blank) await chrome.tabs.update(id, { url });
+    // The debugger tells how the loading goes (debugger.js navWatch); without it, and once Chrome
+    // has let go of the tab (it does for a PDF), the tab's own state has to do.
+    for (let hops = 0; ; hops++) {
+      if (w && !s.closed) loaded = await w.until(arrived, left());
+      if (!w || (s.closed && s.endReason === 'chrome')) loaded = await waitTabComplete(id, left(), () => paused() || s?.endReason === 'left_group');
+      if (w && s.closed) w.st.loaded = loaded;
+      t = await tabSummary(id);
+      // (A page may send the browser on right after it has loaded: the next one is the one that is meant.)
+      if (!w || !loaded || s.closed || s.dialog || arrived(w.st) || hops === 5) break;
+    }
+  } finally {
+    w?.stop();
+  }
   const waited = Math.round((Date.now() - from) / 1000); // (shorter if the tab left the group, also if it is back)
-  const t = await tabSummary(id);
   let end = null;
   if (paused()) end = ['paused', 'the user paused cctether'];
   else if (!t.shared) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
@@ -146,9 +163,25 @@ export async function openTab(args, ctx) {
   // A call that started later may have chosen another tab meanwhile.
   const current = (await currentTab(sessionId)) === id;
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `${loaded ? '' : `. It is still loading after ${waited} s; use wait_for or read_page later`}. `
+    + `. ${loadNote(w?.st, loaded, waited, t.url, existingSession(id)?.dialog)}`
     + (current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
+}
+
+/** What there is to say about how the page of a new tab loaded, with a space after it, or ''. st: null without the debugger. */
+function loadNote(st, loaded, waited, url, dialog) {
+  if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
+  if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
+  if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
+  const notes = [];
+  if (st?.status >= 400) notes.push(`But the server answered with HTTP ${st.status}.${localNote(url)}`);
+  if (st?.mime === 'application/pdf') notes.push(PDF_NOTE);
+  if (!loaded) {
+    notes.push(`It is still loading after ${waited} s; use wait_for or read_page later.`);
+  } else if (st?.committed && !st.loaded) {
+    notes.push('It can be used, but parts of it are still loading.');
+  }
+  return notes.map((n) => `${n} `).join('');
 }
 
 /**

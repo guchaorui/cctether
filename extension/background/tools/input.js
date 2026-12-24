@@ -2,9 +2,9 @@
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
 import { ToolError } from './errors.js';
-import { q, untrusted, sleep } from './util.js';
+import { q, untrusted, sleep, localNote, PDF_NOTE } from './util.js';
 import { isShared } from '../tabs.js';
-import { dialogError, describeDialog, dialogHint, endedWhy } from '../debugger.js';
+import { dialogError, describeDialog, dialogHint, endedWhy, arrived } from '../debugger.js';
 import { tabSummary, waitTabComplete, isMac } from './browser.js';
 import { bringIn, shotPoint, whilePainting } from './page.js';
 
@@ -106,25 +106,38 @@ async function openedTabs(w, newTabs) {
   return out;
 }
 
+/** Does only the part after # differ, and name a place in the page rather than a page of an app ("#/inbox")? */
+function onlyHash(from, to) {
+  const [a, b] = [from.split('#'), to.split('#')];
+  return a[0] === b[0] && ![a[1], b[1]].some((h) => /^!?\//.test(h));
+}
+
+/** How many further pages settle follows that a page goes on to by itself after it has loaded. */
+const HOPS_MAX = 3;
+
 /**
  * After an action: wait briefly for a navigation to start; if one does, wait for it to load.
  * Returns a sentence about what happened ('' if nothing). quiet: { origin } known before the
  * action: say only whether the page stayed on it, and what kind of dialog opened, nothing the
  * page could have written (upload_file: the page has the files by then, and could put them in
- * an address, a title or a dialog).
+ * an address, a title or a dialog). beforeTitle: the tab's title before the action. deadline: when
+ * the call has to be over: it waits no longer than that.
  */
-export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 10000, newTabs = null, quiet = null } = {}) {
-  const started = await w.until((st) => st.requested || st.sameDoc || st.committed, startMs);
+export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 10000, newTabs = null, quiet = null, beforeTitle = null, deadline = Infinity } = {}) {
+  const started = await w.until((st) => st.requested || st.sameDoc || st.committed, Math.min(startMs, deadline - Date.now()));
+  const from = Date.now();
+  const end = Math.min(from + loadMs, deadline);
   let loading = false;
-  if (started && !w.st.sameDoc) {
-    const until = Date.now() + loadMs;
-    loading = !(await w.until((st) => st.loaded || st.stopped || st.sameDoc, loadMs));
+  let t;
+  for (let hops = 0; ; hops++) {
+    if (started) loading = !(await w.until(arrived, end - Date.now()));
     // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
-    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, until - Date.now(), () => s.released));
+    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, end - Date.now(), () => s.released));
+    t = await tabSummary(tabId);
+    if (!started || loading || arrived(w.st) || s.closed || s.dialog || hops === HOPS_MAX) break;
   }
   if (w.st.committed) s.resetWorld();
   const notes = [];
-  const t = await tabSummary(tabId);
   // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
   // to a page extensions can't control lost its session too, but is still in the group.)
   if (!t.shared || s.released || (s.closed && s.endReason !== 'chrome')) {
@@ -140,9 +153,18 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
       try { same = new URL(t.url).origin === quiet.origin; } catch { /* not a web address */ }
       where = same ? `another address on ${quiet.origin}` : 'another site (list_tabs shows which)';
     }
-    notes.push(loading
-      ? `The page is navigating to ${where} (still loading after ${loadMs / 1000} s).`
-      : `The page ${w.st.committed ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
+    if (loading) {
+      notes.push(`The page is navigating to ${where} (still loading${s.dialog ? '' : ` after ${Math.round((Date.now() - from) / 1000)} s`}).`);
+    } else if (w.st.error) {
+      notes.push(`The page went to ${where}, but that could not be loaded: ${w.st.error}${status}.${quiet ? '' : localNote(t.url)}`);
+    } else {
+      notes.push(`The page ${w.st.committed ? 'navigated' : 'changed its URL'} to ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
+    }
+    if (w.st.mime === 'application/pdf') notes.push(PDF_NOTE);
+    // Pages with a router change the address first, and then what they show.
+    if (!w.st.committed && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
+      notes.push('Its title is still the one from before, so the content may still be changing: wait_for something new before reading it.');
+    }
   }
   if (newTabs) {
     for (const nt of await openedTabs(w, newTabs)) {
@@ -172,7 +194,7 @@ export async function click({ tab, s }, args) {
   if (strict) refuseCovered(p);
   const button = args.button ?? 'left';
   const clickCount = args.click_count ?? 1;
-  const before = (await tabSummary(tab.id)).url;
+  const { url: before, title: beforeTitle } = await tabSummary(tab.id);
   const w = s.navWatch();
   const newTabs = watchNewTabs(tab.id);
   try {
@@ -195,7 +217,7 @@ export async function click({ tab, s }, args) {
       newTabs.stop();
       lines.push(dialogNote(tab.id, r.dialog));
     } else {
-      const note = await settle(s, w, tab.id, before, { newTabs });
+      const note = await settle(s, w, tab.id, before, { newTabs, beforeTitle });
       if (note) lines.push(note);
     }
     return { content: [text(lines.join(' '))] };
