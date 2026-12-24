@@ -1916,6 +1916,26 @@ export function cctetherPageLib() {
     return true;
   }
 
+  /** After the mouse came back: wait until the element o.ref can be seen again, if it does. */
+  async function clickBack(o) {
+    for (const until = performance.now() + 500; performance.now() < until;) {
+      await nextFrame();
+      const el = o.doc === docToken ? refEl(o.ref) : null;
+      if (!el || rendered(el)) break;
+    }
+    return true;
+  }
+
+  /** A point on what the mouse is on now ({ x, y }), or null. */
+  function mouseSpot() {
+    const on = [...document.querySelectorAll(':hover')].at(-1);
+    if (!on) return null;
+    const r = topRect(on);
+    const [x, y] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+    const hit = deepElementFromPoint(x, y);
+    return hit && composedContains(on, hit) ? { x, y } : null;
+  }
+
   /** How a message names a control that Claude may want instead. */
   const named = (c) => `${labelIn(c)} (ref ${ref(c)})`;
   const IF_MEANT = 'If you mean that one, click it by its ref.';
@@ -1926,8 +1946,9 @@ export function cctetherPageLib() {
    * taken. Further fields of the answer:
    * - refuse: why there is no such place (then nothing may be pressed);
    * - ctl: the control a press there goes to (its number), and rival: its name if it lies over el;
-   * - other: that is another one than el, and what is known of it: { seen, near }: whether it can be
-   *   seen, and whether the mouse is there already (so it may be there only because of that);
+   * - other: that is another one than el, and what is known of it: { seen, near, back }: whether it
+   *   can be seen, whether the mouse is there already (so it may be there only because of that), and
+   *   where to put the mouse to have things as they are now;
    * - cx, cy: el's middle, to tell whether it has moved;
    * - note: what the result has to add.
    */
@@ -1950,7 +1971,7 @@ export function cctetherPageLib() {
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
     const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, refuse: null, note: '' };
-    const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))) });
+    const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
       if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
         const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
@@ -3434,7 +3455,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
     focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,

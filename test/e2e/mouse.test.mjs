@@ -69,9 +69,9 @@ const PAGES = {
     <x-button id="comp" tabindex="0" aria-label="Close"></x-button>
     <script>comp.attachShadow({ mode: 'open' }).innerHTML = '<button id="real" style="margin:0 30px" aria-label="Close">x</button>';</script>`,
   '.box { position: relative; width: 300px; height: 90px; margin: 10px 0; border: 1px solid } .box * { margin: 0 } #more::after { content: ""; position: absolute; inset: 0; z-index: 1 } #cover { position: absolute; inset: 0 } #entry { list-style: none }'),
-  '/menu': page('Menu', `<div style="height:300px"></div><div id="menu"><span id="trigger">Products</span><div id="sub"><a id="one" href="#books">Books</a><a id="two" href="#films">Films</a></div></div><div style="height:3000px"></div>
+  '/menu': page('Menu', `<div style="height:300px"></div><div id="menu"><span id="trigger">Products</span><div id="sub"><a id="one" href="#books">Books</a><a id="two" href="#films">Films</a><div id="item"><a id="three" href="#games">Games</a><i>New</i></div></div></div><div style="height:3000px"></div>
     <script>addEventListener('scroll', () => { sub.style.display = 'none'; });</script>`,
-  '#menu { position: relative; width: 120px } #sub { display: none; position: absolute; top: 18px; left: 0; background: #fff } #menu:hover #sub { display: block } #sub a { display: block; padding: 10px }'),
+  '#menu { position: relative; width: 120px } #sub { display: none; position: absolute; top: 18px; left: 0; background: #fff } #menu:hover #sub { display: block } #sub a { display: block; padding: 10px } #item { position: relative; width: 120px } #item i { position: absolute; right: 0; top: 0 }'),
   '/thumb': page('Videos', `
     <div class="v" id="v1"><a class="t" id="t1" href="/watch?v=1"><img alt="A film" width="200" height="110"></a></div>
     <div class="v" id="v2"><a class="t" id="t2" href="/watch?v=2"><img alt="Second film" width="200" height="110"></a></div>
@@ -286,7 +286,10 @@ test('an entry of a menu that opens under the mouse and closes when the page scr
   assert.match(await ok('click', { text: 'Films' }), /^Clicked link "Films" at/);
   await ok('hover', { selector: '#trigger' });
   assert.match(await ok('click', { selector: '#one' }), /^Clicked link "Books" at/);
-  assert.deepEqual(await got(), ['two', 'one']);
+  // Looking whether the link is there without the mouse, too, closes the menu: it is opened again.
+  await ok('hover', { selector: '#trigger' });
+  assert.match(await ok('click', { selector: '#item' }), /^Clicked div "Games ?New" at .* Note: link "Games" in it got the click\./);
+  assert.deepEqual(await got(), ['two', 'one', 'three']);
 });
 
 test('something else on top still gets the click, and the result says so', async () => {

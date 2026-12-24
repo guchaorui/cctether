@@ -212,10 +212,22 @@ async function moveOnto({ tab, s, deadline }, p, { strict, modifiers }) {
   if (p.other?.near) {
     // Another control would get the click, and the mouse is there already. If that one is only there
     // because of that, it isn't what was meant (and would be pressed when a refused click is repeated).
+    const el = { ref: p.ref, doc: p.doc };
+    const { back } = p.other;
     const moved = await s.input(deadline, [mouse('mouseMoved', 0, 0, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
     await s.lib('clickAway', [{ ctl: p.ctl, doc: p.doc }]);
-    p = clickable(await bringIn(s, tab.id, 'clickPoint', { ref: p.ref, doc: p.doc }), strict);
+    const next = await bringIn(s, tab.id, 'clickPoint', el).catch((e) => {
+      if (e.code !== 'no_element' || !back) throw e;
+    });
+    if (next) p = clickable(next, strict);
+    else {
+      // The element itself is there only because of the mouse, as in a menu that opens under it.
+      const again = await s.input(deadline, [mouse('mouseMoved', back.x, back.y, { modifiers })]);
+      if (again.dialog) return { dialog: again.dialog };
+      await s.lib('clickBack', [el]);
+      p = clickable(await bringIn(s, tab.id, 'clickPoint', el), strict);
+    }
   }
   const { ctl } = p;
   for (let follow = 0; ; follow++) {
