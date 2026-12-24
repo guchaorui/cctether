@@ -814,11 +814,19 @@ test('a dropdown that shows its value over the field: select_option opens it all
   // And what comes up with the mouse only is seen before the click.
   await ok('hover', { selector: '#movie' });
   await inPage("own.hidden = true, shown.addEventListener('mouseover', () => { own.hidden = false; }), 1");
-  assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Who": span#own .*came on top of it when the mouse went over it\. Take a screenshot and check before trying again\.$/);
+  assert.match(await fails('select_option', { selector: '#who', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Who": span#own .*came on top of it when the mouse went over it\. Take a screenshot; it can be opened by a click at a point that is free, and then select_option goes on\.$/);
   assert.equal(await inPage('people.hidden'), true);
   // Also if it is a part of the dropdown.
   await inPage("where.addEventListener('mouseover', () => { where.firstElementChild.hidden = false; }), 1");
-  assert.match(await fails('select_option', { selector: '#where', value: 'Lucy' }, 'no_element'), /^Did not open combobox "Where": button "Reset it" came on top of it when the mouse went over it\. Take a screenshot and check before trying again\.$/);
+  const inside = (what) => new RegExp(`^Did not open combobox "Where": ${what} came on top of it when the mouse went over it\\. Take a screenshot; it can be opened by a click at a point that is free, and then select_option goes on\\.$`);
+  for (let i = 0; i < 2; i++) { // (the second time it is there from the start)
+    assert.match(await fails('select_option', { selector: '#where', value: 'Lucy' }, 'no_element'), inside('button "Reset it"'));
+  }
+  for (const how of ['" onpointerdown="pressed.push(1)', '" onclick="pressed.push(1)', ';cursor:pointer']) {
+    await ok('hover', { selector: '#who' });
+    await inPage(`where.innerHTML = 'Here<span hidden style="position:absolute;inset:0${how}">Reset it</span>', 1`);
+    assert.match(await fails('select_option', { selector: '#where', value: 'Lucy' }, 'no_element'), inside('(span|clickable)( "Reset it")?'), how);
+  }
   assert.deepEqual(await inPage('pressed'), []);
   // What it is opened with is there from the start.
   await inPage("whose.firstElementChild.addEventListener('click', () => { open(true); }), 1");

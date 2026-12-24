@@ -457,7 +457,7 @@ function unitEdits(env) {
   return names.map((f) => join(folder, f)).flatMap((path) => unless(['ENOENT', 'EISDIR'], () => [{ path, text: readFileSync(path, 'utf8') }]));
 }
 
-/** The unit file with those changes, for unitServes and unitConfigDir. Throws if there is none, or it can't be read. */
+/** The unit file with those changes, for unitServes. Throws if there is none, or it can't be read. */
 export function unitText(env = process.env) {
   return [readFileSync(unitFile(env), 'utf8'), ...unitEdits(env).map((e) => e.text)].join('\n');
 }
@@ -467,7 +467,7 @@ export function editElsewhere(dir, env = process.env) {
   const edits = unitEdits(env);
   if (!edits.length) return null;
   const texts = [`Environment=${sdQuote(`CCTETHER_HOME=${dir}`)}`, ...edits.map((e) => e.text)];
-  const own = (n) => resolve(unitConfigDir(texts.slice(0, n + 1).join('\n'), env) ?? defaultDir(env)) === resolve(dir);
+  const own = (n) => unitServes(texts.slice(0, n + 1).join('\n'), dir, env);
   if (own(edits.length)) return null;
   return edits[edits.findLastIndex((_, i) => own(i) && !own(i + 1))].path;
 }
@@ -504,12 +504,12 @@ export function unitConfigDir(text, env = process.env) {
 const defaultDir = (env) => configDir({ XDG_CONFIG_HOME: env.XDG_CONFIG_HOME });
 
 /**
- * Does the service of this unit file use the settings in `dir`? If it names no folder, it has the
- * default one of its systemd. That reads the units in unitFile(env) only if it has the same
- * XDG_CONFIG_HOME, and passes it on.
+ * The settings that the service of this unit file uses. If it names no folder, it has the default one of
+ * its systemd. That reads the units in unitFile(env) only if it has the same XDG_CONFIG_HOME, and passes it on.
  */
-export const unitServes = (text, dir, env = process.env) => (
-  resolve(unitConfigDir(text, env) ?? defaultDir(env)) === resolve(dir));
+export const unitDir = (text, env = process.env) => unitConfigDir(text, env) ?? defaultDir(env);
+
+export const unitServes = (text, dir, env = process.env) => resolve(unitDir(text, env)) === resolve(dir);
 
 /**
  * The service unit. `sandbox` adds systemd's file-system protection: everything read-only except

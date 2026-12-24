@@ -1721,11 +1721,45 @@ export function cctetherPageLib() {
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
     const { hit, box, ...p } = measure(el);
-    const to = hit && controlAt(hit);
-    return { ...p, own: !!p.covered && !!hit && isPartOf(el, hit), foreign: foreignFrame(hit), to: to && to !== el ? { id: tokenOf(to), desc: labelIn(to) } : null };
+    return { ...p, own: !!p.covered && !!hit && isPartOf(el, hit), foreign: foreignFrame(hit) };
   }
 
   const PRESSED = ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend'].map((e) => `on${e}`);
+  /** Is there something on el itself by which it takes a press, although it is no control? */
+  const takesPress = (el) => NO_CONTROL.has(kindOf(el)) || PRESSED.some((a) => el.hasAttribute(a));
+
+  /** What would take a press on the dropdown el, at the point of pointOf(), before it does, as far as that can be told; or null. */
+  function firstToTake(el) {
+    const { hit } = measure(el);
+    for (let n = hit, i = 0; n && n !== el && i < 5000; n = outward(n), i++) {
+      const c = n.nodeType === 1 && (controlBy(n) ?? (takesPress(n) ? n : null));
+      if (c) return c === el ? null : c;
+    }
+    const hand = (x) => getComputedStyle(x).cursor === 'pointer';
+    return hit && hit !== el && hand(hit) && !hand(el) ? hit : null;
+  }
+
+  /**
+   * Where to press a dropdown to open it (the mouse is not over it yet), and then, once it is, what has come up
+   * there meanwhile that would take the press (came), like a button that clears it. (One that is there from the
+   * start can be what opens it. But what came up once is remembered: the mouse may be over it still.)
+   */
+  const firsts = new WeakMap(); // the dropdown → what was first to take a press there
+  const comers = new WeakSet();
+  function openPoint(o) {
+    const p = point(o);
+    if (!p.__error) firsts.set(resolve(o), firstToTake(resolve(o)));
+    return p;
+  }
+  function openCheck(o) {
+    const p = pointNow(o);
+    if (p.__error) return p;
+    const el = resolve(o);
+    const first = firstToTake(el);
+    if (first && first !== firsts.get(el)) comers.add(first);
+    return { ...p, came: p.covered && !p.own ? p.covered : first && comers.has(first) ? labelIn(first) : null };
+  }
+
   /**
    * Does hit, which lies over the dropdown el, belong to it, like the value that Ant Design's shows? It is no
    * control, nor anything else that can be clicked by itself, and in a box with el that is hardly higher than el
@@ -1736,7 +1770,7 @@ export function cctetherPageLib() {
     let box = hit;
     let own = false; // is there something to click by itself on the way to the box?
     for (let i = 0; box && !composedContains(box, el); i++) {
-      own ||= NO_CONTROL.has(kindOf(box)) || PRESSED.some((a) => box.hasAttribute(a));
+      own ||= takesPress(box);
       box = i < 5 ? flatParent(box) : null;
     }
     if (own || !box || (getComputedStyle(hit).cursor === 'pointer' && ![box, el].some((x) => getComputedStyle(x).cursor === 'pointer'))) return false;
@@ -2462,6 +2496,7 @@ export function cctetherPageLib() {
   let sizeKept = null;
   let pictureFor = 0;
   function keepSize(on) {
+    if (!on && !sizeKept) return;
     const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
     if (on) {
       const se = document.scrollingElement || document.documentElement;
@@ -4457,7 +4492,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
+    readText, interactive, html, find, point, pointNow, openPoint, openCheck, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

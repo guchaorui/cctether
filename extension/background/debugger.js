@@ -241,6 +241,8 @@ class TabSession {
     /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
     this.endReason = null;
     this.mainFrameId = null;
+    /** As long as that is not known (a page that is busy while cctether attaches can't say): most likely it is this one (attach). */
+    this.likelyFrame = null;
     /** The loader of the navigation of the main frame that Chrome began with last. */
     this.begun = null;
     /** Main-frame navigations that committed since cctether attached, and when the last one did. */
@@ -467,7 +469,7 @@ class TabSession {
         setTimeout(pageGone, INPUT_LOST_MS);
       }
       // Often Chrome tells of the new page only when the next press would be in it already.
-      if (m === 'Page.frameRequestedNavigation' && p.frameId === this.mainFrameId && p.disposition === 'currentTab') left = true;
+      if (m === 'Page.frameRequestedNavigation' && this.isMain(p.frameId) && p.disposition === 'currentTab') left = true;
       if (m !== 'Page.javascriptDialogOpening' || dialog) return;
       dialog = true;
       how.cut = !events.slice(next).every(letsGo);
@@ -480,7 +482,10 @@ class TabSession {
         if (params.type === 'mousePressed' && params.clickCount > 1 && !together && !left && !this.dialog && !unanswered) {
           const said = this.send('Runtime.getIsolateId', {}, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
             if (!e.noAnswer) throw e;
-            if (!this.dialog) unanswered ??= e;
+            if (this.dialog) return;
+            const [n, all] = [params.clickCount - 1, Math.max(...events.map(([, p]) => p.clickCount ?? 0))];
+            e.message += ` ${n} of ${all} clicks ${n === 1 ? 'was' : 'were'} sent, the rest was not.`;
+            unanswered ??= e;
           });
           await this.raceDialog(Promise.race([said, gone]));
         }
@@ -589,10 +594,11 @@ class TabSession {
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
    * the page has crashed and no other is on its way, or the time is over. look(): something else that pred depends on has changed. expect(from, to): the
    * tab says that it is on its way to the address `to`, and the debugger has told nothing of it; from is pendingFrom.
-   * calledOff(): Chrome says that what is under way came to nothing. statusOf(loader): before its
-   * document is there.
+   * calledOff(): Chrome says that what is under way came to nothing. within(): that it only led to
+   * another place in the page. statusOf(loader): before its document is there.
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
-   * own: the caller begins a navigation itself: a page still coming from the one before is left out.
+   * own: the caller begins a navigation itself: a page still coming from the one before is left out. If it isn't
+   * known which frame is the page's, the debugger's news of it may go by unseen: then the tab is asked from the start.
    */
   navWatch({ fresh = false, own = false } = {}) {
     const st = {
@@ -600,6 +606,7 @@ class TabSession {
       pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0, crashed: false,
     };
     const before = this.begun; // its document may still be on its way
+    const unsure = own && !this.mainFrameId; // (see own above)
     let asked = false; // by the page; Chrome has not begun with it yet
     let loader = null; // of the navigation Chrome has begun with
     let byTab = null; // comingsOf when only the tab said that the page that is there had come
@@ -654,7 +661,7 @@ class TabSession {
         timer = null;
         const loaded = tab?.status !== 'loading';
         const coming = comingsOf(this.tabId);
-        const there = st.pending && coming > st.pendingFrom && (st.expected || this.closed || (!ended && (st.begun || loaded)));
+        const there = st.pending && coming > st.pendingFrom && (st.expected || this.closed || unsure || (!ended && (st.begun || loaded)));
         // (If it is under way: it may have been the page before that stopped loading, just when this one began.)
         if (!tab || underWay(tab)) {
           if (tab || !this.closed) askTab(ended);
@@ -701,33 +708,40 @@ class TabSession {
       st.pendingFrom = from;
       calledOff(); // unless the tab is still on its way then
     };
+    /** The address changed within the page that is there. */
+    const within = (url = null) => {
+      st.sameDoc = true;
+      if (url !== null) st.url = url;
+      if (onlyHere()) news(null, null);
+      else if (st.pending && url !== null) st.pendingFrom++; // (the tab says that something has come then, too)
+    };
     const off = this.on((m, p) => {
       switch (m) {
         case 'Page.frameRequestedNavigation':
-          if (p.frameId !== this.mainFrameId || (p.disposition ?? 'currentTab') !== 'currentTab') return;
+          if (!this.isMain(p.frameId) || (p.disposition ?? 'currentTab') !== 'currentTab') return;
           st.requested = true;
           st.stopped = false;
           ask();
           break;
         // A page that sends the browser on as soon as it has loaded (<meta http-equiv="refresh">).
         case 'Page.frameScheduledNavigation':
-          if (p.frameId !== this.mainFrameId || !/refresh/i.test(p.reason) || p.delay >= 1) return;
+          if (!this.isMain(p.frameId) || !/refresh/i.test(p.reason) || p.delay >= 1) return;
           ask();
           break;
         case 'Page.frameClearedScheduledNavigation': // Chrome begins with it in a moment, if at all
-          if (p.frameId !== this.mainFrameId || !asked) return;
+          if (!this.isMain(p.frameId) || !asked) return;
           calledOff();
           return;
         case 'Page.frameStartedNavigating':
-          if (p.frameId !== this.mainFrameId || /sameDocument/i.test(p.navigationType)) return;
+          if (!this.isMain(p.frameId) || /sameDocument/i.test(p.navigationType)) return;
           begun(p.loaderId);
           break;
         case 'Network.requestWillBeSent': // (all that Chrome before 132 says about it)
-          if (p.type !== 'Document' || p.frameId !== this.mainFrameId || p.requestId !== p.loaderId) return;
+          if (p.type !== 'Document' || !this.isMain(p.frameId) || p.requestId !== p.loaderId) return;
           begun(p.loaderId);
           break;
         case 'Network.responseReceived':
-          if (p.type !== 'Document' || p.frameId !== this.mainFrameId) return;
+          if (p.type !== 'Document' || !this.isMain(p.frameId)) return;
           answer(p.loaderId).status = p.response?.status ?? null;
           break;
         case 'Network.loadingFailed':
@@ -755,11 +769,8 @@ class TabSession {
           break;
         }
         case 'Page.navigatedWithinDocument':
-          if (p.frameId !== this.mainFrameId) return;
-          st.sameDoc = true;
-          st.url = p.url;
-          if (onlyHere()) news(null, null);
-          else if (st.pending) st.pendingFrom++; // (the tab says that something has come then, too)
+          if (!this.isMain(p.frameId)) return;
+          within(p.url);
           break;
         case 'Page.domContentEventFired':
           st.interactive = st.committed;
@@ -768,7 +779,7 @@ class TabSession {
           st.loaded = st.interactive = st.committed;
           break;
         case 'Page.frameStoppedLoading':
-          if (p.frameId !== this.mainFrameId || asked) return; // asked: this ends the one before it
+          if (!this.isMain(p.frameId) || asked) return; // asked: this ends the one before it
           if (loader == null) {
             st.loaded = st.committed;
           } else if (answers.get(loader)?.aborted) {
@@ -803,7 +814,13 @@ class TabSession {
     });
     const stop = () => { live = false; turn++; clearTimeout(timer); off(); };
     const statusOf = (id) => answers.get(id)?.status ?? null;
-    return { st, until, look, expect, calledOff, statusOf, stop };
+    if (unsure) {
+      st.requested = true;
+      ask();
+      st.expected = true;
+      look();
+    }
+    return { st, until, look, expect, calledOff, within, statusOf, stop };
   }
 
   /** The page's own script context in the main frame: { id, uniqueId }, or null if there is none now. */
@@ -833,6 +850,10 @@ class TabSession {
       if (result.value !== 'loading') this.handleEvent('Page.domContentEventFired', {});
       if (result.value === 'complete') this.handleEvent('Page.loadEventFired', {});
     }).catch(() => {});
+  }
+
+  isMain(frameId) {
+    return frameId === (this.mainFrameId ?? this.likelyFrame);
   }
 
   /** Execution context id of the 'cctether' isolated world in the main frame (created on demand). */
@@ -970,7 +991,7 @@ class TabSession {
         this.dialog = null;
         break;
       case 'Page.frameStartedNavigating':
-        if (p.frameId === this.mainFrameId && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
+        if (this.isMain(p.frameId) && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
         break;
       case 'Inspector.targetCrashed':
         this.crashed = true;
@@ -987,7 +1008,7 @@ class TabSession {
         }
         break;
       case 'Network.requestWillBeSent':
-        if (p.type === 'Document' && p.frameId === this.mainFrameId && p.requestId === p.loaderId) this.begun = p.loaderId; // (Chrome before 132)
+        if (p.type === 'Document' && this.isMain(p.frameId) && p.requestId === p.loaderId) this.begun = p.loaderId; // (Chrome before 132)
         this.netRequest(p);
         break;
       case 'Network.responseReceived': this.netResponse(p); break;
@@ -1314,6 +1335,12 @@ async function attach(tabId) {
   }
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);
+  if (!s.mainFrameId && !s.closed) {
+    // The debugger's target has the id of the frame that the tab began with. (Only a page that Chrome had
+    // prepared in advance brings a frame of its own, and then no frame has that id any more.)
+    const targets = await chrome.debugger.getTargets().catch(() => []);
+    s.likelyFrame = targets.find((t) => t.tabId === tabId)?.id ?? null;
+  }
   if (s.closed) throw detachedError(tabId, s.endReason);
   s.ready = true;
   s.touch();

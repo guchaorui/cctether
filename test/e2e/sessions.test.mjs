@@ -1370,6 +1370,47 @@ test('stopped right after the page has answered: what it showed is not handed ov
   }
 });
 
+test('stopped while it is found out why a call failed: the answer says nothing of the page', async () => {
+  const tab = await newTab('/form?why', { active: true });
+  const tabGets = () => sw.evaluate("self.trace.calls.filter((c) => c === 'tabs.get').length");
+  // The page crashes in the middle of typing.
+  await ok('type', { tab, selector: '#a', text: 'precious' }, S(12));
+  await holdLib(tab, 'checkReady');
+  let running = call('type', { tab, selector: '#a', text: 'new', clear: true }, S(12));
+  await held();
+  (await pageOf(tab)).send('Page.crash').catch(() => {});
+  await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'unloaded')`), 'the page to crash');
+  await sw.evaluate('self.goOn = self.trace.release, 1');
+  await hold('tabs.get');
+  await sw.evaluate('self.goOn(), 1');
+  await held();
+  await setPaused(true);
+  await letGo();
+  let r = await running;
+  assert.equal(r.code, 'paused', r.text);
+  assert.match(r.text, /What the field held before is gone/);
+  assert.doesNotMatch(r.text, /textbox|"A/);
+  await setPaused(false);
+  await ok('navigate', { tab, action: 'reload' }, S(12));
+
+  // The page doesn't answer, and the tab is on its way to another one.
+  assert.match(await ok('navigate', { url: `${base}/never`, timeout_ms: 300 }, S(12)), /^Still loading/);
+  await shorterWaits((ms) => (ms === 10_000 || ms === 5000 ? 200 : ms));
+  await sw.evaluate('self.trace.calls = [], 1');
+  assert.match(await fails('find', { selector: '#go' }, S(12), 'timeout'), /\/never/);
+  await hold('tabs.get', await tabGets());
+  running = call('find', { selector: '#go' }, S(12));
+  await held();
+  await setPaused(true);
+  await letGo();
+  r = await running;
+  assert.equal(r.code, 'paused', r.text);
+  assert.doesNotMatch(r.text, /never/);
+  await setPaused(false);
+  await shorterWaits(null);
+  await ok('close_tab', { tab }, S(12));
+});
+
 test('a double click: the page says nothing between the two, so the second is not made', async () => {
   const tab = await newTab('/form?twice', { active: true });
   await ok('find', { tab, selector: '#go' }, S(12));
@@ -1377,7 +1418,7 @@ test('a double click: the page says nothing between the two, so the second is no
   await shorterWaits((ms) => (ms > 5000 && ms <= 10_000 ? 300 : ms));
   const r = await call('click', { tab, selector: '#go', click_count: 2 }, S(12));
   assert.equal(r.code, 'timeout', r.text);
-  assert.match(r.text, /did not answer/);
+  assert.match(r.text, /did not answer within .*\. 1 of 2 clicks was sent, the rest was not\. What was sent may still take effect/);
   const pressed = await sw.evaluate("self.trace.calls.filter((c) => / (mousePressed|mouseReleased)$/.test(c)).map((c) => c.split(' ').at(-1))");
   assert.deepEqual(pressed, ['mousePressed', 'mouseReleased']);
 });
@@ -1386,20 +1427,31 @@ test('paused while a picture of more than the window is taken: the boxes of the 
   const tab = await newTab('/side', { active: true });
   const bars = () => inPage(tab, 'JSON.stringify([side.offsetWidth - side.clientWidth, document.adoptedStyleSheets.length])');
   const before = await bars();
+  const scrollbars = !before.startsWith('[0,'); // (a Mac's take up no room)
   for (const back of ['by the next call', 'with another picture', 'by the page itself']) {
     await ok('find', { tab, selector: '#side' }, S(12));
-    if (back === 'by the page itself') await sw.evaluate(`self.cctether.existingSession(${tab}).lib('keepSize', [true]), 1`); // (starts its time)
+    if (back === 'by the page itself') { // (it waits for 30 s)
+      await sw.evaluate(`(async () => { const s = self.cctether.existingSession(${tab}); await s.send('Runtime.evaluate', { contextId: s.worldCtx,
+        expression: 'const wait = setTimeout; globalThis.setTimeout = (f, ms, ...a) => wait(f, ms === 30000 ? 9000 : ms, ...a); 1' }); })()`);
+    }
     await hold('debugger.sendCommand Page.captureScreenshot');
     const running = call('screenshot', { tab, full_page: true }, S(12));
     await held();
+    while (!/,1]$/.test(await bars())) { // (a first one can come before, to try whether the tab's size stays)
+      await sw.evaluate('self.goOn = self.trace.release, 1');
+      await hold('debugger.sendCommand Page.captureScreenshot');
+      await sw.evaluate('self.goOn(), 1');
+      await held();
+    }
     await setPaused(true);
     await letGo();
     assert.equal((await running).code, 'paused');
+    const since = await bars();
+    if (scrollbars) assert.notEqual(since, before, `${back}: nothing to put back`);
     await setPaused(false);
     if (back === 'by the next call') await ok('find', { tab, selector: '#side' }, S(12));
     else if (back === 'with another picture') await ok('screenshot', { tab, full_page: true }, S(12));
-    else continue;
-    await until(async () => await bars() === before, `${back}: ${await bars()}, not ${before}`, 2000);
+    await until(async () => await bars() === before, `${back}: ${await bars()}, not ${before}`, 12_000);
   }
 });
 
@@ -1519,6 +1571,44 @@ test('a tab that waits for a page from a server that does not answer: that is sa
   assert.match(await fails('evaluate', { expression: '1' }, S(12), 'timeout'), /^Nothing was run: the tab is waiting for another page \("[^"]*\/never"\)/);
   assert.match(await ok('navigate', { url: `${base}/form` }, S(12)), /^Loaded .*\/form \(HTTP 200\)/);
   await ok('find', { selector: '#go' }, S(12));
+});
+
+test('navigate right after cctether has come to a tab whose page could not say which frame is its own', async () => {
+  const tab = await newTab('/form?busy');
+  for (const guess of [true, false]) {
+    for (const told of [true, false]) {
+      const what = `${guess ? 'the frame can be guessed' : 'nor can that be guessed'}, ${told ? 'the debugger tells of the page' : 'and the debugger tells nothing of the page'}`;
+      await setPaused(true);
+      await setPaused(false);
+      await sw.evaluate(`(() => {
+        const send = chrome.debugger.sendCommand;
+        chrome.debugger.sendCommand = function (target, method, ...a) {
+          return method === 'Page.getFrameTree' ? Promise.reject(new Error('{"code":-32000,"message":"not now"}')) : send.call(chrome.debugger, target, method, ...a);
+        };
+        self.sendAgain = () => { chrome.debugger.sendCommand = send; };
+        return 1;
+      })()`);
+      await call('console_messages', { tab }, S(12)); // attaches
+      await sw.evaluate(`(() => {
+        const s = self.cctether.existingSession(${tab});
+        if (s.mainFrameId) throw new Error('it is known');
+        if (!${guess}) s.likelyFrame = 'another';
+        const { handleEvent } = s;
+        if (!${told}) s.handleEvent = function (m, p) { if (!/^Page\\.(frameNavigated|domContentEventFired|loadEventFired)$/.test(m)) handleEvent.call(this, m, p); };
+        self.sendAgain();
+        return 1;
+      })()`);
+      const t0 = Date.now();
+      const r = await ok('navigate', { url: `${base}/form?${guess}-${told}`, timeout_ms: 12_000 }, S(12));
+      assert.match(r, guess && told ? /^Loaded \S+\/form\?true-true \(HTTP 200\): "Form"$/ : /^Loaded \S+\/form\?\S+( \(HTTP 200\))?: "Form"$/, what);
+      assert.ok(Date.now() - t0 < 4000, `${what}: ${Date.now() - t0} ms`);
+      // An answer without a page is still told apart.
+      await sw.evaluate(`Object.assign(self.cctether.existingSession(${tab}), { mainFrameId: null, likelyFrame: ${guess ? `self.cctether.existingSession(${tab}).mainFrameId` : "'another'"} }), 1`);
+      assert.match(await ok('navigate', { url: `${base}/nothing`, timeout_ms: 12_000 }, S(12)), /^No new page came/, what);
+      await sw.evaluate(`Object.assign(self.cctether.existingSession(${tab}), { mainFrameId: null }), 1`);
+      assert.match(await ok('navigate', { url: `${base}/form?${guess}-${told}#there`, timeout_ms: 12_000 }, S(12)), /^Went to \S+#there within the same page/, what);
+    }
+  }
 });
 
 test('reload_extension leaves an extension alone that the user has switched off', async () => {

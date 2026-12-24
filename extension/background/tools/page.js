@@ -168,7 +168,7 @@ export async function navigate(ctx, args) {
       refused = notLoaded(url, errorText, w.statusOf(loaderId));
       // Chrome's own page about it comes a moment later. It belongs to this call, not to the next one.
       if (!w.st.error) await s.waitFor((m, p) => m === 'Page.frameNavigated' && p.frame.loaderId === loaderId, 1000);
-    } else if (!loaderId) w.st.sameDoc = true; // only the #hash changed
+    } else if (!loaderId) w.within(); // only the #hash changed
   };
   command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => { answered = true; w.look(); });
   const failed = () => refused && answered;

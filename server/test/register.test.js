@@ -521,6 +521,20 @@ test('an entry that isn’t setup’s is shown without what may be a password, a
   const checked = await w.sb.check();
   assert.match(checked.out, /Claude Code can’t start cctether: …\/cctether\.js doesn’t exist/);
   assert.doesNotMatch(checked.out, /path-token/);
+  // Nor in one that would be setup's but for naming the default folder: setup leaves that out.
+  const { HOME } = process.env;
+  process.env.HOME = w.sb.root;
+  const dir = join(w.sb.root, '.config', 'cctether');
+  mkdirSync(dirname(dir));
+  symlinkSync(w.sb.dir, dir);
+  try {
+    w.set({ ...gone, env: { CCTETHER_HOME: dir } });
+    const byDefault = await w.sb.check({ dir });
+    assert.match(byDefault.out, /Claude Code can’t start cctether: …\/cctether\.js doesn’t exist/);
+    assert.doesNotMatch(byDefault.out, /path-token/);
+  } finally {
+    process.env.HOME = HOME;
+  }
   // The files of one that setup itself made are named.
   w.set({ ...gone, env: { ...w.own } });
   assert.match((await w.sb.check()).out, /Claude Code can’t start cctether: \/x\/path-token\/cctether\.js doesn’t exist/);
@@ -667,6 +681,18 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   broke('Environment=CCTETHER_HOME=/other/settings');
   writeFileSync(edited, `[Service]\nEnvironment=\nEnvironment=CCTETHER_HOME=${sb.dir}\n`);
   assert.match((await sb.check()).out, /background service starts/);
+});
+
+test('a unit of setup’s that names no folder any more is the one for the default settings, not for these', async (t) => {
+  const sb = await sandbox(t, { linger: true });
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  const unit = readFileSync(sb.unitPath, 'utf8').replace(/^Environment=.*\n/m, '').replace(CLI, '/gone/cctether.js');
+  writeFileSync(sb.unitPath, unit);
+  const before = sb.calls.filter((c) => / (start|restart) cctether$/.test(c)).length;
+  const r = await sb.setup({ yes: true, mode: 'ssh' });
+  assert.match(r.out, /cctether\.service/);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), unit, r.out);
+  assert.equal(sb.calls.filter((c) => / (start|restart) cctether$/.test(c)).length, before);
 });
 
 test('a service that uses other settings by a change of the user’s is left alone, and so is a unit that can’t be read', async (t) => {

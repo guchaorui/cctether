@@ -1331,14 +1331,15 @@ async function pickCustom(ctx, t, value) {
   const { tab, s, deadline } = ctx;
   let opened = false;
   if (!t.list && !t.expanded) {
-    const p = await bringIn(s, tab.id, 'point', { ref: t.ref, doc: t.doc });
+    const p = await bringIn(s, tab.id, 'openPoint', { ref: t.ref, doc: t.doc });
     if (p.covered && !p.own) throw new ToolError('no_element', `Did not open ${t.desc}: ${p.covered} is on top of it. Close what covers it first.`);
     const m = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
     if (m.dialog) return { content: [text(`Moved the mouse onto ${t.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
-    const now = await lastLook(ctx, 'pointNow', { ref: p.ref, doc: p.doc });
-    // (In the dropdown there can be a control that opens it: that one was there before.)
-    const came = now.covered && !now.own ? now.covered : now.to && now.to.id !== p.to?.id ? now.to.desc : null;
-    if (came) throw new ToolError('no_element', `Did not open ${t.desc}: ${came} came on top of it when the mouse went over it. Take a screenshot and check before trying again.`);
+    const now = await lastLook(ctx, 'openCheck', { ref: p.ref, doc: p.doc });
+    if (now.came) {
+      throw new ToolError('no_element', `Did not open ${t.desc}: ${now.came} came on top of it when the mouse went over it. `
+        + 'Take a screenshot; it can be opened by a click at a point that is free, and then select_option goes on.');
+    }
     const r = await s.input(deadline, clickEvents(now.x, now.y));
     if (r.dialog) return { content: [text(`Clicked ${t.desc} to open it. ${dialogNote(tab.id, r.dialog)}`)] };
     opened = true;

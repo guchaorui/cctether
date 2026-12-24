@@ -46,6 +46,8 @@ export function createPrinter(write, style) {
 
 /** The config folder cctether uses when nothing is set (what a service or Claude Code would get). */
 const defaultConfigDir = () => join(homedir(), '.config', 'cctether');
+/** What setup sets for cctether in Claude Code's entry: the settings in `dir`, unless they are the default ones. */
+const entryEnvOf = (dir) => (dir === defaultConfigDir() ? {} : { CCTETHER_HOME: dir });
 
 /**
  * @param {object} c
@@ -252,14 +254,14 @@ export async function runSetup(c) {
     // 5. Claude Code --------------------------------------------------------------------------
     out.step(5, t('step.claude'));
     const cmd = sys.mcpCommand(self);
-    const customHome = c.dir !== defaultConfigDir();
+    const entryEnv = entryEnvOf(c.dir);
     const shown = shellJoin(cmd);
-    const addLine = `claude mcp add -s user cctether${customHome ? ` -e ${shellJoin([`CCTETHER_HOME=${c.dir}`])}` : ''} -- ${shown}`;
+    const addLine = `claude mcp add -s user cctether${entryEnv.CCTETHER_HOME ? ` -e ${shellJoin([`CCTETHER_HOME=${c.dir}`])}` : ''} -- ${shown}`;
     if (opts.mcp === false) out.line(t('claude.skipped', { cmd: addLine }));
     else if (!sys.findOnPath('claude', env)) {
-      const json = JSON.stringify({ command: cmd[0], args: cmd.slice(1), ...(customHome ? { env: { CCTETHER_HOME: c.dir } } : {}) });
+      const json = JSON.stringify({ command: cmd[0], args: cmd.slice(1), ...(entryEnv.CCTETHER_HOME ? { env: entryEnv } : {}) });
       out.line(t('claude.missing', { cmd: addLine, json }));
-    } else if (!(await registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir: c.dir, customHome, yes: !!opts.yes }))) {
+    } else if (!(await registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir: c.dir, yes: !!opts.yes }))) {
       problems = true;
     } else {
       // Only once Claude Code has the tools: the note tells Claude to use them.
@@ -424,7 +426,7 @@ function readText(path) {
 }
 
 /** Did setup write this unit, and for these settings? Only then may it be replaced without asking. */
-const madeBySetup = (unit, dir) => unit.startsWith(sys.UNIT_HEADER) && resolve(sys.unitConfigDir(unit) ?? dir) === resolve(dir);
+const madeBySetup = (unit, dir, env) => unit.startsWith(sys.UNIT_HEADER) && sys.unitServes(unit, dir, env);
 
 /**
  * Write and start the systemd user service. Returns { ok, managed }: managed means systemd now runs
@@ -460,9 +462,9 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
   // One without the sandbox was made below, where the system doesn't allow it. A service that runs
   // isn't stopped to try that again; it is tried when it has to start anyway, after an update.
   const changed = existing !== content && !(runs && existing === sys.renderUnit({ ...unitArgs, sandbox: false }));
-  if (existing !== null && changed && !madeBySetup(existing, c.dir)) {
-    const other = sys.unitConfigDir(existing);
-    const question = existing.startsWith(sys.UNIT_HEADER) && other && !other.includes('\0') // (then it can't be told which)
+  if (existing !== null && changed && !madeBySetup(existing, c.dir, env)) {
+    const other = sys.unitDir(existing, env);
+    const question = existing.startsWith(sys.UNIT_HEADER) && !other.includes('\0') // (then it can't be told which)
       ? t('service.otherDir', { path: unitPath, dir: other, current: c.dir }) : t('service.overwrite', { path: unitPath });
     if (!(await yn(question, false))) {
       out.line(t('service.kept', { path: unitPath }));
@@ -507,9 +509,9 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
 }
 
 /** Add cctether to Claude Code. Returns false if it doesn't have a working one afterwards. */
-async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, customHome, yes }) {
-  const wantEnv = customHome ? { CCTETHER_HOME: dir } : {};
-  const addArgs = ['mcp', 'add', '-s', 'user', 'cctether', ...(customHome ? ['-e', `CCTETHER_HOME=${dir}`] : []), '--', ...cmd];
+async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, yes }) {
+  const wantEnv = entryEnvOf(dir);
+  const addArgs = ['mcp', 'add', '-s', 'user', 'cctether', ...Object.entries(wantEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`]), '--', ...cmd];
   const failed = (r) => {
     out.line(t('claude.failed', { detail: firstLine(r) }));
     return false;
@@ -753,7 +755,7 @@ async function step4MayHelp({ P, env, runFn, opts }) {
   let unit;
   let elsewhere;
   try { [unit, elsewhere] = [readText(sys.unitFile(env)), sys.editElsewhere(P.dir, env)]; } catch { return false; }
-  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir)) || elsewhere) return false;
+  if (opts.service === false || unit === null || (opts.yes && !madeBySetup(unit, P.dir, env)) || elsewhere) return false;
   if (!sys.serviceActive(runFn)) return false;
   return !sys.readUnit(P.dir, env) || !(await adminRequest(P.socket, { cmd: 'status' }))?.ok;
 }
@@ -801,7 +803,7 @@ function claudeTrouble(t, { dir, env, cliPath, version, how }) {
   if (!reg || resolve(String(reg.env.CCTETHER_HOME || configDir({ ...env, CCTETHER_HOME: '' }))) !== resolve(dir)) return null;
   const r = sys.checkCommand([reg.command ?? null, ...reg.args], { cliPath, version, env });
   if (!r) return null;
-  const own = sys.setupsOwn(reg.raw, reg.env.CCTETHER_HOME ? { CCTETHER_HOME: reg.env.CCTETHER_HOME } : {});
+  const own = sys.setupsOwn(reg.raw, entryEnvOf(dir));
   const path = shownFile(r.gone ?? r.other, reg, own, !!env.CLAUDECODE);
   return {
     text: r.gone ? t('check.claude.gone', { path, how }) : t('check.claude.other', { path, other: r.version, version, how }),

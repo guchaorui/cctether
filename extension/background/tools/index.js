@@ -376,12 +376,16 @@ async function runPageTool(def, args, ctx) {
       }
     }
   } catch (err) {
-    summary = await tabSummary(tab.id);
-    // An error can hold something of the page, too: then only how far the call got is told (account).
-    if (s && !err?.detached && !err?.crashed && await gone(s, summary)) {
-      err = Object.assign(detachedError(tab.id, s.endReason), { account: err?.account });
+    const why = async (error) => {
+      summary = await tabSummary(tab.id);
+      return explained(error, { def, args, tab: summary, s, paused, since, began });
+    };
+    let e = await why(err);
+    // An error can hold something of the page, too: once that has been taken away, only how far the call
+    // got is told (account). The last thing to wait for. (The tool may have noticed itself, and said so.)
+    if (s && !err?.detached && !['paused', 'not_shared'].includes(err?.code) && await gone(s, summary)) {
+      e = await why(Object.assign(detachedError(tab.id, s.endReason), { account: err?.account }));
     }
-    let e = await explained(err, { def, args, tab: summary, s, paused, since, began });
     if (lost) e = withNote(e, lostNote(lost));
     if (e && typeof e === 'object') e.tab ??= summary;
     throw e;
