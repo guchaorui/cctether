@@ -345,8 +345,9 @@ export async function loadState() {
   const pairing = local[KEYS.pairing] ?? null;
   const status = { ...DEFAULT_STATUS, ...session[KEYS.status] };
   // The service worker of a paired browser connects as soon as it runs. Until it has said so (the
-  // browser has just started, the code was saved this moment) there is no status, or an old one.
-  if (pairing && status.conn === 'unpaired') status.conn = 'connecting';
+  // browser has just started, the code was saved this moment) there is no status, or one from
+  // before the pairing. (One from after it: the pairing is about to be removed.)
+  if (pairing && status.conn === 'unpaired' && !(status.since > pairing.pairedAt)) status.conn = 'connecting';
   return {
     settings: { ...DEFAULT_SETTINGS, ...local[KEYS.settings] },
     pairing,

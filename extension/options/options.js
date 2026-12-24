@@ -25,8 +25,8 @@ const els = {
 let state = null;
 let changing = false;     // showing the pairing form while already paired
 let pairing = false;      // a 'pair' request is in flight
-let check = null;         // result of parsePairingCode for the current input, or a reply error
-let flash = null;         // text shown after pairing, once the connection is up
+let check = null;         // result of parsePairingCode for the current input; failed: the worker didn't take it
+let flash = null;         // the server just paired with: said once the connection is up
 let copied = false;
 let busyAction = null;
 
@@ -51,10 +51,12 @@ async function main() {
   els.lang.addEventListener('keydown', onLangKey);
   els.dialog.addEventListener('close', async () => {
     if (els.dialog.returnValue === 'unpair') {
-      await send(MSG.unpair);
+      // Before the message: the form is there as soon as the pairing is gone, and what is pasted
+      // into it from then on must stay.
       changing = false;
       flash = null;
       resetForm();
+      await send(MSG.unpair);
     }
   });
 
@@ -115,7 +117,9 @@ function renderStatus(t) {
 
   return h('div', { class: `conn tone-${view.tone}`, 'data-kind': view.kind },
     // Pairing only saves the code. Whether the server takes it is known once it is connected.
-    flash && view.kind === 'connected' && h('p', { class: 'msg tone-ok flash' }, icon('check', { size: 15 }), h('span', {}, rich(flash))),
+    // (By then another settings page may have paired with another one.)
+    flash && view.kind === 'connected' && flash === displayServer(state.pairing.url)
+      && h('p', { class: 'msg tone-ok flash' }, icon('check', { size: 15 }), h('span', {}, rich(t('opt.pair.done', { server: flash })))),
     h('div', { class: 'conn-head' },
       stateBadge(view),
       h('div', { class: 'conn-text' },
@@ -154,10 +158,16 @@ function renderDetails(t, lang) {
 
 function renderValidation(t) {
   const v = els.validation;
-  if (!check) { v.hidden = true; setChildren(v); els.submit.disabled = true; return; }
+  if (!check) {
+    v.hidden = true;
+    setChildren(v);
+    els.submit.disabled = true;
+    els.code.removeAttribute('aria-invalid');
+    return;
+  }
   v.hidden = false;
   let tone, ico, text;
-  if (check.ok) { tone = 'ok'; ico = 'check'; text = t('opt.pair.valid', { server: displayServer(check.url) }); }
+  if (check.ok && !check.failed) { tone = 'ok'; ico = 'check'; text = t('opt.pair.valid', { server: displayServer(check.url) }); }
   else if (check.error === 'invalid_code' || check.error === 'insecure_url') { tone = 'danger'; ico = 'alert'; text = t(`opt.pair.${check.error}`); }
   else { tone = 'danger'; ico = 'alert'; text = t('opt.pair.failed'); }
   v.className = `validation msg tone-${tone}`;
@@ -183,25 +193,24 @@ async function onSubmit(e) {
   e.preventDefault();
   if (!check?.ok || pairing) return;
   pairing = true;
+  check = { ok: true, url: check.url };
   renderValidation(languageFor(state.settings).t);
   const reply = await send(MSG.pair, { code: els.code.value.trim() });
   pairing = false;
   if (reply.ok) {
-    const server = reply.server ?? check.url;
     resetForm();
     changing = false;
-    flash = languageFor(state.settings).t('opt.pair.done', { server: displayServer(server) });
+    flash = reply.server;
     state = await loadState();
     render();
   } else {
-    check = { ok: false, error: reply.error };
+    check = ['invalid_code', 'insecure_url'].includes(reply.error) ? { ok: false, error: reply.error } : { ...check, failed: true };
     renderValidation(languageFor(state.settings).t);
   }
 }
 
 function resetForm() {
   els.code.value = '';
-  els.code.removeAttribute('aria-invalid');
   check = null;
 }
 

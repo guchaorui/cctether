@@ -347,7 +347,121 @@ test('"Paired with" is shown once the connection is up, not above an error', asy
   await page.evaluate(`chrome.runtime.sendMessage({ type: 'unpair' })`); // no more tries to connect
 });
 
+/** Type into the code box (in place of what is there). */
+const enter = (code) => page.evaluate(`{ const c = document.getElementById('code'); c.value = ${js(code)}; c.dispatchEvent(new Event('input')); }`);
+
+test('"Paired with" names the server in full, in the language of the page, and only while it is that one', async () => {
+  // (The name of a computer with a port reads like an address of its own: "localhost:" as in "https:".)
+  await setState({ pairing: null, status: { ...CONNECTED, conn: 'unpaired', server: null } });
+  await open(OPTIONS);
+  await enter(encodePairingCode('ws://localhost:9/cctether', KEY));
+  await page.evaluate(`document.getElementById('pair-submit').click()`);
+  const line = `document.querySelector('.flash')?.innerText ?? null`;
+  await until(() => page.evaluate(`document.querySelector('.conn-title')?.textContent === 'Can’t reach the server'`), 'the error');
+  await write({ status: { ...CONNECTED, server: 'localhost:9' } });
+  assert.equal(await until(() => page.evaluate(line), 'the line'), 'Paired with localhost:9.');
+  await page.evaluate(`document.querySelector('[data-lang="zh"]').click()`);
+  await until(() => page.evaluate(`document.documentElement.lang === 'zh-CN'`), 'the page in Chinese');
+  assert.equal(await page.evaluate(line), '已和 localhost:9 配对。');
+  // Another settings page has paired with another server.
+  await setState({ pairing: { ...PAIRING, url: 'wss://other.example.com/cctether' }, status: { ...CONNECTED, server: 'other.example.com' } });
+  await until(() => page.evaluate(`document.querySelector('.conn-server')?.textContent === 'other.example.com'`), 'the other server');
+  assert.equal(await page.evaluate(line), null);
+  await page.evaluate(`chrome.runtime.sendMessage({ type: 'unpair' })`);
+});
+
+test('the code box is red only with a wrong code in it, and a code that was not taken can be sent again', async () => {
+  await setState({ pairing: null, status: { ...CONNECTED, conn: 'unpaired', server: null } });
+  await open(OPTIONS);
+  const box = () => page.evaluate(`[document.getElementById('code').matches('[aria-invalid="true"]'), document.getElementById('validation').innerText, document.getElementById('pair-submit').disabled]`);
+  await enter('nonsense');
+  assert.deepEqual((await box()).map(Boolean), [true, true, true]);
+  await enter('');
+  assert.deepEqual(await box(), [false, '', true]);
+
+  await enter(encodePairingCode(NOBODY, KEY));
+  await page.evaluate(`self.realSend = chrome.runtime.sendMessage, chrome.runtime.sendMessage = () => Promise.reject(new Error('gone')), document.getElementById('pair-submit').click()`);
+  await until(async () => (await box())[1].startsWith('Pairing didn’t work'), 'the message');
+  assert.deepEqual(await box(), [false, 'Pairing didn’t work. Please try again.', false]);
+  await page.evaluate(`chrome.runtime.sendMessage = realSend, document.getElementById('pair-submit').click()`);
+  await until(() => page.evaluate(`document.getElementById('pair-form').hidden`), 'the pairing');
+  await page.evaluate(`chrome.runtime.sendMessage({ type: 'unpair' })`);
+});
+
+test('unpairing goes straight to the form, and what is pasted there at once stays', async () => {
+  await setState();
+  await open(OPTIONS);
+  await page.evaluate(`{
+    self.titles = [];
+    new MutationObserver(() => titles.push(document.querySelector('.conn-title')?.textContent)).observe(document.body, { childList: true, subtree: true, characterData: true });
+    document.querySelector('.details-actions .btn-danger').click();
+  }`);
+  // Slow storage, and a tab that is slow to be let go of.
+  await sw.evaluate(`{ const area = chrome.storage.local; self.realRemove = area.remove;
+    const wait = () => new Promise((r) => { setTimeout(r, 300); });
+    area.remove = async (k) => { await wait(); await realRemove.call(area, k); await wait(); }; }`);
+  try {
+    await page.evaluate(`document.querySelector('#unpair-dialog [value="unpair"]').click()`);
+    await until(() => page.evaluate(`!document.getElementById('pair-form').hidden`), 'the form');
+    await enter(encodePairingCode(NOBODY, KEY));
+    await sleep(600);
+  } finally {
+    await sw.evaluate('chrome.storage.local.remove = realRemove, true');
+  }
+  assert.equal(await page.evaluate(`document.getElementById('code').value`), encodePairingCode(NOBODY, KEY));
+  assert.ok(!(await page.evaluate('titles')).includes('Connecting…'), 'it says that it is connecting');
+});
+
 // ---- the current tab ---------------------------------------------------------------------------
+
+test('the popup follows its tab: a page that is still loading, and the next one', async () => {
+  await setState();
+  let finish;
+  const slow = new Promise((r) => { finish = r; });
+  const pages = http.createServer(async (req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url === '/slow') { res.write('<!doctype html>'); await slow; }
+    res.end(`<title>${req.url === '/slow' ? 'Loaded at last' : 'The next page'}</title>`);
+  });
+  await new Promise((r) => { pages.listen(0, '127.0.0.1', r); });
+  try {
+    const base = `http://127.0.0.1:${pages.address().port}`;
+    const tab = await openTab(browser);
+    const id = await sw.evaluate(`chrome.tabs.query({}).then((t) => Math.max(...t.map((x) => x.id)))`);
+    const loading = tab.session.send('Page.navigate', { url: `${base}/slow` });
+    await until(() => sw.evaluate(`chrome.tabs.get(${id}).then((t) => (t.pendingUrl || t.url).includes('/slow'))`), 'the tab to load');
+    await open(POPUP, { tab: id });
+    const title = () => page.evaluate(`document.querySelector('.tab-title').textContent`);
+    assert.notEqual(await title(), 'Loaded at last');
+    finish();
+    await loading;
+    await until(async () => await title() === 'Loaded at last', 'its title');
+    await tab.goto(`${base}/next`);
+    await until(async () => await title() === 'The next page', 'the title of the next page');
+    await tab.close();
+  } finally {
+    finish();
+    pages.closeAllConnections();
+    pages.close();
+  }
+});
+
+test('the popup shows Pause also while the service worker takes its time to answer', async () => {
+  await setState();
+  await sw.evaluate(`{ self.realGet = chrome.tabs.get;
+    chrome.tabs.get = async (id) => { await new Promise((r) => { setTimeout(r, 2500); }); return realGet.call(chrome.tabs, id); }; }`);
+  try {
+    const t0 = Date.now();
+    await open(POPUP);
+    assert.ok(Date.now() - t0 < 2300, `after ${Date.now() - t0} ms`);
+    assert.equal(await page.evaluate(`!!document.querySelector(${js(PAUSE[POPUP])})`), true);
+    const share = `document.querySelector('.tab-card .btn')`;
+    assert.equal(await page.evaluate(`${share}.disabled`), true); // whether it is shared isn't known yet
+    await until(() => page.evaluate(`!${share}.disabled`), 'the answer');
+  } finally {
+    await sw.evaluate('chrome.tabs.get = realGet, true');
+  }
+});
 
 test('a double-click on Share shares the tab, and one on Stop sharing stops it', async () => {
   // Paired for real: sharing makes the worker write its own status.
@@ -386,6 +500,7 @@ test('on a local file the popup names the switch, on other closed pages it does 
     await open(POPUP, { tab: await tabOf('file:') });
     assert.match(await say(), /open chrome:\/\/extensions, click “Details” under cctether and turn on “Allow access to file URLs”/);
     assert.equal(await page.evaluate(`document.querySelector('.tab-card .btn').disabled`), true);
+    assert.match(await page.evaluate(`document.querySelector('.tab-host').textContent`), /[/\\]report\.html$/); // where it is, in place of a site
     await open(POPUP, { tab: await tabOf('chrome://version') });
     assert.equal(await say(), 'Chrome doesn’t let extensions use this kind of page.');
   } finally {
@@ -503,7 +618,7 @@ test('before the service worker has run, a paired user never reads "Not set up y
     await setState();
     await sw.evaluate('chrome.storage.session.clear()');
   };
-  const counted = { ...CONNECTED, conn: 'unpaired', server: null }; // it counts the shared tabs before it connects
+  const counted = { ...CONNECTED, conn: 'unpaired', server: null, since: null }; // it counts the shared tabs before it connects
   try {
     // The popup's question about the tab is what starts the worker, and only then is there a status.
     await sw.evaluate(`{ const { tabs, storage } = chrome; self.realGet = tabs.get;
