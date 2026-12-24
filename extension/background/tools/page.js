@@ -397,18 +397,35 @@ export async function shotPoint(s, tabId, id, x, y) {
   const py = shot.y0 + y * shot.ry;
   let sx = m.scrollX;
   let sy = m.scrollY;
+  const scrollTo = async (part) => {
+    const r = await s.lib('scrollPageTo', [{ x: px, y: py, part }]);
+    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', `Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
+    sx = r.scrollX;
+    sy = r.scrollY;
+    note = ` (scrolled the page to y=${Math.round(sy)} first)`;
+  };
   const inside = () => px - sx >= 0 && py - sy >= 0 && px - sx < m.vw && py - sy < m.vh;
   let note = '';
   if (!inside() && shot.kind !== 'page') {
     throw new ToolError('bad_args', `That point of screenshot ${id} is outside the viewport now. Scroll it into view and take a new screenshot, or use a full-page screenshot.`);
   }
   if (!inside()) {
-    const r = await s.lib('scrollPageTo', [{ x: px, y: py }]);
-    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', `Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
-    sx = r.scrollX;
-    sy = r.scrollY;
+    await scrollTo();
     if (!inside()) throw new ToolError('bad_args', `Could not scroll page point (${Math.round(px)}, ${Math.round(py)}) of screenshot ${id} into the viewport.`);
-    note = ` (scrolled the page to y=${Math.round(sy)} first)`;
+  }
+  // A picture of the whole page shows fixed and sticky elements where they were in the window at
+  // that moment. With the page scrolled since, something else is there now, or they cover something else.
+  if (shot.kind === 'page' && (Math.abs(sx - shot.scrollX) > 1 || Math.abs(sy - shot.scrollY) > 1)) {
+    const look = () => s.lib('shotBars', [{ key: shot.key, px, py, x: px - sx, y: py - sy }]);
+    let b = await look();
+    for (const part of [0.5, 0.25, 0.75]) {
+      if (!b.over) break;
+      await scrollTo(part);
+      b = await look();
+    }
+    const again = 'Take a new screenshot and use its number.';
+    if (b.was) throw new ToolError('stale_screenshot', `Not done: that point of screenshot ${id} is on ${b.was}. ${again}`);
+    if (b.over) throw new ToolError('stale_screenshot', `Not done: ${b.over}, which does not scroll with the page, now covers what screenshot ${id} shows at that point. ${again}`);
   }
   // What is at the point itself: the frames there and the areas that scroll there must be as
   // the screenshot showed them (SPEC §5.2).
@@ -432,33 +449,154 @@ async function isHiddenTab(tabId) {
   }
 }
 
+/** The tab's size as the browser has it, in px at 100 % zoom (what Chrome takes sizes in too), or null. */
+async function tabSize(tabId) {
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  return t?.width > 0 && t.height > 0 ? { width: t.width, height: t.height } : null;
+}
+
+/** How long after the page has gone its picture may still come. */
+const PICTURE_LOST_MS = 1000;
+/** How long after the end of its call a picture may still keep others waiting (longer while a dialog is open). */
+const PICTURE_STUCK_MS = 30000;
+
+/**
+ * Page.captureScreenshot. While Chrome takes a picture of a part of the page, the tab has another
+ * size, and afterwards it gets the size back that it had at the start. Whatever else changes the
+ * size in between leaves the user's tab at a wrong one: a second picture, another viewport, the
+ * window being resized, the debugger letting go. So a tab has one at a time, with no change of the
+ * viewport meanwhile (the lane 'shot', debugger.js), until Chrome has answered, which can be long
+ * after the call has ended (a dialog, a time limit): pictureRest. If the size was changed all the
+ * same, or the answer went away with the page, the tab is put right after it.
+ */
+function takePicture(ctx, params, timeoutMs) {
+  const { s, tab, docGen, room } = ctx;
+  const tabId = tab.id;
+  // For a picture of more than the window Chrome takes the scrollbars away. That would lay the page
+  // out anew (wider, so things are elsewhere), and it doesn't put them back by itself: hold the page
+  // at the size it has beside them, until the picture is over (room, see pageShot; not with an override).
+  const hold = params.captureBeyondViewport ? room : null;
+  const navigated = () => {
+    throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
+  };
+  let off;
+  const lost = new Promise((resolve) => {
+    off = s.on((m, p) => { if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS, true); });
+  });
+  // The user (or capture) goes to the tab in the middle of it: that gives it its own size back too soon.
+  let shown = false;
+  const noteShown = (info) => { shown ||= info.tabId === tabId; };
+  chrome.tabs.onActivated.addListener(noteShown);
+  let size = null;
+  const answer = (async () => {
+    // One that fitTab has given up waiting for can still be under way.
+    const end = Date.now() + timeoutMs;
+    if (s.picture) await Promise.race([s.picture, s.sleep(timeoutMs)]);
+    size = await tabSize(tabId);
+    const zoom = hold && await pageZoom(tabId);
+    if (s.dialog) throw dialogError(tabId, s.dialog);
+    if (Date.now() >= end) throw new ToolError('timeout', 'Not done: Chrome was still busy with an earlier picture of the tab. Try again.');
+    if (hold) sendViewport(s, hold, zoom).catch(() => {});
+    const r = await s.send('Page.captureScreenshot', params, { timeoutMs: end - Date.now() });
+    // Of which page it is can't be told then, nor whether that one had drawn anything yet.
+    if (s.docGen !== docGen) navigated();
+    return r;
+  })();
+  s.pictureRest = (async () => {
+    const stuck = async () => {
+      do await sleep(PICTURE_STUCK_MS); while (s.dialog);
+      return true;
+    };
+    const gone = await Promise.race([answer.catch(() => {}).then(() => s.picture && Promise.race([s.picture, stuck()])), lost]);
+    off();
+    const now = await tabSize(tabId);
+    chrome.tabs.onActivated.removeListener(noteShown);
+    if (s.closed) return;
+    if (gone) s.picture = null;
+    const resized = size && now && (now.width !== size.width || now.height !== size.height);
+    ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
+    if (gone || resized) await fitTab(s, tabId);
+    else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
+  })().catch(() => {});
+  return Promise.race([answer, lost.then(navigated)]);
+}
+
+/**
+ * Give the tab the size it should have, wherever Chrome has it now. With a viewport override, that
+ * is set again. Without one there is no command for it, but a picture does it: it puts back the size
+ * it found, so one is taken while the tab is held at the right size by an override, which ends in the
+ * middle of it. The page sees no more than one px less for a moment.
+ */
+async function fitTab(s, tabId) {
+  s.unsettled = false;
+  const zoom = await pageZoom(tabId);
+  if (s.viewport) return sendViewport(s, s.viewport, zoom);
+  let size = await tabSize(tabId);
+  for (let i = 0; size && i < 5; i++) {
+    await Promise.allSettled([
+      s.send('Emulation.setDeviceMetricsOverride', { ...size, deviceScaleFactor: 0, mobile: false }),
+      s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: size.width, height: size.height - 1, scale: 1 } }, { timeoutMs: 3000 }),
+      s.send('Emulation.clearDeviceMetricsOverride'),
+    ]);
+    await s.send('Emulation.clearDeviceMetricsOverride');
+    const now = await tabSize(tabId);
+    if (now?.width === size.width && now.height === size.height) return;
+    size = now; // changed again meanwhile (the user is resizing the window)
+  }
+}
+
+/** How long to wait for a picture, and after which time to bring a tab in the background to the front for it. */
+const PICTURE_MS = 23000;
+const FRONT_MS = 8000;
+
 async function capture(ctx, params, hidden) {
-  const { s, tab } = ctx;
+  const { s, tab, deadline = Infinity } = ctx;
   // A hidden (background) tab only paints a fresh frame when something asks for frames; without
   // this a capture after the page changed can stall for seconds. A tiny screencast keeps it
   // painting while we capture, without bringing the tab to the front.
   s.capturing++; // tells a resize_viewport reset not to stop the screencast under us
-  if (hidden) {
-    const frame = s.waitFor((m) => m === 'Page.screencastFrame', 1000);
-    await startScreencast(s);
-    await frame;
-  }
+  let timer;
+  let inFront = false;
   try {
-    return await s.guardDialog(s.send('Page.captureScreenshot', params, { timeoutMs: 8000 }));
+    if (hidden) {
+      const frame = s.waitFor((m) => m === 'Page.screencastFrame', 1000);
+      await startScreencast(s);
+      await frame;
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) throw new ToolError('timeout', 'Not done: the time for this call ran out before the screenshot was finished. Try again.');
+    const picture = s.guardDialog(takePicture(ctx, params, Math.min(PICTURE_MS, left)));
+    const slow = await Promise.race([picture.then(() => false, () => false), new Promise((r) => { timer = setTimeout(r, FRONT_MS, true); })]);
+    // Still nothing: bring the tab to the front, and go on waiting. (Not ask again: see takePicture.)
+    if (slow && !(await stillAllowed(ctx, tab.id)).active) {
+      inFront = true;
+      ctx.broughtToFront = true;
+      await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    }
+    const r = await picture;
+    await s.pictureRest;
+    // Then it isn't a picture of what was asked for: Chrome fills it with copies of what is in the window.
+    if (ctx.disturbed) {
+      const e = new ToolError('busy', 'The tab was resized, or brought to the front, each time its picture was being taken, so there is no good one. Take the screenshot again.');
+      e.disturbed = ctx.disturbed;
+      throw e;
+    }
+    return r;
   } catch (e) {
-    if (!(e instanceof ToolError) || e.code !== 'timeout') throw e;
-    // Still nothing: bring the tab to the front and try once more.
-    await stillAllowed(ctx, tab.id);
-    await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-    await sleep(300);
-    return s.guardDialog(s.send('Page.captureScreenshot', params, { timeoutMs: 15000 }));
+    if (inFront && e.noAnswer) e.message += ' The tab was brought to the front for it.';
+    throw e;
   } finally {
-    s.capturing--;
-    stopScreencastIfUnused(s);
+    clearTimeout(timer);
+    s.pictureRest.then(() => {
+      s.capturing--;
+      stopScreencastIfUnused(s);
+    });
   }
 }
 
-const SCREENCAST = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1 };
+// Small, but not tiny: Chrome gives no frame at all if one side of it would come out less than 1 px,
+// and a tab has the shape of the picture while one is taken (a table row is very flat).
+const SCREENCAST = { format: 'jpeg', quality: 1, maxWidth: 400, maxHeight: 400, everyNthFrame: 1 };
 
 // A tab has one screencast, shared by everything that needs a background tab to keep painting
 // (captures, whilePainting, the stitched capture). The last user to finish stops it.
@@ -472,6 +610,15 @@ function stopScreencastIfUnused(s) {
   s.screencast = false;
   s.send('Page.stopScreencast', {}, { timeoutMs: 3000 }).catch(() => {});
 }
+
+/**
+ * Chrome wants the area of a picture in px at 100 % zoom; CSS px are bigger or smaller when the user
+ * has zoomed the page.
+ */
+const unzoomed = (c, zoom) => ({ x: c.x * zoom, y: c.y * zoom, width: c.width * zoom, height: c.height * zoom });
+
+/** Said if a picture came only once the tab was in front (capture). */
+const frontNote = (ctx) => (ctx.broughtToFront ? ' Chrome drew nothing for the tab in the background, so cctether brought it to the front.' : '');
 
 /** Three decimals: at 2000 → 1568 px, 1.28 instead of 1.2755 would be 7 px off at the far edge. */
 const round3 = (n) => Math.round(n * 1000) / 1000;
@@ -489,28 +636,78 @@ function scaleNote(cssPerPx, smaller) {
   return `rendered at ${z}× for detail${z < ELEMENT_MAX_SCALE - 0.01 ? ` (not ${ELEMENT_MAX_SCALE}×, ${why})` : ''}: 1 image px = ${r} CSS px.`;
 }
 
+/** How to get the rest of an element that the box it scrolls in cuts off (page-scripts.js cutByBox). */
+function boxNote(b) {
+  const start = `it is cut off by [${b.ref}] ${b.desc}, the box it scrolls in.`;
+  if (!b.y || b.frame) return `${start} Scroll that with scroll (ref: ${b.ref}, direction "${b.y ? 'down' : 'right'}") and take more screenshots.`;
+  return `${start} To capture all that scrolls in there, call screenshot with ref: ${b.ref} and full_page: true${b.x ? ' (as wide as the box is)' : ''}.`;
+}
+
+/**
+ * Chrome's bar ("... started debugging this browser") slides in when cctether attaches, and takes room
+ * from the page step by step. Wait until the tab keeps its size: a picture during that is no good
+ * (capture), and the points of one from before it can't be used.
+ */
+async function barIsIn(s, tabId) {
+  const end = s.attachedAt + 1000;
+  let was = null;
+  let since = Date.now();
+  while (Date.now() < Math.min(end, since + 100) && !s.closed) {
+    const now = await tabSize(tabId);
+    if (now?.width !== was?.width || now?.height !== was?.height) since = Date.now();
+    was = now;
+    await sleep(20);
+  }
+}
+
+/** How often to take a picture again that something has disturbed (capture). */
+const RETAKES = 2;
+
 export async function screenshot(ctx, args) {
   const { tab, s } = ctx;
-  if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot(ctx, args);
+  if (s.unsettled) await whilePainting(s, tab.id, () => fitTab(s, tab.id));
+  const shoot = args.full_page && (args.ref != null || args.selector != null) ? scrollerShot : pageShot;
+  for (let i = 0; ; i++) {
+    await barIsIn(s, tab.id);
+    try {
+      return await shoot(ctx, args);
+    } catch (e) {
+      if (!e.disturbed || i === RETAKES) throw e;
+    }
+  }
+}
+
+async function pageShot(ctx, args) {
+  const { tab, s } = ctx;
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
+  const element = args.ref != null || args.selector != null;
   let clip;
   let mode;
   let beyond = false;
   let cut = '';
   let m;
-  if (args.ref != null || args.selector != null) {
+  const measure = async () => {
+    // For takePicture: the page this is about, and the room its scrollbars leave it. (A size set with
+    // resize_viewport is often right at a breakpoint, and that can be one in a script: it stays.)
+    const room = !s.viewport && (element || !!args.full_page);
+    m = await s.lib('metrics', [{ shot: true, page: !element && !!args.full_page, room }]);
+    ctx.docGen = s.docGen;
+    ctx.room = m.room;
+  };
+  if (element) {
     const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     const x = Math.max(0, r.x + m.scrollX);
     const y = Math.max(0, r.y + m.scrollY);
     clip = { x, y, width: Math.min(r.width, m.docW - x), height: Math.min(r.height, m.docH - y) };
     beyond = r.x < 0 || r.y < 0 || r.x + r.width > r.vw || r.y + r.height > r.vh;
     if (clip.height > FULL_PAGE_MAX_HEIGHT) { clip.height = FULL_PAGE_MAX_HEIGHT; cut = ` Cut at ${FULL_PAGE_MAX_HEIGHT} CSS px tall.`; }
     if (r.cut) cut += ' Only the part that can be seen through its frame (iframe) is in the image.';
+    if (r.box) cut += ` Not all of it is in the image: ${boxNote(r.box)}`;
     mode = `element ${r.desc}`;
   } else if (args.full_page) {
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     const lm = await s.guardDialog(s.send('Page.getLayoutMetrics'));
     const W = Math.ceil(lm.cssContentSize?.width ?? m.docW);
     const H = Math.ceil(lm.cssContentSize?.height ?? m.docH);
@@ -519,25 +716,30 @@ export async function screenshot(ctx, args) {
     beyond = true;
     mode = 'full page';
   } else {
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     clip = { x: m.scrollX, y: m.scrollY, width: m.vw, height: m.vh };
     mode = 'viewport';
   }
   if (!(clip.width >= 1 && clip.height >= 1)) {
     throw new ToolError('no_element', 'There is nothing to capture (zero-size area).');
   }
-  const element = mode !== 'viewport' && mode !== 'full page';
   const fit = fitScale(clip.width, clip.height, element ? ELEMENT_MAX_SCALE : 1);
   const params = {
     format,
-    clip: { ...clip, scale: fit / (m.dpr || 1) },
+    clip: { ...unzoomed(clip, await pageZoom(tab.id)), scale: fit / (m.dpr || 1) },
     captureBeyondViewport: beyond,
     fromSurface: true,
   };
   if (format === 'jpeg') params.quality = quality;
-  const hidden = await isHiddenTab(tab.id);
+  // (On a Mac, a tab whose window is covered by others counts as hidden for Chrome too.)
+  const hidden = m.hidden || await isHiddenTab(tab.id);
   const want = { width: Math.round(clip.width * fit), height: Math.round(clip.height * fit) };
   let r = await capture(ctx, params, hidden);
+  // Without room (see measure) the scrollbars are gone now, and the page is wider than it was measured.
+  if (beyond && !ctx.room && !ctx.wider && (await s.lib('metrics')).cw > m.cw) {
+    ctx.wider = true;
+    return pageShot(ctx, args);
+  }
   let size = imageSize(r.data) ?? want;
   // Measured on the longer side: on a side a few px long, a wrong scale is hardly a difference.
   const L = want.width >= want.height ? 'width' : 'height';
@@ -602,6 +804,7 @@ export async function screenshot(ctx, args) {
   // time may or may not have happened yet.
   if (s.viewport) desc += ` Viewport: ${m.vw}×${m.vh} CSS px (resize_viewport override).`;
   if (s.colorScheme) desc += ` Color scheme: ${s.colorScheme} (set_color_scheme override).`;
+  desc += frontNote(ctx);
   return {
     content: [
       { type: 'image', data: r.data, mimeType: `image/${format}` },
@@ -638,7 +841,9 @@ async function scrollerShot(ctx, args) {
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
   const info = await s.lib('scrollerInfo', [{ ref: args.ref, selector: args.selector }]);
+  ctx.docGen = s.docGen;
   const dpr = (await s.lib('metrics')).dpr || 1;
+  const zoom = await pageZoom(tab.id);
   // Keep the tab painting for the whole run (one screencast, frames acknowledged), so that each
   // capture shows the new scroll position, also in a background tab.
   s.capturing++;
@@ -702,8 +907,14 @@ async function scrollerShot(ctx, args) {
       if (to > from) {
         const clip = { x: st.scrollX + box.left, y: st.scrollY + box.top + (from - t), width: box.width, height: to - from };
         const shoot = async () => {
-          const part = await capture(ctx, { format: 'png', clip: { ...clip, scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
-          return createImageBitmap(b64ToBlob(part.data, 'image/png'));
+          for (let i = 0; ; i++) {
+            try {
+              const part = await capture(ctx, { format: 'png', clip: { ...unzoomed(clip, zoom), scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
+              return createImageBitmap(b64ToBlob(part.data, 'image/png'));
+            } catch (e) {
+              if (e.disturbed !== 'shown' || i === RETAKES) throw e; // (with another size, things are elsewhere: from the start)
+            }
+          }
         };
         let bmp = await shoot();
         const byW = clip.width >= clip.height;
@@ -755,7 +966,7 @@ async function scrollerShot(ctx, args) {
       desc += ' Something outside it lay over part of it (e.g. a banner or popup; listed below): rows it hid across much of the width were taken from other scroll positions where possible. Close it to capture everything.';
     }
     desc += ' Scrolling it may have loaded or changed content (lazy loading, virtual lists show only some rows).'
-      + ` This is screenshot ${id}; its points can't be used with click. Use ref or text, or a viewport screenshot.`;
+      + ` This is screenshot ${id}; its points can't be used with click. Use ref or text, or a viewport screenshot.${frontNote(ctx)}`;
     if (over.size) desc += `\n${untrusted(`Over it: ${[...over].join(', ')}`)}`;
     return { content: [{ type: 'image', data, mimeType: mime }, text(desc)] };
   } finally {
@@ -834,6 +1045,13 @@ export async function resizeViewport(ctx, args) {
   return queued(ctx.s, () => (reset ? resetViewport(ctx) : setViewport(ctx, args)));
 }
 
+/** Chrome takes the size before page zoom. Both dimensions are always sent: 0 ("keep") is unreliable in background tabs. */
+function sendViewport(s, { width, height }, zoom) {
+  return s.send('Emulation.setDeviceMetricsOverride', {
+    width: Math.round(width * zoom), height: Math.round(height * zoom), deviceScaleFactor: 0, mobile: false,
+  });
+}
+
 async function setViewport({ tab, s }, args) {
   const before = await s.lib('metrics');
   // An omitted dimension keeps its size at the time of the call (and from then on).
@@ -847,8 +1065,6 @@ async function setViewport({ tab, s }, args) {
   };
   const width = pick('width', before.vw);
   const height = pick('height', before.vh);
-  // Chrome takes the size before page zoom. Both dimensions are always sent: 0 ("keep") is
-  // unreliable in background tabs.
   const zoom = await pageZoom(tab.id);
   // Record the override before sending it: if the session ends while the command is on its way,
   // dropSession() must see it (Chrome may have applied it, and drops it with the session).
@@ -857,9 +1073,7 @@ async function setViewport({ tab, s }, args) {
   s.viewport = { width, height };
   saveEmulations();
   try {
-    await s.send('Emulation.setDeviceMetricsOverride', {
-      width: Math.round(width * zoom), height: Math.round(height * zoom), deviceScaleFactor: 0, mobile: false,
-    });
+    await sendViewport(s, s.viewport, zoom);
   } catch (e) {
     // Chrome refused it, so nothing changed: put the previous state back. (After a timeout it may
     // have been applied; and once the session is closed, what dropSession() recorded stands.)
@@ -908,11 +1122,19 @@ async function resetViewport({ tab, s }) {
   // doesn't change the tab's size in chrome.tabs), and keep a hidden tab painting meanwhile,
   // which makes Chrome apply the change within a few frames. Also without a known override: one
   // may be left from an earlier worker instance or a reset that timed out.
-  const real = await realViewport(tab.id);
+  let real = await realViewport(tab.id);
   const back = real
     ? (m) => Math.abs(m.vw - real.vw) <= 1 && Math.abs(m.vh - real.vh) <= 1
     : had ? (m) => m.vw !== before.vw || m.vh !== before.vh : () => true;
-  const now = await whilePainting(s, tab.id, () => pollMetrics(s, back, RESET_SETTLE_MS));
+  const now = await whilePainting(s, tab.id, async () => {
+    const m = await pollMetrics(s, back, RESET_SETTLE_MS);
+    real &&= await realViewport(tab.id) ?? real; // (it changes while Chrome's bar slides in, see barIsIn)
+    // Chrome may have kept the tab at a wrong size (see takePicture), also from before cctether's
+    // time on the tab.
+    if (s.closed || !real || (m && back(m) && !s.unsettled && await drawnWhole(s, tab.id, m))) return m;
+    await fitTab(s, tab.id);
+    return await pollMetrics(s, back, RESET_SETTLE_MS) ?? m;
+  });
   if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "back at" report
   let msg;
   if (!had) {
@@ -935,11 +1157,21 @@ async function resetViewport({ tab, s }) {
 
 /** The tab's real viewport in CSS px according to the browser, or null if it doesn't say. */
 async function realViewport(tabId) {
-  try {
-    const [t, zoom] = await Promise.all([chrome.tabs.get(tabId), pageZoom(tabId)]);
-    if (t.width > 0 && t.height > 0) return { vw: t.width / zoom, vh: t.height / zoom };
-  } catch { /* the tab is gone */ }
-  return null;
+  const [size, zoom] = await Promise.all([tabSize(tabId), pageZoom(tabId)]);
+  return size && { vw: size.width / zoom, vh: size.height / zoom };
+}
+
+/**
+ * Does what Chrome draws fill the tab? The page doesn't always notice when it doesn't, but a picture
+ * of no particular part shows what there is (that one doesn't change the size). m: the page's metrics.
+ */
+async function drawnWhole(s, tabId, m) {
+  const [size, zoom] = await Promise.all([tabSize(tabId), pageZoom(tabId)]);
+  const r = await s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }, { timeoutMs: 3000 }).catch(() => null);
+  const px = r && imageSize(r.data);
+  if (!px || !size) return true; // not known
+  const off = (a, b) => Math.abs(a - (b * m.dpr) / zoom) > 2;
+  return !off(px.width, size.width) && !off(px.height, size.height);
 }
 
 /** Run fn while a background tab is made to paint (the same tiny screencast as capture() uses). */

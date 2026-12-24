@@ -27,6 +27,8 @@ const CONSOLE_TEXT_MAX = 4000;
 const PREVIEW_VALUE_MAX = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const ENABLE_TIMEOUT_MS = 5000;
+/** How long letting go of a tab waits for a picture that Chrome is taking of it (detach). */
+const PICTURE_REST_MS = 2000;
 /** Characters of a request body kept in case Chrome no longer has it: as many as network_requests shows. */
 const POST_DATA_KEEP = 20000;
 
@@ -34,6 +36,10 @@ const POST_DATA_KEEP = 20000;
 const sessions = new Map();
 /** @type {Map<number, { p: Promise<TabSession>, epoch: number }>} */
 const attaching = new Map();
+/** Tabs that are being detached from (that can take a moment, see detach): attaching waits for it. */
+const releasing = new Map();
+/** Tabs let go of in the middle of a picture and not put right since: Chrome may have left them at a wrong size. */
+const unsettled = new Set();
 /** Counts the times every tab was let go of (detachAll): an attach that began before ends too. */
 let epoch = 0;
 /**
@@ -248,6 +254,12 @@ class TabSession {
     this.emulationQueue = Promise.resolve();
     /** Screenshot captures in progress (tools/page.js capture()), which rely on a screencast. */
     this.capturing = 0;
+    /** Settles once Chrome has answered the Page.captureScreenshot it is working on (send); null: none. */
+    this.picture = null;
+    /** Settles once the last picture is over and the tab has its size back (tools/page.js takePicture()). */
+    this.pictureRest = Promise.resolve();
+    /** The session before ended in the middle of a picture (unsettled): the tab may have a wrong size. */
+    this.unsettled = unsettled.delete(tabId);
     /** False until attach() has checked the tab is still shared and enabled the CDP domains. */
     this.ready = false;
     /** Calls keeping this (background) tab painting with a screencast (tools/page.js whilePainting). */
@@ -289,7 +301,17 @@ class TabSession {
       if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId, this.endReason);
       throw new CdpError(method, msg);
     });
-    return withTimeout(p, timeoutMs, () => {
+    if (method === 'Page.captureScreenshot') {
+      const over = () => { if (this.picture === answered) this.picture = null; };
+      // (Cut off by the end of the debugging, also when Chrome or the user ended it: see dropSession.)
+      const answered = this.picture = p.then(over, (e) => { if (!e.detached) over(); });
+    }
+    // The session can end some time before Chrome detaches (detach): what waits here ends with it.
+    let off;
+    const ended = new Promise((_, reject) => {
+      off = this.on((m) => { if (m === 'cctether.detached') reject(detachedError(this.tabId, this.endReason)); });
+    });
+    return withTimeout(Promise.race([p, ended]).finally(off), timeoutMs, () => {
       // Only what is known here. Whether trying again is safe depends on the tool: tools/index.js.
       const e = new ToolError('timeout', `The page did not answer within ${Math.round(timeoutMs / 100) / 10} s (${method}).`);
       e.noAnswer = true;
@@ -1113,6 +1135,8 @@ async function attach(tabId) {
   const target = { tabId };
   const began = epoch;
   const since = returnsSoFar();
+  await releasing.get(tabId);
+  if (epoch !== began) throw detachedError(tabId);
   try {
     await chrome.debugger.attach(target, PROTOCOL);
   } catch (e) {
@@ -1203,6 +1227,7 @@ function dropSession(tabId, reason) {
   const s = sessions.get(tabId);
   if (!s) return false;
   sessions.delete(tabId);
+  if (s.picture || s.unsettled) unsettled.add(tabId);
   const parts = s.closed ? null : sessionEmulation(s);
   if (parts) {
     // By part: what this session had replaces that part; a part it didn't have stays pending.
@@ -1214,9 +1239,21 @@ function dropSession(tabId, reason) {
   return true;
 }
 
+/**
+ * End a tab's session, at once, and detach. While Chrome takes a picture of a part of a page, the
+ * tab has another size, and a detach would leave it at that: so that waits until Chrome is done
+ * with it, but not for long.
+ */
 export async function detach(tabId, reason) {
+  const s = sessions.get(tabId);
   if (!dropSession(tabId, reason)) return;
-  try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
+  const gone = (async () => {
+    if (s.picture) await Promise.race([s.picture, sleep(PICTURE_REST_MS)]);
+    try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
+  })();
+  releasing.set(tabId, gone);
+  await gone;
+  if (releasing.get(tabId) === gone) releasing.delete(tabId);
 }
 
 /**
@@ -1237,17 +1274,18 @@ export async function detachAll(reason) {
 export async function releaseLeftovers() {
   const targets = await chrome.debugger.getTargets();
   await Promise.allSettled(targets
-    .filter((t) => t.attached && t.tabId !== undefined && !sessions.has(t.tabId) && !attaching.has(t.tabId))
+    .filter((t) => t.attached && t.tabId !== undefined && !sessions.has(t.tabId) && !attaching.has(t.tabId) && !releasing.has(t.tabId))
     .map((t) => chrome.debugger.detach({ tabId: t.tabId })));
 }
 
 /** What the calls of a lane do (inTurn). */
-const LANES = { input: 'clicks, typing or scrolling', shot: 'screenshots' };
+const LANES = { input: 'clicks, typing or scrolling', shot: 'screenshots or viewport changes' };
 
 /**
  * Take turns: calls of one lane on one tab run one after another, in the order they came ('input':
- * two callers can't move the focus or the mouse under each other's hands). A call whose turn does
- * not come before `deadline` leaves the queue without having run.
+ * two callers can't move the focus or the mouse under each other's hands; 'shot': whatever makes
+ * Chrome change the tab's size, see tools/page.js takePicture()). A call whose turn does not come
+ * before `deadline` leaves the queue without having run.
  */
 export async function inTurn(s, lane, deadline, fn) {
   const ahead = s.lanes.get(lane);
@@ -1275,8 +1313,8 @@ export async function inTurn(s, lane, deadline, fn) {
     }
     return await fn();
   } finally {
-    if (lane === 'input') s.inputRest.then(done);
-    else done();
+    // What Chrome is still busy with counts too, also if the call has ended before that.
+    (lane === 'shot' ? s.pictureRest : s.inputRest).then(done);
   }
 }
 
@@ -1397,6 +1435,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   comings.delete(tabId);
   dropSession(tabId, 'tab_closed');
+  unsettled.delete(tabId);
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
   emulationsReady().then(() => {
@@ -1418,7 +1457,7 @@ function recheckScope(tabIds) {
       const shared = tab && await isShared(tab);
       if (sessions.get(id) !== s) return; // ended meanwhile: this says nothing about a newer one
       if (!tab) dropSession(id, 'tab_closed');
-      else if (!shared) await detach(id, 'left_group');
+      else if (!shared) detach(id, 'left_group'); // (the session ends at once: nothing waits for the rest)
     })();
     const p = Promise.all([s.scopeCheck, run]).catch(() => {}).finally(() => { if (s.scopeCheck === p) s.scopeCheck = null; });
     s.scopeCheck = p;
