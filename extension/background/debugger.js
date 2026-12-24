@@ -770,9 +770,19 @@ class TabSession {
           break;
         }
         case 'Page.navigatedWithinDocument':
-          if (!this.isMain(p.frameId) && !(unsure && st.expected && p.url === goal)) return;
-          within(p.url);
-          break;
+          if (this.isMain(p.frameId)) {
+            within(p.url);
+            break;
+          }
+          // The guess can be wrong. By now the page can say which frame is its own.
+          if (unsure && st.expected && p.url === goal && !this.mainFrameId) {
+            this.refreshFrame().then(() => {
+              if (!live || !st.expected || !this.isMain(p.frameId)) return;
+              within(p.url);
+              look();
+            }, () => {});
+          }
+          return;
         case 'Page.domContentEventFired':
           st.interactive = st.committed;
           break;

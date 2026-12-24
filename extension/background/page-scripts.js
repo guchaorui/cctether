@@ -1742,11 +1742,12 @@ export function cctetherPageLib() {
   /**
    * Where to press a dropdown to open it (the mouse is not over it yet), and then, once it is, what has come up
    * there meanwhile that would take the press (came), like a button that clears it. (One that is there from the
-   * start can be what opens it. But what came up once is remembered, by its name and place, as pages make such
-   * things anew: the mouse may be over it still.)
+   * start can be what opens it. But what came up once is remembered, also by its name and place, as pages make
+   * such things anew: the mouse may be over it still.)
    */
   const firsts = new WeakMap(); // the dropdown → what was first to take a press there
-  const comers = []; // [the dropdown's name, its name, left, top, width, height], the place from the dropdown's corner
+  const cameUp = new WeakSet();
+  const comers = []; // the same as [the dropdown's name, its name, left, top, width, height], the place from the dropdown's corner
   const comer = (el, x) => {
     const [a, b] = [el, x].map((e) => e.getBoundingClientRect());
     return [labelIn(el), labelIn(x), b.left - a.left, b.top - a.top, b.width, b.height];
@@ -1763,8 +1764,11 @@ export function cctetherPageLib() {
     const el = resolve(o);
     const first = firstToTake(el);
     const c = first && comer(el, first);
-    if (first && first !== firsts.get(el) && !comers.some(sameComer(c))) comers.push(c);
-    return { ...p, came: p.covered && !p.own ? p.covered : first && comers.some(sameComer(c)) ? labelIn(first) : null };
+    const known = !!first && comers.some(sameComer(c));
+    const came = !!first && (first !== firsts.get(el) || cameUp.has(first) || known);
+    if (came) cameUp.add(first);
+    if (came && !known) comers.push(c);
+    return { ...p, came: p.covered && !p.own ? p.covered : came ? labelIn(first) : null };
   }
 
   /**

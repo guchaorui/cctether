@@ -1410,18 +1410,26 @@ test('stopped while it is found out why a call failed: the answer says nothing o
   await shorterWaits(null);
 
   // A page that cctether can't even attach to.
+  const other = await newTab('/form?other'); // (the group stays when the tab leaves it)
   await load(tab, 'chrome://version/');
   await sw.evaluate('self.trace.calls = [], 1');
-  assert.match(await fails('find', { selector: '#go' }, S(12), 'restricted_url'), /chrome:\/\/version/);
-  await hold('tabs.get', await tabGets());
-  running = call('find', { selector: '#go' }, S(12));
-  await held();
-  await setPaused(true);
-  await letGo();
-  r = await running;
-  assert.equal(r.code, 'paused', r.text);
-  assert.doesNotMatch(r.text, /version/);
-  await setPaused(false);
+  assert.match(await fails('find', { tab, selector: '#go' }, S(12), 'restricted_url'), /chrome:\/\/version/);
+  const last = await tabGets();
+  for (const how of ['pause', 'leave']) {
+    for (const nth of [last, last - 1]) {
+      await hold('tabs.get', nth);
+      running = call('find', { tab, selector: '#go' }, S(12));
+      await held();
+      await (how === 'pause' ? setPaused(true) : leaveGroup(tab));
+      await sleep(50);
+      await letGo();
+      r = await running;
+      assert.equal(r.code, how === 'pause' ? 'paused' : 'not_shared', `${how}, ${nth} of ${last}: ${r.text}`);
+      assert.doesNotMatch(r.text, /version/);
+      await (how === 'pause' ? setPaused(false) : share(tab));
+    }
+  }
+  await ok('close_tab', { tab: other }, S(12));
   await ok('close_tab', { tab }, S(12));
 });
 
@@ -1630,6 +1638,39 @@ test('navigate right after cctether has come to a tab whose page could not say w
       await within({ action: 'back' }, `${guess}-${told}`);
       await within({ action: 'forward' }, '#there');
     }
+  }
+});
+
+test('it is not known which frame is the page\'s, and one inside it goes to the address that the page is on its way to', async () => {
+  const tab = await newTab('/form?twins');
+  const url = `${base}/form?twins`;
+  await ok('navigate', { tab, url: `${url}#there` }, S(12));
+  await ok('navigate', { tab, action: 'back' }, S(12));
+  await inPage(tab, `new Promise((r) => { const f = self.twin = document.createElement('iframe'); f.onload = () => r(1); f.src = location.href; document.body.append(f); })`);
+  assert.equal(await inPage(tab, 'self.twin.contentWindow.location.href'), url);
+  for (const guess of ['s.mainFrameId', "'another'"]) {
+    // Chrome gets the command only some time later, and the frame inside is there by then.
+    await sw.evaluate(`(() => {
+      const s = self.cctether.existingSession(${tab});
+      Object.assign(s, { likelyFrame: ${guess}, mainFrameId: null });
+      const send = chrome.debugger.sendCommand;
+      chrome.debugger.sendCommand = async function (target, method, ...a) {
+        if (method === 'Page.navigateToHistoryEntry') { self.asked = true; await new Promise((r) => setTimeout(r, 2500)); }
+        return send.call(chrome.debugger, target, method, ...a);
+      };
+      self.asked = false;
+      self.sendAgain = () => { chrome.debugger.sendCommand = send; };
+      return 1;
+    })()`);
+    const running = ok('navigate', { tab, action: 'forward', timeout_ms: 12_000 }, S(12)).then(async (r) => [r, await inPage(tab, 'location.hash')]);
+    await until(() => sw.evaluate('self.asked'), 'the command');
+    await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#there'), 1");
+    const [r, hash] = await running;
+    await sw.evaluate('self.sendAgain(), 1');
+    assert.match(r, /^Went to \S+#there within the same page/, guess);
+    assert.equal(hash, '#there', `${guess}: the page itself is not there yet`);
+    await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#'), 1");
+    await ok('navigate', { tab, action: 'back' }, S(12));
   }
 });
 

@@ -819,7 +819,8 @@ test('a dropdown that shows its value over the field: select_option opens it all
   // Also if it is a part of the dropdown.
   await inPage("where.addEventListener('mouseover', () => { where.firstElementChild.hidden = false; }), 1");
   const inside = (what) => new RegExp(`^Did not open combobox "Where": ${what} came on top of it when the mouse went over it\\. Take a screenshot; it can be opened by a click at a point that is free, and then select_option goes on\\.$`);
-  for (const then of ['1', 'where.firstElementChild.replaceWith(where.firstElementChild.cloneNode(true)), 1', '1']) { // (after the first time it is there from the start)
+  // (After the first time it is there from the start.)
+  for (const then of ["where.firstElementChild.style.translate = '6px 0', 1", 'where.firstElementChild.replaceWith(where.firstElementChild.cloneNode(true)), 1', "where.firstElementChild.style.width = '80%', 1", '1']) {
     assert.match(await fails('select_option', { selector: '#where', value: 'Lucy' }, 'no_element'), inside('button "Reset it"'), then);
     await inPage(then);
   }

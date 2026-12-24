@@ -11,7 +11,7 @@
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
 import {
-  resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
+  resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince, scopeEventCount,
 } from '../tabs.js';
 import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, noPage, tabSummary } from './browser.js';
@@ -309,6 +309,11 @@ async function runPageTool(def, args, ctx) {
   /** Has the user paused, or taken the tab away, since the call began? t: the tab as it was a moment ago. */
   const gone = async (t) => {
     while (s?.scopeCheck) await s.scopeCheck; // (it has begun, and takes a moment)
+    // (Without a session nobody else has looked since: what t says can be old by now.)
+    for (let n; !s && n !== scopeEventCount();) {
+      n = scopeEventCount();
+      t = await tabSummary(tab.id);
+    }
     return paused() || cameBackSince(tab.id, since) || s?.taken || !t.shared;
   };
   try {
