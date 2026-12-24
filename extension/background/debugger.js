@@ -528,10 +528,11 @@ class TabSession {
       st.stopped = false;
     };
     const nothingCame = () => {
+      const onlyHere = st.expected && st.sameDoc; // the tab was only on its way within the page
       news(null, null);
       if (!st.committed) {
         st.requested = false;
-        st.stopped = true;
+        st.stopped = !onlyHere;
       }
     };
     const came = (doc) => {
@@ -657,7 +658,8 @@ class TabSession {
           if (p.frameId !== this.mainFrameId) return;
           st.sameDoc = true;
           st.url = p.url;
-          if (st.pending) st.pendingFrom++; // (the tab says that something has come then, too)
+          if (st.expected) news(null, null); // that is what the tab was on its way to (if not, it still says so)
+          else if (st.pending) st.pendingFrom++; // (the tab says that something has come then, too)
           break;
         case 'Page.domContentEventFired':
           st.interactive = st.committed;

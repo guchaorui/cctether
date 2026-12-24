@@ -277,6 +277,19 @@ test('navigate says how it ended', async () => {
     + 'The page is frozen until it is closed: call handle_dialog first (accept: true or false).');
 });
 
+test('going to a place in the same page is never taken for a page that did not come', async () => {
+  const tab = await newTab('/plain?start');
+  const to = async (args) => (await ok('navigate', { tab, ...args })).replaceAll(base, '');
+  // Chrome says of the tab that it is loading then too, for some milliseconds: whether cctether looks
+  // just at that moment is a matter of luck (it did about one time in three).
+  for (let i = 0; i < 12; i++) {
+    await to({ url: `${base}/plain?${i}` });
+    for (const [args, at] of [[{ url: `${base}/plain?${i}#part` }, '#part'], [{ action: 'back' }, ''], [{ action: 'forward' }, '#part']]) {
+      assert.equal(await to(args), `Went to /plain?${i}${at} within the same page (no new page was loaded): "Plain"`, js(args));
+    }
+  }
+});
+
 test('a page that was just coming when the next navigation began is not taken for what was asked for', async () => {
   const tab = await newTab('/plain?start');
   await ok('find', { tab, selector: 'p' });
