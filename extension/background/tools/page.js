@@ -7,6 +7,7 @@ import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localN
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
+  inTurn,
   dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
@@ -730,7 +731,9 @@ const RETAKES = 2;
 export async function screenshot(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
   if (s.unsettled) await whilePainting(s, tab.id, () => fitTab(s, tab.id, deadline));
-  const shoot = args.full_page && (args.ref != null || args.selector != null) ? scrollerShot : pageShot;
+  // While a picture is put together from several, what is to be clicked would move away under the mouse.
+  const long = args.full_page && (args.ref != null || args.selector != null);
+  const shoot = long ? (...a) => inTurn(s, 'input', deadline, () => scrollerShot(...a)) : pageShot;
   for (let i = 0; ; i++) {
     await barIsIn(s, tab.id);
     try {
@@ -923,12 +926,24 @@ async function scrollerShot(ctx, args) {
   await startScreencast(s);
   let st = null;
   try {
-    const step = async (top) => {
-      const next = painted();
-      const r = await s.lib('scrollerStep', [{ ref: info.ref, top, doc: info.doc }]);
+    let steps = 0;
+    const look = async (top) => {
+      const r = await s.lib('scrollerStep', [{ ref: info.ref, top, doc: info.doc, first: steps === 0 }]);
       if (r.doc !== info.doc) throw new ToolError('navigated', 'The page navigated while cctether was scrolling through the element to capture it.');
+      return r;
+    };
+    const step = async (top) => {
+      let next = painted();
+      let r = await look(top);
       await (first ?? next);
       first = null;
+      // By now the page has seen that it was scrolled: a bar may have come up, or a header started to stay.
+      for (let i = 0; i < 3; i++) {
+        next = painted();
+        r = await look();
+        if (!r.changed) break;
+        await next;
+      }
       return r;
     };
     st = await step(0);
@@ -941,21 +956,52 @@ async function scrollerShot(ctx, args) {
     let corrected = false;
     const outW = Math.max(1, Math.round(W * fit));
     const outH = Math.max(1, Math.round(total * fit));
-    const canvas = new OffscreenCanvas(outW, outH);
+    let canvas = new OffscreenCanvas(outW, outH);
     const g = canvas.getContext('2d');
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, outW, outH);
     let covered = 0;
-    let steps = 0;
     let retried = false;
+    let parts = 0;
     const gaps = [];
     const over = new Set();
+    const once = new Set();
+    /** Take what is shown of the content from x = left to right and y = from to `to` now, and put it in its place. */
+    const put = async (left, from, right, to) => {
+      const { box } = st;
+      const clip = { x: st.scrollX + box.left + left, y: st.scrollY + box.top + (from - st.top), width: right - left, height: to - from };
+      const shoot = async () => {
+        for (let i = 0; ; i++) {
+          try {
+            const part = await capture(ctx, { format: 'png', clip: { ...unzoomed(clip, zoom), scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
+            return createImageBitmap(b64ToBlob(part.data, 'image/png'));
+          } catch (e) {
+            if (e.disturbed !== 'shown' || i === RETAKES) throw e; // (with another size, things are elsewhere: from the start)
+          }
+        }
+      };
+      let bmp = await shoot();
+      const byW = clip.width >= clip.height;
+      const want = Math.round((byW ? clip.width : clip.height) * fit);
+      const got = byW ? bmp.width : bmp.height;
+      if (!corrected && Math.abs(got - want) > 1) {
+        corrected = true;
+        corr *= want / got;
+        bmp.close();
+        bmp = await shoot();
+      }
+      const [x0, x1] = [left, right].map((x) => Math.round((x / box.width) * outW));
+      const [y0, y1] = [from, to].map((y) => Math.round(y * fit));
+      g.drawImage(bmp, x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+      bmp.close();
+      parts++;
+    };
     for (;;) {
       const t = st.top;
       const box = st.box;
       const bars = st.bars;
       bars.over.forEach((d) => over.add(d));
-      const atEnd = t + box.height >= st.height - 1;
+      const { atEnd } = st;
       // Sticky bars inside it are shown once (at the top in the first part, at the bottom in the
       // last); things floating over it from outside are never part of it.
       const topCut = steps === 0 ? bars.topOut : Math.max(bars.top, bars.topOut);
@@ -973,31 +1019,10 @@ async function scrollerShot(ctx, args) {
       const from = Math.max(bandTop, covered);
       const to = Math.min(bandBottom, total);
       if (to > from) {
-        const clip = { x: st.scrollX + box.left, y: st.scrollY + box.top + (from - t), width: box.width, height: to - from };
-        const shoot = async () => {
-          for (let i = 0; ; i++) {
-            try {
-              const part = await capture(ctx, { format: 'png', clip: { ...unzoomed(clip, zoom), scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
-              return createImageBitmap(b64ToBlob(part.data, 'image/png'));
-            } catch (e) {
-              if (e.disturbed !== 'shown' || i === RETAKES) throw e; // (with another size, things are elsewhere: from the start)
-            }
-          }
-        };
-        let bmp = await shoot();
-        const byW = clip.width >= clip.height;
-        const want = Math.round((byW ? clip.width : clip.height) * fit);
-        const got = byW ? bmp.width : bmp.height;
-        if (!corrected && Math.abs(got - want) > 1) {
-          corrected = true;
-          corr *= want / got;
-          bmp.close();
-          bmp = await shoot();
-        }
-        const y0 = Math.round(from * fit);
-        const y1 = Math.max(y0 + 1, Math.round(to * fit));
-        g.drawImage(bmp, 0, y0, outW, y1 - y0);
-        bmp.close();
+        await put(0, from, box.width, to);
+        // What is only shown at the end may begin higher up, in rows that have been taken without it.
+        if (st.foot && t + st.foot.top < from) await put(st.foot.left, t + st.foot.top, st.foot.right, from);
+        st.showing.forEach((d) => once.add(d));
         covered = to;
       }
       steps++;
@@ -1006,13 +1031,21 @@ async function scrollerShot(ctx, args) {
       const next = covered - topCut;
       if (steps >= STITCH_MAX_STEPS || next <= t + 0.5) break;
       st = await step(next);
+      if (st.top <= t + 0.5) break; // it doesn't go any further
     }
-    if (covered < total - 1) gaps.push([Math.round(covered), Math.round(total)]);
+    // It has become shorter meanwhile (its header floats now, for example): there is nothing more to take.
+    const tall = st.atEnd && covered >= st.height - 1 ? Math.min(total, st.height) : total;
+    if (covered < tall - 1) gaps.push([Math.round(covered), Math.round(tall)]);
     const mime = format === 'png' ? 'image/png' : 'image/jpeg';
     const encode = async (c) => blobToB64(await c.convertToBlob(format === 'png' ? { type: mime } : { type: mime, quality: quality / 100 }));
-    let data = await encode(canvas);
     let fw = outW;
-    let fh = outH;
+    let fh = Math.max(1, Math.round(tall * fit));
+    if (fh < outH) {
+      const all = canvas;
+      canvas = new OffscreenCanvas(fw, fh);
+      canvas.getContext('2d').drawImage(all, 0, 0);
+    }
+    let data = await encode(canvas);
     let smaller = false;
     for (let i = 0; data.length > MAX_IMAGE_B64; i++) {
       if (i === 3) throw new ToolError('internal', `Could not make the stitched image smaller than 4 MB. Try again${format === 'png' ? ' with format "jpeg"' : ''}, or capture a smaller element.`);
@@ -1025,24 +1058,36 @@ async function scrollerShot(ctx, args) {
       data = await encode(small);
     }
     const id = remember(s, tab.id, { kind: 'stitched' });
-    let desc = `${fw}×${fh} ${format.toUpperCase()}, the whole scrollable content of ${info.desc} (${st.height} CSS px tall), stitched from ${steps} capture${steps === 1 ? '' : 's'} while scrolling it`
-      + `${info.moved ? ' (the page was scrolled to show its top first)' : ''}${st.box.cut ? ' (only the part of its width and height inside the viewport)' : ''}`;
+    let desc = `${fw}×${fh} ${format.toUpperCase()}, the whole scrollable content of ${info.desc} (${st.height} CSS px tall), stitched from ${parts} capture${parts === 1 ? '' : 's'} while scrolling it`
+      + `${st.box.cut ? ' (only the part of its width and height inside the viewport)' : ''}`;
     desc += `; ${scaleNote(W / fw, smaller && format)}`;
     if (st.height > FULL_PAGE_MAX_HEIGHT) desc += ` The image stops at ${FULL_PAGE_MAX_HEIGHT} CSS px.`;
     if (gaps.length) desc += ` Rows not captured (left white): ${gaps.map(([a, b]) => `${a}–${b}`).join(', ')} CSS px from the top.`;
+    const out = st.floats.filter((d) => !once.has(d));
+    if (once.size) desc += ' What stays in place while it scrolls is in the image once (listed below).';
+    if (out.length || st.late.length) desc += ' What floats over it was left out (listed below).';
+    if (st.again.length) desc += ' Something that stays in place could not be put aside, and may be in the image more than once (listed below).';
     if (over.size) {
       desc += ' Something outside it lay over part of it (e.g. a banner or popup; listed below): rows it hid across much of the width were taken from other scroll positions where possible. Close it to capture everything.';
     }
     desc += ' Scrolling it may have loaded or changed content (lazy loading, virtual lists show only some rows).'
       + ` This is screenshot ${id}; its points can't be used with click. Use ref or text, or a viewport screenshot.${frontNote(ctx)}`;
-    if (over.size) desc += `\n${untrusted(`Over it: ${[...over].join(', ')}`)}`;
+    const named = [['Once', [...once]], ['Left out', out], ['Left out, as it began to float only while scrolling', st.late], ['Maybe more than once', st.again], ['Over it', [...over]]].filter(([, l]) => l.length);
+    if (named.length) desc += `\n${untrusted(named.map(([k, l]) => `${k}: ${l.slice(0, 8).join(', ')}${l.length > 8 ? ` and ${l.length - 8} more` : ''}`).join('\n'))}`;
     return { content: [{ type: 'image', data, mimeType: mime }, text(desc)] };
   } finally {
     off();
     s.capturing--;
     stopScreencastIfUnused(s);
-    // Back to where it was, unless the page or someone else moved it meanwhile.
-    if (st && !s.closed) await s.lib('scrollerRestore', [{ ref: info.ref, top: info.top, expect: st.top, doc: info.doc }]).catch(() => false);
+    // Everything back to where it was. While a dialog is open the page stands still, and nothing can be put
+    // back: then as soon as it is closed.
+    const back = () => s.lib('scrollerRestore', [info.n], { retry: false }).catch(() => {});
+    if (!s.dialog && !s.closed) await back();
+    if (s.dialog) {
+      (async () => {
+        while (s.dialog && await s.waitFor((m) => m === 'Page.javascriptDialogClosed', 2 ** 31 - 1)) await back();
+      })();
+    }
   }
 }
 

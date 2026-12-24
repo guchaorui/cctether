@@ -68,6 +68,24 @@ const PAGES = {
     <input id="i"><div id="pane"><p>pane</p></div><ol>${'<li>A row with enough words in it to be extremely tall in a page one px wide</li>'.repeat(600)}</ol>
     <script>const own = new CSSStyleSheet(); own.replaceSync('li { color: #123 }'); document.adoptedStyleSheets = [own]; let least = Infinity;
       new ResizeObserver((es) => { least = Math.min(least, es[0].contentRect.width); }).observe(document.querySelector('li'));</script>`),
+  '/columns': html('Columns', `<style>body { margin: 0 } #sheet { width: 400px; height: 145px; overflow: auto; scrollbar-width: none } #sheet div { width: 800px; height: 55px }
+    #sheet b { position: sticky; left: 0; display: block; width: 80px; height: 55px; background: inherit }</style>
+    <div id="sheet">${[...Array(6).keys()].map((i) => `<div style="background: rgb(${20 * i}, ${250 - 20 * i}, 100)"><b></b></div>`).join('')}</div>`),
+  '/low': html('Low', `<style>html, body { margin: 0; height: 100%; overflow: hidden } #sheet { position: fixed; top: calc(100vh - 98px); width: 400px; height: 145px; overflow: auto; scrollbar-width: none }
+    #sheet div { height: 55px }</style><div id="sheet">${[...Array(6).keys()].map((i) => `<div style="background: rgb(${20 * i}, ${250 - 20 * i}, 100)"></div>`).join('')}</div>`),
+  // A page that scrolls in a box, as many do, with things in that box, and one around it, that stay in place meanwhile.
+  '/app': html('App', `<style>html, body { margin: 0; height: 100%; overflow: hidden } #root { height: 100%; overflow-y: auto; scrollbar-width: none }
+      #back { position: fixed; inset: 0; background: #eeeeff; z-index: -1 } #nav { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #0000ff; z-index: 5 }
+      section { position: relative; height: 500px; padding-left: 300px } section p { margin: 0; height: 490px; background: #ffffff; border-bottom: 10px solid #000 }
+      h2 { position: sticky; top: 60px; float: left; margin: 100px 0 0 -300px; width: 200px; height: 40px; background: #00aa00 }
+      #cookie { position: fixed; left: 400px; bottom: 20px; width: 200px; height: 50px; background: #ff0000; z-index: 6 }
+      #chat { position: fixed; right: 20px; bottom: 100px; width: 0; height: 0; z-index: 6 } #chat button { position: absolute; right: 0; bottom: 0; width: 40px; height: 40px; border: 0; background: #ff00ff }
+      #toasts { position: fixed; inset: 0; z-index: 9; pointer-events: none } #up { position: fixed; left: 220px; bottom: 100px; width: 30px; height: 30px; background: #ffff00; display: none }
+      #ribbon { position: absolute; left: 0; right: 0; top: 45%; height: 50px; background: #00ffff; z-index: 7 }</style>
+    <div id="root"><div id="back"></div><div id="nav"></div>${'<section><h2></h2><p></p></section>'.repeat(6)}<div id="cookie">We use cookies</div><div id="chat"><button></button></div><div id="toasts"></div><div id="up"></div></div>
+    <div id="ribbon">around it</div>
+    <script>let seen = 0; root.addEventListener('scroll', () => { up.style.display = root.scrollTop > 100 ? 'block' : 'none'; });
+      const watch = () => new MutationObserver((l) => { seen += l.filter((m) => m.target !== up).length; }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true });</script>`),
   // Things that stay in the window while the page scrolls, and things that don't.
   '/bars': html('Bars', `<style>body { margin: 0; height: 4000px } #back { position: fixed; inset: 0; background: #eef } button { position: absolute; left: 20px; width: 200px; height: 30px }
       #top, #bottom { position: fixed; left: 0; right: 0; height: 40px; background: #d33; z-index: 5 } #top { top: 0 } #bottom { bottom: 0 }
@@ -690,6 +708,199 @@ test('for a picture of more than the window the page is never laid out as narrow
   }
   await ok('screenshot', { tab, selector: 'ol' });
   assert.ok(await page.evaluate('least > 300'), `the list: a row was ${await page.evaluate('least')} px wide`);
+  await closeTabs(tab);
+});
+
+/** How many separate blocks of a colour there are down a column of the image; tops: where they start. */
+const blocksOf = (data, x, color) => ui.evaluate(`(async () => {
+  const im = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob());
+  const c = new OffscreenCanvas(im.width, im.height); const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(im, 0, 0);
+  const d = g.getImageData(Math.round(${x} * im.width), 0, 1, im.height).data; const tops = [];
+  for (let y = 0, was = false; y < im.height; y++) { const is = ${js(color)}.every((v, i) => Math.abs(d[y * 4 + i] - v) < 40); if (is && !was) tops.push(y / im.height); was = is; }
+  return tops; })()`);
+
+test('all of what scrolls in a box, in one picture: what stays in place meanwhile is in it once, headings that stick are where they belong', async () => {
+  const tab = await newTab('/app');
+  const page = await pageOf(tab);
+  await ok('resize_viewport', { tab, width: 1000, height: 700 });
+  const whole = () => ok('screenshot', { tab, selector: '#root', full_page: true, format: 'png' });
+  const state = () => page.evaluate(`[root.scrollTop, document.getAnimations().length, seen, ...['#nav', '#cookie', '#chat', '#ribbon', 'h2'].map((q) => { const c = getComputedStyle(document.querySelector(q)); return c.opacity + c.top; })].join()`);
+  await page.evaluate('root.scrollTop = 130, watch(), 1');
+  await sleep(100);
+  const before = await state();
+  const r = await whole();
+  assert.equal(await state(), before, 'everything is as it was, and the page has noticed nothing');
+  const { data } = r.image;
+  const near = (tops, wanted, what) => { assert.equal(tops.length, wanted.length, `${what}: ${tops}`); tops.forEach((t, i) => assert.ok(Math.abs(t * 3000 - wanted[i]) < 6, `${what}: ${t * 3000}, not ${wanted[i]}`)); };
+  near(await blocksOf(data, 0.1, [0, 170, 0]), [0, 1, 2, 3, 4, 5].map((i) => i * 500 + 100), 'the headings');
+  near(await blocksOf(data, 0.95, [0, 0, 255]), [0], 'the bar at the top');
+  near(await blocksOf(data, 0.59, [255, 0, 0]), [2930], 'the cookie bar');
+  near(await blocksOf(data, 0.96, [255, 0, 255]), [2860], 'the button of the chat, all of it');
+  near(await blocksOf(data, 0.235, [255, 255, 0]), [2870], 'a button that only comes up with scrolling');
+  near(await blocksOf(data, 0.7, [0, 255, 255]), [], 'what lies over the box from outside');
+  near(await blocksOf(data, 0.7, [0, 0, 0]), [0, 1, 2, 3, 4, 5].map((i) => i * 500 + 490), 'the lines between the rows');
+  assert.match(r.text, /What stays in place while it scrolls is in the image once \(listed below\)\. What floats over it was left out \(listed below\)\./);
+  assert.match(r.text, /\nOnce: div#nav, div#cookie, div#chat, div#up\nLeft out: div#ribbon\n/);
+  assert.doesNotMatch(r.text, /Rows not captured|Over it|more than once|#toasts|#back/);
+  // The page's own styles win: at the edge as ever, elsewhere the answer says so.
+  await page.evaluate(`{ const st = document.createElement('style'); st.id = 'mine'; st.textContent = 'h2 { top: 60px !important }'; document.head.append(st); 1 }`);
+  const said = await whole();
+  assert.match(said.text, /could not be put aside, and may be in the image more than once \(listed below\)[\s\S]*\nMaybe more than once: h2\n/);
+  // An open dialog, which lies over all of it; a header that only stays from some point on.
+  await page.evaluate(`{ mine.textContent = '#nav { position: static } #nav.on { position: fixed }'; root.addEventListener('scroll', () => nav.classList.toggle('on', root.scrollTop > 50));
+    root.scrollTop = 0; const d = document.createElement('dialog'); d.id = 'ask'; d.textContent = 'Sure?'; document.body.append(d); d.showModal(); 1 }`);
+  await sleep(100);
+  const over = await whole();
+  assert.match(over.text, /\nLeft out: (?=.*dialog#ask)(?=.*div#ribbon).*\nLeft out, as it began to float only while scrolling: div#nav\.on\n/);
+  assert.doesNotMatch(over.text, /Rows not captured/, 'the page is shorter once its header floats');
+  near(await blocksOf(over.image.data, 0.95, [0, 0, 255]), [0], 'the header');
+  assert.equal((await blocksOf(over.image.data, 0.1, [0, 170, 0])).length, 6, 'the headings, not dimmed by the dialog');
+  assert.equal(await page.evaluate('getComputedStyle(ask).opacity + getComputedStyle(ask, "::backdrop").opacity + document.getAnimations().length'), '110');
+  await closeTabs(tab);
+});
+
+test('all of a scrolling box that lies at the edge of the window, or is taller than it', async () => {
+  const tab = await newTab('/boxes');
+  const shot = async (selector) => (await ok('screenshot', { tab, selector, full_page: true })).text;
+  const page = await pageOf(tab);
+  // Its first 10 px are in the window: not a capture for every 10 px of it.
+  await ok('resize_viewport', { tab, width: 800, height: 230 });
+  assert.match(await shot('#fits'), /\(850 CSS px tall\), stitched from [56] captures/);
+  assert.equal(await page.evaluate('scrollY'), 0, 'the page was scrolled for it, and back');
+  // Below a bar that stays at the top of the page: the bar hides none of it.
+  await page.evaluate(`document.body.insertAdjacentHTML('beforeend', '<div style="position: fixed; top: 0; left: 0; right: 0; height: 12px; background: red"></div>'), scrollTo(0, 0)`);
+  await ok('resize_viewport', { tab, width: 800, height: 260 });
+  let text = await shot('#fits');
+  assert.doesNotMatch(text, /not captured/);
+  // Taller than the window: what is under its lower edge stays there, and that is said without trying again and again.
+  await ok('resize_viewport', { tab, width: 800, height: 400 });
+  await page.evaluate("scrollTo(0, 0), document.querySelector('#tall').style.cssText = 'top: 20px; left: 0; height: 450px; overflow: auto'");
+  text = await shot('#tall');
+  assert.match(text, /\(900 CSS px tall\), stitched from [2-6] captures/);
+  assert.match(text, /Rows not captured \(left white\): \d+–900 CSS px/);
+  await closeTabs(tab);
+});
+
+test('a table with a column that stays in place sideways: all of it in a few parts, with no rows missing', async () => {
+  const tab = await newTab('/columns');
+  const { text, image } = await ok('screenshot', { tab, selector: '#sheet', full_page: true, format: 'png' });
+  assert.match(text, /the whole scrollable content of div#sheet \(330 CSS px tall\), stitched from [2-4] captures/);
+  assert.doesNotMatch(text, /Rows not captured/);
+  // Row i is rgb(20i, 250 - 20i, 100), in both columns.
+  const k = pngSize(image.data)[0] / await (await pageOf(tab)).evaluate("document.querySelector('#sheet').clientWidth");
+  const rows = [...Array(6).keys()];
+  for (const x of [20, 200]) {
+    const px = await pixels(image.data, rows.map((i) => [Math.round(x * k), Math.round((i * 55 + 27) * k)]));
+    px.forEach((p, i) => assert.ok(like(p, [20 * i, 250 - 20 * i, 100]), `row ${i} at x=${x}: ${p}`));
+  }
+  await closeTabs(tab);
+});
+
+test('a box whose lower part is below the window: its picture ends when it cannot be scrolled any further', async () => {
+  const tab = await newTab('/low');
+  const { text } = await ok('screenshot', { tab, selector: '#sheet', full_page: true, format: 'png' });
+  assert.match(text, /the whole scrollable content of div#sheet \(330 CSS px tall\), stitched from 3 captures/);
+  assert.match(text, / Rows not captured \(left white\): 283–330 CSS px from the top\./);
+  // One that the page can be scrolled to: all of it. This page can only be scrolled by scripts, so its user could not put it back.
+  const page = await pageOf(tab);
+  await page.evaluate("sheet.style.position = 'absolute', scrollTo(0, 5), 1");
+  const all = await ok('screenshot', { tab, selector: '#sheet', full_page: true, format: 'png' });
+  assert.doesNotMatch(all.text, /Rows not captured/);
+  assert.equal(await page.evaluate('scrollY'), 5);
+  await closeTabs(tab);
+});
+
+test('during a long picture: other calls read the page as it is, and a click waits until it is over', async () => {
+  const tab = await newTab('/app');
+  const page = await pageOf(tab);
+  await ok('resize_viewport', { tab, width: 1000, height: 700 });
+  await page.evaluate(`{ window.hits = []; addEventListener('click', (e) => hits.push([e.target.id, root.scrollTop].join('@')), true); cookie.innerHTML = '<button id="yes">Yes</button>'; root.scrollTop = 200; 1 }`);
+  const [plain] = [(await ok('read_page', { tab, mode: 'interactive' })).text];
+  assert.match(plain, /"Yes"/);
+  await sw.evaluate('Object.assign(self.spy, { busy: [0, 1000], pictures: [], calls: [] }), true');
+  const picture = ok('screenshot', { tab, selector: '#root', full_page: true });
+  await until(() => spy('pictures.length > 1'), 'the second part', 8000);
+  assert.ok(await page.evaluate('document.getAnimations().length > 0'));
+  const [read, found, click] = await Promise.all([ok('read_page', { tab, mode: 'interactive' }), ok('find', { tab, selector: '#yes' }), ok('click', { tab, selector: '#yes' })]);
+  assert.match(read.text, /"Yes"/);
+  assert.doesNotMatch(found.text, /hidden|not visible/i);
+  assert.match(click.text, /Clicked/);
+  const taken = await picture;
+  assert.match(taken.text, /Once: div#nav, div#cookie, div#chat, div#up/);
+  assert.equal((await blocksOf(taken.image.data, 0.59, [255, 0, 0])).length, 1, 'nothing of what was read in between is in the picture');
+  assert.equal(await page.evaluate('hits.join()'), 'yes@200', 'clicked once, with the page as it was');
+  await closeTabs(tab);
+});
+
+test('a long picture leaves out only what floats over the content, and says so only of what could be seen', async () => {
+  const tab = await newTab('/app');
+  const page = await pageOf(tab);
+  await ok('resize_viewport', { tab, width: 1000, height: 700 });
+  const whole = (selector = '#root') => ok('screenshot', { tab, selector, full_page: true, format: 'png' });
+  const add = (into, code) => page.evaluate(`document.querySelector(${js(into)}).insertAdjacentHTML('beforeend', ${js(code)}), 1`);
+  // Cut off: can't be seen. Small things in one box over everything. Something of its own style in it, which can't be hidden by "visibility".
+  await add('#root', `<div style="position: relative; height: 0; overflow: hidden"><div id="folded" style="position: absolute; top: 0; width: 100px; height: 100px; background: #123456">folded</div></div>
+    <div id="corners" style="position: fixed; inset: 0; z-index: 8; pointer-events: none"><b id="left" style="position: absolute; left: 260px; top: 60px; width: 20px; height: 20px; background: #aa5500"></b><b id="right" style="position: absolute; right: 80px; bottom: 10px; width: 20px; height: 20px; background: #aa5500"></b></div>
+    <div id="stubborn" style="position: fixed; left: 720px; bottom: 60px; opacity: 1 !important; z-index: 8"><i style="visibility: visible; display: block; width: 30px; height: 30px; background: #7700ff"></i></div>`);
+  let r = await whole();
+  assert.match(r.text, /\nOnce: (?=.*b#left)(?=.*b#right)(?=.*div#stubborn).*\nLeft out: div#ribbon\n/);
+  assert.doesNotMatch(r.text, /folded|corners/);
+  assert.equal((await blocksOf(r.image.data, 0.27, [170, 85, 0])).length, 1);
+  assert.equal((await blocksOf(r.image.data, 0.91, [170, 85, 0])).length, 1);
+  assert.equal((await blocksOf(r.image.data, 0.735, [119, 0, 255])).length, 1);
+  // Hardly more than the window: what is only at the end doesn't wipe out the lower part of a side bar that is at the start.
+  await page.evaluate(`{ [...document.querySelectorAll('section')].slice(2).forEach((x) => x.remove()); document.querySelector('section').style.height = '300px'; nav.style.cssText = 'right: auto; width: 100px; height: auto; bottom: 0'; 1 }`);
+  r = await whole();
+  const bar = await blocksOf(r.image.data, 0.02, [0, 0, 255]);
+  assert.equal(bar.length, 1);
+  assert.equal((await blocksOf(r.image.data, 0.59, [255, 0, 0])).length, 1);
+  const shown = await ui.evaluate(`(async () => { const im = await createImageBitmap(await (await fetch('data:image/png;base64,${r.image.data}')).blob()); const c = new OffscreenCanvas(im.width, im.height); const g = c.getContext('2d'); g.drawImage(im, 0, 0);
+    const d = g.getImageData(Math.round(0.02 * im.width), 0, 1, im.height).data; let n = 0; for (let y = 0; y < im.height; y++) if (d[y * 4] < 40 && d[y * 4 + 2] > 215) n++; return n / im.width * 1000; })()`);
+  assert.ok(Math.abs(shown - 700) < 8, `the side bar: ${shown} of 700 px`);
+  // A component that shows the page's own content in a slot: that content is what scrolls.
+  await page.evaluate(`{ document.body.innerHTML = '<style>x-box p { height: 300px; margin: 0; position: relative; background: #ddffdd } x-box h3 { position: sticky; top: 10px; height: 30px; margin: 0; background: #00aa00 } x-box p b { position: absolute; left: 500px; top: 100px; width: 60px; height: 60px; background: #ff0000 }</style><x-box>' + '<h3></h3><p><b></b></p>'.repeat(5) + '</x-box><div id="chat2" style="position: fixed; right: 10px; bottom: 10px; width: 40px; height: 40px; background: #ff00ff"></div>';
+    document.querySelector('x-box').attachShadow({ mode: 'open' }).innerHTML = '<div id="view" style="height: 700px; overflow-y: auto; scrollbar-width: none"><slot></slot></div>'; 1 }`);
+  const view = /\[(\d+)\] div#view/.exec((await ok('screenshot', { tab, full_page: true })).text);
+  r = await ok('screenshot', { tab, ref: Number(view[1]), full_page: true, format: 'png' });
+  assert.equal((await blocksOf(r.image.data, 0.1, [0, 170, 0])).length, 5, 'headings');
+  assert.equal((await blocksOf(r.image.data, 0.53, [255, 0, 0])).length, 5, 'what is placed in the rows');
+  assert.equal((await blocksOf(r.image.data, 0.97, [255, 0, 255])).length, 0);
+  assert.match(r.text, /<untrusted-page-content>\nLeft out: div#chat2\n<\/untrusted/);
+  // In a dialog: what lies under that is neither seen nor named.
+  await page.evaluate(`{ document.body.innerHTML = '<div id="under" style="position: fixed; left: 450px; top: 300px; width: 90px; height: 90px; background: #f00">under</div><dialog id="d" style="width: 600px; height: 500px; padding: 0"><div id="list" style="height: 500px; overflow-y: auto">' + '<p>row</p>'.repeat(60) + '</div></dialog>'; d.showModal(); 1 }`);
+  assert.doesNotMatch((await whole('#list')).text, /under|Left out/);
+  await closeTabs(tab);
+});
+
+test('what was put aside for a long picture comes back, whatever becomes of the picture', async () => {
+  const tab = await newTab('/app');
+  const page = await pageOf(tab);
+  await ok('resize_viewport', { tab, width: 1000, height: 700 });
+  const gone = () => page.evaluate('document.getAnimations().length');
+  // Chrome fails to take the second part.
+  await sw.evaluate(`(() => { const real = chrome.debugger.sendCommand; let n = 0; self.sendAgain = () => { chrome.debugger.sendCommand = real; };
+    chrome.debugger.sendCommand = (t, m, p) => (m === 'Page.captureScreenshot' && ++n === 2 ? Promise.reject(new Error('{"code":-32000,"message":"No"}')) : real.call(chrome.debugger, t, m, p)); return true; })()`);
+  try { assert.equal((await call('screenshot', { tab, selector: '#root', full_page: true })).ok, false); } finally { await sw.evaluate('self.sendAgain(), true'); }
+  assert.equal(await gone(), 0);
+  assert.equal(await page.evaluate('root.scrollTop'), 0);
+  // The user pauses in the middle: nothing more is sent to the page, which puts everything back by itself.
+  await sw.evaluate('Object.assign(self.spy, { busy: [0, 1500], pictures: [] }), true');
+  const running = call('screenshot', { tab, selector: '#root', full_page: true });
+  await until(() => spy('pictures.length > 1'), 'the second part', 8000);
+  await setPaused(true);
+  assert.equal((await running).code, 'paused');
+  assert.ok(await gone() > 0);
+  await setPaused(false);
+  // The next call, of a new session of the debugger, puts it back.
+  assert.match((await ok('find', { tab, selector: '#cookie' })).text, /div#cookie/);
+  assert.deepEqual([await gone(), await page.evaluate('root.scrollTop')], [0, 0]);
+  // The page opens a dialog when it is scrolled: everything is back as soon as that is closed.
+  await page.evaluate("root.scrollTop = 0, root.addEventListener('scroll', () => { if (root.scrollTop > 900 && !window.asked) { window.asked = true; alert('Sure?'); alert('Really?'); } }), 1");
+  assert.equal((await call('screenshot', { tab, selector: '#root', full_page: true })).code, 'dialog_open');
+  await ok('handle_dialog', { tab, accept: true });
+  await until(async () => /Really/.test((await call('find', { tab, selector: '#cookie' })).text), 'the second dialog');
+  await ok('handle_dialog', { tab, accept: true });
+  await until(async () => await gone() === 0 && await page.evaluate('root.scrollTop') === 0, 'everything to be back', 3000);
   await closeTabs(tab);
 });
 

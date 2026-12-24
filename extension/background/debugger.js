@@ -255,6 +255,7 @@ class TabSession {
     /** The loader of the page that refreshFrame has just passed on as a navigation. */
     this.passedOn = null;
     this.worldCtx = null;
+    this.worldIsNew = false;
     this.worldPromise = null;
     this.listeners = new Set();
     this.pending = new Set();
@@ -789,6 +790,8 @@ class TabSession {
           r = await create();
         }
         this.worldCtx = r.executionContextId;
+        // It may be the one of an earlier session on this page, which had to stop in the middle of something.
+        this.worldIsNew = true;
         return this.worldCtx;
       })().finally(() => { this.worldPromise = null; });
     }
@@ -811,10 +814,12 @@ class TabSession {
         const world = this.guardDialog(this.world());
         ctx = await (end === Infinity ? world : withTimeout(world, left(), () => noAnswerError(timeoutMs, fn)));
         check?.(); // last synchronous checks of the caller, right before the command goes out
+        const isNew = this.worldIsNew;
+        this.worldIsNew = false;
         const r = await this.guardDialog(this.send('Runtime.callFunctionOn', {
           functionDeclaration: LIB_CALL,
           executionContextId: ctx,
-          arguments: [{ value: fn }, { value: args }],
+          arguments: [{ value: fn }, { value: args }, { value: isNew }],
           returnByValue: true,
           awaitPromise: true,
         }, { timeoutMs: end === Infinity ? DEFAULT_TIMEOUT_MS : Math.max(1, end - Date.now()) }));
@@ -1335,7 +1340,7 @@ export async function releaseLeftovers() {
 }
 
 /** What the calls of a lane do (inTurn). */
-const LANES = { input: 'clicks, typing or scrolling', shot: 'screenshots or viewport changes' };
+const LANES = { input: 'clicks, typing, scrolling or long screenshots', shot: 'screenshots or viewport changes' };
 
 /**
  * Take turns: calls of one lane on one tab run one after another, in the order they came ('input':

@@ -669,6 +669,11 @@ export function cctetherPageLib() {
   }
   /** The element node is rendered in: its slot, its parent, or its shadow root's host. */
   const flatParent = (el) => el.assignedSlot || parentOf(el);
+  /** Is node rendered in box, or box itself? (As composedContains(), but what a slot shows is in the box around that slot.) */
+  function showsIn(box, node) {
+    for (let p = node; p; p = flatParent(p)) if (p === box) return true;
+    return false;
+  }
 
   // Their children are not rendered, or not as ordinary ones: innerText knows what to do.
   const OWN_RULES = new Set(['select', 'textarea', 'input', 'img', 'canvas', 'video', 'audio', 'object', 'embed', 'iframe', 'frame', 'meter', 'progress']);
@@ -3410,62 +3415,292 @@ export function cctetherPageLib() {
   }
 
   // ---- full capture of a scrolling element ------------------------------------------------------
-  /** Does the element paint a background of its own (a colour that isn't transparent, or an image)? */
-  function paints(el) {
-    const cs = getComputedStyle(el);
-    if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
-    const m = cs.backgroundColor.match(/rgba?\(([^)]+)\)/);
-    if (!m) return cs.backgroundColor !== 'transparent';
+  /** Is a computed colour not transparent? */
+  function opaque(color) {
+    const m = color.match(/rgba?\(([^)]+)\)/);
+    if (!m) return color !== 'transparent';
     const parts = m[1].split(/[\s,/]+/).filter(Boolean);
     return parts.length < 4 || parseFloat(parts[3]) > 0;
   }
+  /** Does the element paint a background of its own (a colour that isn't transparent, or an image)? */
+  function paints(el, cs = getComputedStyle(el)) {
+    return (!!cs.backgroundImage && cs.backgroundImage !== 'none') || opaque(cs.backgroundColor);
+  }
+
+  /** All that is at a viewport point in the page itself, the topmost first, also inside shadow roots. */
+  function stackAt(x, y) {
+    const out = [];
+    const add = (root) => {
+      for (const h of root.elementsFromPoint(x, y)) {
+        if (h.shadowRoot && h.shadowRoot !== root && !out.includes(h)) add(h.shadowRoot);
+        if (!out.includes(h)) out.push(h);
+      }
+    };
+    add(document);
+    return out;
+  }
+
+  // What stays in place while an element scrolls would be in every part of its picture: a cookie bar, the button
+  // of a chat, a heading that sticks near the edge. So while the parts are taken, what floats is put out of sight
+  // (but for one part), and what sticks is put where it belongs among the rest. This is done by animations that
+  // stand still: they change only what is drawn, no attribute and no style of the page, which would notice that.
+  // el -> { where: 'flow' (sticks), 'first' or 'last' (the part that it is shown in) or 'out' (not of the element
+  // that scrolls), anims: what keeps it away now, or null; late: only began to stay in place after the first part
+  // (a header that is an ordinary one until then, or a bar that comes up); fails: can't be put aside }
+  const aside = new Map();
+  let notAside = new WeakSet(); // stays in place too, but behind the content, or as no more than a pattern over it
+  let asideFor = 0;
+  const ASIDE = 'cctether: put aside for a picture'; // the id of these animations
 
   /**
-   * What hides part of the box at a scroll step, in px from its top and bottom edges:
-   * - top / bottom: sticky or fixed bars inside the element, stuck to its edge (part of the
-   *   content: shown once, at the top / bottom of the stitched image);
+   * Draw these elements with other values of some properties until the animations are cancelled. For each: its
+   * animation, or null if the page's own values win (!important). All at once: to look at one after changing the
+   * one before would lay out the page again for every one.
+   */
+  function drawAs(els, style, pseudoElement) {
+    const frames = Object.fromEntries(Object.entries(style).map(([k, v]) => [k, [v, v]]));
+    const all = els.map((el) => {
+      const a = el.animate(frames, { id: ASIDE, duration: 1e9, ...(pseudoElement && { pseudoElement }) });
+      a.pause();
+      return a;
+    });
+    const works = els.map((el) => { const cs = getComputedStyle(el, pseudoElement); return Object.entries(style).every(([k, v]) => cs[k] === v); });
+    return all.map((a, i) => { if (works[i]) return a; a.cancel(); return null; });
+  }
+
+  /** Put elements out of sight: element -> its animations (not there: impossible). */
+  function hide(els) {
+    const done = new Map();
+    for (const style of [{ opacity: '0' }, { clipPath: 'inset(100%)' }]) {
+      const rest = els.filter((el) => !done.has(el));
+      if (rest.length) drawAs(rest, style).forEach((a, i) => a && done.set(rest[i], [a]));
+    }
+    for (const [el, anims] of done) {
+      if (el.matches(ON_TOP)) try { anims.push(...drawAs([el], { opacity: '0' }, '::backdrop').filter(Boolean)); } catch { /* it has none */ }
+    }
+    return done;
+  }
+
+  /** Put everything back as the page has it, also what another world of cctether's has left. */
+  function asideOver() {
+    clearTimeout(asideFor);
+    for (const { anims } of aside.values()) anims?.forEach((a) => a.cancel());
+    for (const a of document.getAnimations()) if (a.id === ASIDE) a.cancel();
+    aside.clear();
+    notAside = new WeakSet();
+  }
+
+  /** Is h put aside now, or in something that is? */
+  function isAside(h) {
+    for (const [c, { anims }] of aside) if (anims && showsIn(c, h)) return true;
+    return false;
+  }
+
+  const DRAWN = new Set(['img', 'svg', 'canvas', 'video', 'iframe', 'object', 'embed', 'input', 'button', 'select', 'textarea', 'meter', 'progress']);
+  /** Does el itself draw anything, apart from what is in it? */
+  function draws(el) {
+    const cs = getComputedStyle(el);
+    const box = (st, own) => paints(own, st) || st.boxShadow !== 'none' || (st.backdropFilter ?? 'none') !== 'none'
+      || ['Top', 'Right', 'Bottom', 'Left'].some((k) => parseFloat(st[`border${k}Width`]) > 0 && opaque(st[`border${k}Color`]));
+    return DRAWN.has(el.localName) || box(cs, el) || [...el.childNodes].some((n) => n.nodeType === 3 && n.data.trim())
+      || ['::before', '::after'].some((p) => {
+        const st = getComputedStyle(el, p);
+        return !/^(none|normal)$/.test(st.content) && (!/^(""|'')$/.test(st.content) || box(st, el));
+      });
+  }
+  /** What draws something in el, the outermost of each. */
+  function* drawers(el) {
+    for (const k of flatKids(el)) if (k.nodeType === 1) { if (draws(k)) yield k; else yield* drawers(k); }
+  }
+
+  /** The part of `box` in which something of el or in it can be seen, or null. (Many a box of the size of the window has only a button in a corner.) */
+  function drawnPart(el, box, end) {
+    let out = null;
+    let n = 0;
+    const look = (e) => {
+      const r = meet(e.getBoundingClientRect(), box);
+      if (!(r.right - r.left >= 1 && r.bottom - r.top >= 1) || !draws(e) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return;
+      out = around(out, r);
+    };
+    look(el);
+    for (const e of allInside(el)) {
+      if (++n > 500 || performance.now() > end) break;
+      look(e);
+    }
+    return out;
+  }
+
+  /**
+   * Does c lie over what scrolls in el, or behind it (a background that stays in place)? Looked up at points of
+   * `part`, the part of the box that c is in. own: c is in el: then el itself is always behind it. floats: all that
+   * may lie over it. reached(): can el be found at any point at all?
+   */
+  function liesOver(c, el, { own, part }, floats, reached) {
+    const seeThrough = getComputedStyle(c).pointerEvents === 'none' ? drawAs([c], { pointerEvents: 'auto' })[0] : null;
+    let [over, under, met] = [0, 0, 0];
+    const content = (h) => (own ? h !== el : true) && showsIn(el, h) && !showsIn(c, h) && !floats.some((f) => showsIn(f.e, h)) && !isAside(h);
+    for (const fx of [0.1, 0.5, 0.9]) {
+      for (const fy of [0.1, 0.5, 0.9]) {
+        const hits = stackAt(part.left + (part.right - part.left) * fx, part.top + (part.bottom - part.top) * fy);
+        const i = hits.findIndex((h) => showsIn(c, h));
+        if (i < 0) continue;
+        met++;
+        if (hits.slice(0, i).some(content)) under++;
+        else if (hits.slice(i).some(content)) over++;
+      }
+    }
+    seeThrough?.cancel();
+    const size = ((part.right - part.left) * (part.bottom - part.top)) / (el.clientWidth * el.clientHeight);
+    // Around an open dialog nothing can be found by points: then what may lie over el is taken to do so.
+    // Else what is found at no point can't be seen (it is cut off, or under the dialog that el is in).
+    if (!reached()) return c.matches(ON_TOP) || size <= 0.5;
+    if (!met) return false;
+    // Something big that the mouse goes through is no more than a pattern or a shade; and something big with
+    // nothing under it is the background.
+    if (size > 0.5 && (seeThrough || !over)) return false;
+    return over > 0 || !under;
+  }
+
+  /** The smallest box around both. */
+  const around = (a, b) => (a ? { left: Math.min(a.left, b.left), top: Math.min(a.top, b.top), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) } : b);
+
+  /**
+   * Put aside what stays in place while el scrolls, and has not been so far. at: { first, last }: is this the
+   * first part of the picture, the last? Returns whether anything has changed, and where in the box those things
+   * are that only are in the last part (foot, if this is it).
+   */
+  function putAside(el, box, at) {
+    clearTimeout(asideFor);
+    asideFor = setTimeout(scrollerRestore, 30_000); // (longer than a picture may take; the debugger may have been let go of)
+    const end = performance.now() + 300;
+    const area = { left: box.left, top: box.top, right: box.left + box.width, bottom: box.top + box.height };
+    const cs = getComputedStyle(el);
+    const getsOut = cs.position === 'static' && !holdsAll(cs); // what is position: absolute in it
+    const stuck = [];
+    const floats = []; // { e, own, part: where it can be seen }
+    let changed = false;
+    let within = null;
+    let n = 0;
+    for (const e of allInside(document.documentElement)) {
+      if ((++n % 64 === 0 && performance.now() > end) || floats.length >= 100) break; // (the next look finds more)
+      if (within) {
+        if (showsIn(within, e)) continue;
+        within = null;
+      }
+      const { position, top, bottom } = getComputedStyle(e);
+      if (!/sticky|fixed|absolute/.test(position)) continue;
+      const known = aside.get(e);
+      if (known || notAside.has(e)) {
+        if (known?.where !== 'flow') within = e;
+        continue;
+      }
+      const own = e !== el && showsIn(el, e);
+      if (position === 'sticky' && own) {
+        if (top === 'auto' && bottom === 'auto') continue;
+        let p = flatParent(e);
+        while (p && p !== el && !SCROLLS.test(getComputedStyle(p).overflowX + getComputedStyle(p).overflowY)) p = flatParent(p);
+        if (p === el) stuck.push(e); // (else it sticks in a box of its own, which stays as it is)
+        continue;
+      }
+      if (own ? (position === 'absolute' && !getsOut) || [...holders(e)].some(([p]) => p === el) : showsIn(e, el)) continue;
+      const part = drawnPart(e, area, end);
+      if (!part) continue;
+      floats.push({ e, own, part });
+      within = e;
+    }
+    drawAs(stuck, { top: 'auto', bottom: 'auto' }).forEach((a, i) => {
+      aside.set(stuck[i], { where: 'flow', anims: a && [a], fails: !a, desc: tagDesc(stuck[i]) });
+      changed ||= !!a;
+    });
+    const last = performance.now() + 500;
+    let found = null;
+    const reached = () => (found ??= [0.1, 0.5, 0.9].some((x) => [0.1, 0.5, 0.9].some((y) => stackAt(box.left + box.width * x, box.top + box.height * y).some((h) => showsIn(el, h)))));
+    const add = ({ e, own, part }) => {
+      const upper = (part.top + part.bottom) / 2 <= (area.top + area.bottom) / 2;
+      aside.set(e, { where: own ? (upper ? 'first' : 'last') : 'out', anims: null, late: own && upper && !at.first, desc: tagDesc(e) });
+    };
+    for (const f of floats) {
+      if (performance.now() > last) break;
+      if (liesOver(f.e, el, f, floats, reached)) { add(f); continue; }
+      notAside.add(f.e);
+      // A box over all of it that draws nothing itself: often it holds several small things.
+      if (draws(f.e)) continue;
+      let left = 30;
+      for (const e of drawers(f.e)) {
+        if (--left < 0 || performance.now() > last) break;
+        const part = drawnPart(e, area, last);
+        if (part && liesOver(e, el, { own: f.own, part }, floats, reached)) add({ e, own: f.own, part });
+      }
+    }
+    let foot = null;
+    const away = [];
+    for (const [e, v] of aside) {
+      v.showing = false;
+      if (v.where === 'flow' || v.fails) continue;
+      if ((v.where === 'first' && at.first) || (v.where === 'last' && at.last)) {
+        changed ||= !!v.anims;
+        v.anims?.forEach((a) => a.cancel());
+        v.anims = null;
+        const part = drawnPart(e, area, performance.now() + 100);
+        v.showing = !!part;
+        if (part && v.where === 'last') foot = around(foot, part);
+      } else if (!v.anims) {
+        away.push(e);
+      }
+    }
+    const hidden = hide(away);
+    for (const e of away) {
+      const v = aside.get(e);
+      v.anims = hidden.get(e) ?? null;
+      v.fails = !v.anims;
+      changed ||= !v.fails;
+    }
+    if (foot) { // relative to the box, and with room for shadows
+      const c = meet({ left: foot.left - 24, top: foot.top - 24, right: foot.right + 24, bottom: foot.bottom + 24 }, area);
+      foot = { left: c.left - area.left, top: c.top - area.top, right: c.right - area.left, bottom: c.bottom - area.top };
+    }
+    return { changed, foot };
+  }
+
+  /**
+   * What hides part of the box at a scroll step, in px from its top and bottom edges, apart from what has been put aside:
+   * - top / bottom: sticky or fixed bars inside the element, stuck to its edge, that could not be put
+   *   aside (part of the content: shown once, at the top / bottom of the stitched image);
    * - topOut / bottomOut: things outside it floating over it, e.g. a cookie banner (not part of
    *   it: the rows under them are taken from another step, or reported as not captured);
    * - over: descriptions of those outside things.
    */
   function edgeBars(el, box) {
     const res = { top: 0, bottom: 0, topOut: 0, bottomOut: 0, over: [] };
-    const xs = [0.1, 0.5, 0.9].map((f) => box.left + box.width * f);
     const bottomEdge = box.top + box.height;
     // Inside: stuck to an edge.
-    for (const [y, atTop] of box.cut ? [[box.top + 1, true]] : [[box.top + 1, true], [bottomEdge - 2, false]]) {
-      for (const x of xs) {
-        for (const h of document.elementsFromPoint(x, y)) {
-          if (h === el || !composedContains(el, h)) continue;
-          for (let p = h; p && p !== el; p = parentOf(p)) {
-            const pos = getComputedStyle(p).position;
-            if (pos !== 'sticky' && pos !== 'fixed') continue;
-            const r = p.getBoundingClientRect();
-            if (atTop && r.top <= box.top + 1) res.top = Math.max(res.top, r.bottom - box.top);
-            if (!atTop && r.bottom >= bottomEdge - 1) res.bottom = Math.max(res.bottom, bottomEdge - r.top);
-          }
-        }
-      }
+    for (const [e, v] of aside) {
+      if (!v.fails || v.where === 'out') continue;
+      const r = e.getBoundingClientRect();
+      if (r.top <= box.top + 1 && r.bottom > box.top) res.top = Math.max(res.top, r.bottom - box.top);
+      if (!box.cut && r.bottom >= bottomEdge - 1 && r.top < bottomEdge) res.bottom = Math.max(res.bottom, bottomEdge - r.top);
     }
     // Outside: whatever is on top anywhere in the top and bottom 40% of the box. Columns closer
     // than a third of the width apart, so that anything across a third of it is seen.
+    // (Nearly all of that has been put aside. On a page with very many positioned things one point can take ms.)
     const band = box.height * 0.4;
     const over = new Map();
+    const end = performance.now() + 300;
     const cols = [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95].map((f) => box.left + box.width * f);
-    for (let dy = 1; dy <= band; dy += 8) {
+    for (let dy = 1; dy <= band && performance.now() < end; dy += 8) {
       for (const [y, atTop] of [[box.top + dy, true], [bottomEdge - 1 - dy, false]]) {
         if (!atTop && box.cut) continue;
         for (const x of cols) {
           // A frame floating over it counts as one thing (positions inside it are its own).
-          const hit = pageElementFromPoint(x, y);
-          if (!hit || composedContains(el, hit) || composedContains(hit, el)) continue;
+          const hit = stackAt(x, y).find((h) => !isAside(h));
+          if (!hit || showsIn(el, hit) || showsIn(hit, el)) continue;
           // Something as big as the page (a backdrop, a transparent layer) can't be avoided by
           // scrolling: name it only.
           if (hit.getBoundingClientRect().height > band) { over.set(hit, tagDesc(hit)); continue; }
           // The floating thing that covers this point: the hit element, or an ancestor around it
           // that is still band-sized and visibly paints (a transparent wrapper hides nothing).
           let bar = hit;
-          for (let p = parentOf(hit); p && !composedContains(p, el); p = parentOf(p)) {
+          for (let p = flatParent(hit); p && !showsIn(p, el); p = flatParent(p)) {
             const pr = p.getBoundingClientRect();
             if (pr.height > band || pr.width > box.width * 1.5 + 40) break;
             if (paints(p)) bar = p;
@@ -3503,7 +3738,16 @@ export function cctetherPageLib() {
     return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top), cut: bottom < r.top + el.clientTop + el.clientHeight - 1 };
   }
 
+  /**
+   * The long picture being taken, or null: { n: which one, el: what is scrolled for it, was: its scrollTop before,
+   * now: where it was scrolled to last, around: what was scrolled to bring it into the window, { el, was, now },
+   * each [left, top] }.
+   */
+  let taking = null;
+  let pictures = 0;
+
   function scrollerInfo(o) {
+    scrollerRestore(); // after one that could not (the user paused in the middle of it)
     const el = resolve(o);
     if (el.__error) return el;
     const se = document.scrollingElement || document.documentElement;
@@ -3518,37 +3762,84 @@ export function cctetherPageLib() {
       return ERR('bad_args', `${label(el)} does not scroll vertically (its content fits). Screenshot it without full_page, or pass the element that scrolls.`);
     }
     if (!(el.clientWidth > 0 && el.clientHeight > 0)) return ERR('no_element', `${label(el)} has no visible area.`);
-    // Its top edge must be on screen: rows above the viewport could never be captured.
+    // Its top edge must be on screen: rows above the viewport could never be captured. And enough of
+    // it: with a few rows at the window's edge it would take a capture for each of those few. In the
+    // middle, if it fits, where a bar that stays at the top of the page doesn't hide its first rows.
     const r = el.getBoundingClientRect();
-    let moved = false;
-    if (r.top < 0 || r.top >= vh() || r.left < 0 || r.left >= vw()) {
-      try { el.scrollIntoView({ block: 'start', inline: 'start', behavior: 'instant' }); } catch { el.scrollIntoView(true); }
-      moved = true;
+    const fits = r.height <= vh();
+    const little = r.bottom > vh() + 1 && (fits || vh() - r.top < vh() / 2);
+    let around = [];
+    if (r.top < 0 || r.top >= vh() || r.left < 0 || r.left >= vw() || little) {
+      for (let p = parentOf(el); p; p = parentOf(p)) around.push({ el: p, was: [p.scrollLeft, p.scrollTop] });
+      try { el.scrollIntoView({ block: fits ? 'center' : 'start', inline: 'start', behavior: 'instant' }); } catch { el.scrollIntoView(true); }
+      around = around.map((p) => ({ ...p, now: [p.el.scrollLeft, p.el.scrollTop] })).filter(({ was, now }) => was.join() !== now.join());
     }
     const box = scrollBox(el);
-    if (box.width < 1 || box.height < 1) return ERR('no_element', `${tagDesc(el)} could not be scrolled into the viewport.`);
-    return { ref: ref(el), desc: tagDesc(el), top: el.scrollTop, height: el.scrollHeight, moved, doc: docToken };
+    asideFor = setTimeout(scrollerRestore, 30_000);
+    taking = { n: ++pictures, el, was: el.scrollTop, now: el.scrollTop, around };
+    if (box.width < 1 || box.height < 1) {
+      scrollerRestore();
+      return ERR('no_element', `${tagDesc(el)} could not be scrolled into the viewport.`);
+    }
+    return { ref: ref(el), desc: tagDesc(el), height: el.scrollHeight, doc: docToken, n: taking.n };
   }
 
-  /** Scroll the element to `top` and report where it really is, its box, and its edge bars. */
+  /**
+   * Scroll the element to o.top (if given), put aside what stays in place (first: for the first part of the
+   * picture) and report where it really is, its box, and its edge bars. changed: something was put aside or back
+   * now; foot: where in the box the things are that are only in the last part, if this is it (atEnd); bars: only
+   * without o.top (right after scrolling, the page has not reacted to it yet). Names of what stays in place:
+   * showing: in this part; floats: all of it, with late: that which began to only after the first part; again:
+   * can't be put aside, and may be in more than one part.
+   */
   function scrollerStep(o) {
     const el = resolve({ ref: o.ref, doc: o.doc });
     if (el.__error) return el;
-    try { el.scrollTo({ top: o.top, behavior: 'instant' }); } catch { el.scrollTop = o.top; }
+    if (o.top != null) {
+      try { el.scrollTo({ top: o.top, behavior: 'instant' }); } catch { el.scrollTop = o.top; }
+    }
+    if (taking) taking.now = el.scrollTop;
     const box = scrollBox(el);
+    const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+    const { changed, foot } = putAside(el, box, { first: o.first, last: atEnd });
+    const bars = o.top == null ? edgeBars(el, box) : null;
+    // What can't be put aside, and has moved among the rest since the last look. (Bars at the edge are kept out of the
+    // other parts, see edgeBars(), which finds what comes from outside in the upper and lower 40%.)
+    const band = box.height * 0.4;
+    for (const [e, v] of aside) {
+      if (!v.fails) continue;
+      const r = e.getBoundingClientRect();
+      const [above, below] = [r.top - box.top, box.top + box.height - r.bottom];
+      const y = above + el.scrollTop;
+      const kept = v.where === 'out' ? above <= band || below <= band : (above <= 1 || below <= 1) && r.height <= band;
+      if (Math.abs(y - (v.y ?? y)) > 2 && !kept) v.again = true;
+      v.y = y;
+    }
+    const names = (f) => [...new Set([...aside.values()].filter(f).map((v) => v.desc))].slice(0, 20);
     return {
-      top: el.scrollTop, height: el.scrollHeight, box, bars: edgeBars(el, box),
+      top: el.scrollTop, height: el.scrollHeight, atEnd, box, bars, changed, foot,
+      showing: names((v) => v.showing),
+      floats: names((v) => v.where !== 'flow' && !v.fails && !v.late),
+      late: names((v) => v.late && !v.fails),
+      again: names((v) => v.again),
       scrollX: window.scrollX, scrollY: window.scrollY, doc: docToken,
     };
   }
 
-  /** Put the scroll position back, unless someone else moved it meanwhile. */
-  function scrollerRestore(o) {
-    const el = o.doc === docToken ? refEl(o.ref) : null;
-    if (!el) return false;
-    if (Math.abs(el.scrollTop - o.expect) > 2) return false;
-    try { el.scrollTo({ top: o.top, behavior: 'instant' }); } catch { el.scrollTop = o.top; }
-    return true;
+  /**
+   * Put everything that was put aside back, and the scroll positions, unless someone else has moved them meanwhile.
+   * n: after this picture, so not if another one is being taken by now.
+   */
+  function scrollerRestore(n) {
+    if (n != null && n !== taking?.n) return;
+    asideOver();
+    if (!taking) return;
+    const { el, was, now, around } = taking;
+    taking = null;
+    for (const p of [...around, { el, was: [el.scrollLeft, was], now: [el.scrollLeft, now] }]) {
+      if (Math.abs(p.el.scrollLeft - p.now[0]) > 2 || Math.abs(p.el.scrollTop - p.now[1]) > 2) continue;
+      try { p.el.scrollTo({ left: p.was[0], top: p.was[1], behavior: 'instant' }); } catch { [p.el.scrollLeft, p.el.scrollTop] = p.was; }
+    }
   }
 
   /** Does a frame's document scroll vertically (as a whole)? */
@@ -3568,7 +3859,7 @@ export function cctetherPageLib() {
     const seen = new Set();
     for (const [fx, fy] of [[0.5, 0.5], [0.3, 0.6], [0.7, 0.6], [0.5, 0.8]]) {
       const h = deepHit(vw() * fx, vh() * fy);
-      for (let p = h.el; p && !isRootEl(p); p = parentOf(p)) {
+      for (let p = h.el; p && !isRootEl(p); p = flatParent(p)) {
         if (seen.has(p)) continue;
         seen.add(p);
         const cs = getComputedStyle(p);
@@ -4042,7 +4333,10 @@ export function cctetherPageLib() {
     const f = api[k];
     api[k] = (...a) => {
       let r;
-      try { r = f(...a); } finally { cache = {}; }
+      // Whatever else is asked meanwhile is about the page as it really is, not as it is drawn for a long picture.
+      const away = k.startsWith('scroller') ? [] : [...aside.values()].flatMap((v) => v.anims ?? []);
+      away.forEach((x) => x.cancel());
+      try { r = f(...a); } finally { cache = {}; away.forEach((x) => x.pause()); }
       return r instanceof Promise ? r.finally(() => { cache = {}; }) : r;
     };
   }
@@ -4051,14 +4345,15 @@ export function cctetherPageLib() {
 
 /**
  * Function declaration for Runtime.callFunctionOn(executionContextId = the cctether world).
- * Installs the library on first use (per document) and calls one of its functions.
+ * Installs the library on first use (per document) and calls one of its functions. isNew: the first call of a session.
  */
-export const LIB_CALL = `function (name, args) {
+export const LIB_CALL = `function (name, args, isNew) {
   let lib = globalThis.__cctether;
   if (!lib) {
     lib = (${cctetherPageLib.toString()})();
     Object.defineProperty(globalThis, '__cctether', { value: lib, enumerable: false });
   }
+  if (isNew) lib.scrollerRestore();
   return lib[name](...args);
 }`;
 

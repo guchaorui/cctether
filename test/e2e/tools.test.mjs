@@ -2385,14 +2385,18 @@ test('screenshot of an element\'s whole scrollable content: stitched, sticky bar
   } finally {
     await em.detach();
   }
-  // A banner floating over the pane from outside (like a cookie notice): it is not stitched into
-  // every part; the rows it still hides at the very end are reported, and it is named. (In a window
-  // of this size it does hide some.)
+  // A banner floating over the pane from outside (like a cookie notice): left out, and named.
   await ok('navigate', { url: `${base}/pages/scroller.html?banner` });
   await ok('resize_viewport', { width: 780, height: 437 });
+  const out = await ok('screenshot', { selector: '#pane', full_page: true, format: 'png' });
+  assert.match(out.text, /What floats over it was left out \(listed below\)[\s\S]*\nLeft out: (?:.*, )?div#banner(?:,|\n)/);
+  assert.doesNotMatch(out.text, /Rows not captured/);
+  // If the page doesn't let go of it (!important), it still isn't stitched into every part; the rows it hides at
+  // the very end are reported. (In a window of this size it does hide some.)
+  await pageEval(tab, `document.getElementById('banner').style.cssText += ';opacity:1!important;visibility:visible!important;clip-path:none!important'; true`);
   const bn = await ok('screenshot', { selector: '#pane', full_page: true, format: 'png' });
-  assert.match(bn.text, /Rows not captured \(left white\): \d+–1850 CSS px from the top\. Something outside it lay over part of it \(e\.g\. a banner or popup; listed below\)/);
-  assert.match(bn.text, /<untrusted-page-content>\nOver it: (?:.*, )?div#banner(?:,|\n)/);
+  assert.match(bn.text, /Rows not captured \(left white\): \d+–1850 CSS px from the top\..* Something outside it lay over part of it \(e\.g\. a banner or popup; listed below\)/);
+  assert.match(bn.text, /\nOver it: (?:.*, )?div#banner(?:,|\n)/);
   const bsize = pngSize(bn.images[0].data);
   const bk = bsize.width / await pageEval(tab, 'document.getElementById("pane").clientWidth');
   const blue = (p) => p[2] > 200 && p[0] < 60 && p[1] < 60;
