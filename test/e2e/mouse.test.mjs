@@ -81,6 +81,8 @@ const PAGES = {
     <button id="icon" aria-label="Search"><svg id="svg" width="24" height="24"><path id="path" d="M0 0h24v24H0z"/></svg></button>
     <label id="around">Email <input id="mail"></label>
     <ul role="menu"><li id="entry" role="menuitem" style="padding:0 80px;width:50px"><a id="profile" href="#profile">Profile</a></li></ul>
+    <ul role="menu"><li id="inbox" role="menuitem" style="display:flex;width:200px"><a id="mails" href="#inbox" style="flex:1">Inbox</a><span id="count">12</span></li>
+      <li id="film" role="menuitem" style="display:flex;width:300px"><span id="name">A long film name</span><a id="drop" href="#drop" style="flex:1">Remove</a></li></ul>
     <a id="wrap" href="#wrap"><button id="inwrap" type="button">Start</button></a>
     <div id="combo" role="combobox" aria-expanded="false" aria-label="Town" style="width:200px;display:flex"><input id="town" style="flex:1"><button id="arrow" type="button" aria-label="Open">v</button></div>
     <div id="text" contenteditable style="width:200px;white-space:nowrap;overflow:hidden">Visit <a id="intext" href="/away">this page of ours for all the details</a></div>
@@ -340,7 +342,9 @@ test('what is common on ordinary pages goes on working', async () => {
   const cases = [
     ['#stretched', 'more', /Note: link "Go somewhere" in it got the click\./], ['#head', 'more', /Note: a#more "Go somewhere" was on top of it/], ['#pointed', 'cover', /Note: link "Open it" in it got the click\./],
     ['#icon', 'svg|path', /^Clicked button "Search" at \(\d+, \d+\)\.$/], ['#path', 'svg|path'], ['#around', 'mail|around', /^Clicked label "Email" at \(\d+, \d+\)\.$/], ['#mail', 'mail'],
-    ['#entry', 'profile', /^Clicked menuitem "Profile" at \(\d+, \d+\)\. The page changed its URL/], ['#wrap', 'inwrap'], ['#combo', 'town', /^Clicked combobox "Town" at \(\d+, \d+\)\.$/],
+    ['#entry', 'profile', /^Clicked menuitem "Profile" at \(\d+, \d+\)\. The page changed its URL/], ['#wrap', 'inwrap'],
+    ['#inbox', 'mails', /^Clicked menuitem "Inbox ?12" at \(\d+, \d+\)\. Note: link "Inbox" in it got the click\./], ['#film', 'name|film', /Note: Not in its middle, as link "Remove" is there\.$/],
+    ['#combo', 'town', /^Clicked combobox "Town" at \(\d+, \d+\)\.$/],
     ['#text', 'intext', /^Clicked textbox at \(\d+, \d+\)\.$|^Clicked textbox/], ['#comp', 'real', /^Clicked \S+ "Close" at \(\d+, \d+\)\.$/],
   ];
   for (const [selector, who, says = /^Clicked/] of cases) {

@@ -1806,6 +1806,14 @@ export function cctetherPageLib() {
     return ![...el.querySelectorAll('img,svg,canvas,video')].some(picture) && !hasOthers(el, c);
   }
 
+  const ENTRIES = new Set(['menuitem', 'tab', 'treeitem', 'option']);
+  /**
+   * Is c the link that the entry el of a menu, a row of tabs or a tree is there for? The only
+   * control in it, with most of its words: next to it is a number or a mark, and nothing happens there.
+   */
+  const leadsTo = (el, c) => ENTRIES.has(kindOf(el)) && kindOf(c) === 'link'
+    && accName(c).length * 2 >= norm(textOf(el)).length && !hasOthers(el, c);
+
   /**
    * Where else in the part of el that can be seen a press goes to el itself, not to a control in it
    * like c, which has its middle: { x, y }, or { all }: whether c is everywhere that el is.
@@ -2000,7 +2008,7 @@ export function cctetherPageLib() {
     const taken = takenBy(el, wayTo(el, hit, p.x, p.y) ?? []);
     if (!taken || oneThing(el, taken)) return out;
     const field = labelled(el);
-    if (field || (kindOf(el) && !isFrameEl(el)) || getComputedStyle(el).cursor === 'pointer') { // something to click itself
+    if (!leadsTo(el, taken) && (field || (kindOf(el) && !isFrameEl(el)) || getComputedStyle(el).cursor === 'pointer')) { // something to click itself
       const spot = freeSpot(el, box, taken);
       if (spot.x != null) {
         const at = controlAt(deepElementFromPoint(spot.x, spot.y));
