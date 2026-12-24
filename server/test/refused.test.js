@@ -11,6 +11,9 @@ import { startGateway, rawClient, tcpClient, makeExtension, wsFrame, sleep, unti
 const EVIL = 'https://not-allowed.example';
 const hello = () => ({ t: 'hello', proto: PROTO, cn: b64u(randomBytes(32)) });
 
+/** Not awaited: it waits until the clients are gone, and those are ended in later hooks. */
+const finallyClose = (t, g) => t.after(() => { g.gw.close(); });
+
 /** Each of these clients has been told off: the service's close frame has arrived. */
 const allRefused = (clients) => until(() => clients.every((c) => c.frames.some((f) => f.opcode === 8)));
 
@@ -38,7 +41,7 @@ const WAYS = [
 
 test('a client that was turned away and never answers is cut off after about a second', async (t) => {
   const g = await startGateway({ handshakeTimeoutMs: 300 });
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   await Promise.all(WAYS.map(async ([name, act, status, code, error]) => {
     const c = await act(g);
     t.after(() => c.socket.destroy());
@@ -58,7 +61,7 @@ test('a client that was turned away and never answers is cut off after about a s
 
 test('too many handshakes at once: the ones turned away with a 503 are cut off too', async (t) => {
   const g = await startGateway({ handshakeTimeoutMs: 20_000 });
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   const waiting = Array.from({ length: 16 }, () => tcpClient(g.port));
   t.after(() => waiting.forEach((c) => c.socket.destroy()));
   await until(() => waiting.every((c) => c.status === 101));
@@ -72,7 +75,7 @@ test('too many handshakes at once: the ones turned away with a 503 are cut off t
 
 test('an ordinary client gets the reason and the close code, and is not kept waiting', async (t) => {
   const g = await startGateway({ refusedLingerMs: 8000 });
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   for (const [origin, first, code, error] of [
     [EVIL, null, 4403, 'origin_rejected'],
     [undefined, { ...hello(), proto: 0 }, 4426, 'update_extension'],
@@ -92,7 +95,7 @@ test('what a client sends after it was turned away is not kept in memory', async
   setFlagsFromString('--expose_gc');
   const gc = runInNewContext('gc');
   const g = await startGateway({ refusedLingerMs: 60_000 }); // long, to measure without hurry
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   const memory = async () => { await sleep(300); gc(); await sleep(50); gc(); return process.memoryUsage().arrayBuffers; };
   const N = 40;
   const start = wsFrame(Buffer.alloc(0), { length: 1_000_000 }); // a frame that says 1,000,000 bytes and never ends
@@ -121,7 +124,7 @@ test('what a client sends after it was turned away is not kept in memory', async
 
 test('refused connections take none of the 16 places: the user\'s own browser still gets in', async (t) => {
   const g = await startGateway({ refusedLingerMs: 60_000 });
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   const refused = Array.from({ length: 40 }, () => tcpClient(g.port, { origin: EVIL }));
   t.after(() => refused.forEach((c) => c.socket.destroy()));
   await allRefused(refused);
@@ -133,7 +136,7 @@ test('refused connections take none of the 16 places: the user\'s own browser st
 
 test('a frame that breaks the rules harms nobody, whenever it comes', async (t) => {
   const g = await startGateway({ handshakeTimeoutMs: 20_000, refusedLingerMs: 200 });
-  t.after(() => g.gw.close());
+  finallyClose(t, g);
   const broken = Buffer.from([0xf1, 0x80, 0, 0, 0, 0]); // reserved bits set
   const huge = wsFrame(Buffer.alloc(0), { length: 1024 * 1024 + 1 });
   for (const bad of [broken, huge]) {

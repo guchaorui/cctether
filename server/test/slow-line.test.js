@@ -59,7 +59,7 @@ test('bytes alone don\'t keep a connection: without a whole frame it still ends 
   assert.equal(pongs(b).length, n, 'none after the end');
 });
 
-test('fragments going out count as sending; nothing listens on the socket once the connection is over', async () => {
+test('fragments going out count as sending; nothing listens on the socket once the connection is over', async (t) => {
   const [up, down] = [randomBytes(32), randomBytes(32)];
   const reader = new SessionCipher(up, down);
   const sent = []; // { t, at }
@@ -75,6 +75,7 @@ test('fragments going out count as sending; nothing listens on the socket once t
   const c = new BrowserConnection(ws, new SessionCipher(down, up), '127.0.0.1', '9.9.9', () => {}, { socket, quietMs: 150 });
   c.start();
   const bytes = setInterval(() => socket.emit('data', Buffer.from('x')), 10);
+  t.after(() => clearInterval(bytes));
   const call = c.call('upload_file', { data: 'A'.repeat(300_000) }, 10_000, { fragments: true }).catch((e) => e.code);
   await until(() => count('frag') === 19);
   await until(() => sent.at(-1).t === 'pong', 5000, 'no pong after the fragments');
@@ -83,7 +84,6 @@ test('fragments going out count as sending; nothing listens on the socket once t
   c.close(4503, 'shutdown');
   assert.equal(socket.listenerCount('data'), 0);
   assert.equal(await call, 'disconnected');
-  clearInterval(bytes);
 });
 
 /** A TCP relay that passes client → server bytes at `rate` bytes/s, and makes the client wait. */
