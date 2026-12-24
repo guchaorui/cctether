@@ -2208,13 +2208,19 @@ export function cctetherPageLib() {
   /**
    * Right before Backspace: may it be pressed? In an editable area only if all of its text is
    * selected and nothing outside it: a page can take the select-all keys for something else, for
-   * all its cells or cards, and Backspace would delete those. { nothing: true }: it has no text.
+   * all its cells or cards, and Backspace would delete those. The same for the text an unknown
+   * editor keeps in its EditContext, if it does. { nothing: true }: it has no text.
    */
   function clearReady(o) {
     const t = ready(o);
     if (t.__error) return t;
     // (Backspace in an empty box can go on to what is before it, such as the last tag.)
     if (t.kind === 'field' && !fieldLeft(t.el)) return { nothing: true };
+    const missed = () => ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+    if (t.kind === 'code' && !t.code.line) {
+      const { text, selectionStart: a, selectionEnd: b } = t.el.editContext;
+      return SEEN_RE.test(text.slice(0, Math.min(a, b)) + text.slice(Math.max(a, b))) ? missed() : { ok: true };
+    }
     if (t.kind !== 'rich') return { ok: true };
     const { host } = t;
     const sel = selectionAt(host);
@@ -2223,7 +2229,7 @@ export function cctetherPageLib() {
     const range = sel?.rangeCount ? sel.getRangeAt(0) : null;
     const all = range && !range.collapsed && host.contains(range.startContainer) && host.contains(range.endContainer)
       && (!ends || (range.comparePoint(...ends.first) === 0 && range.comparePoint(...ends.last) === 0));
-    return all ? { ok: true } : ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+    return all ? { ok: true } : missed();
   }
 
   /** After Backspace: how much text is left (1: some). */
@@ -2232,7 +2238,8 @@ export function cctetherPageLib() {
     if (t.__error) return t;
     if (t.kind === 'field') return { left: fieldLeft(t.el) };
     if (t.kind === 'rich') return { left: textEnds(t.host) ? 1 : 0 };
-    const lines = shownLines(t.code);
+    // (One without lines was read before, from its EditContext or what it shows: nothing there now is an answer, too.)
+    const lines = shownLines(t.code) ?? (t.code.line ? null : ['']);
     return { left: lines && lines.length === 1 && !SEEN_RE.test(lines[0].replace(/[¶¤·]/g, '')) ? 0 : 1 };
   }
 

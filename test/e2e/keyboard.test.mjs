@@ -65,6 +65,15 @@ const PAGES = {
     <script>let gone = 0; tags.addEventListener('selectionchange', () => { if (tags.selectionEnd > tags.selectionStart) tags.value = ''; }); tags.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !tags.value) gone++; });</script>`),
   '/framed': page('Framed', `<iframe id="f" title="Mail" src="/mail" style="width:400px;height:120px"></iframe>`),
   '/mail': '<!doctype html><title>Mail</title><body contenteditable>Dear all</body>',
+  // Two that keep their EditContext up to date: a text drawn on a canvas, and a sheet, where select-all is about the cells.
+  '/context-kept': page('Kept', `
+    <canvas id="note" tabindex="0" role="textbox" aria-label="Note" width="90" height="60"></canvas> <canvas id="cells" tabindex="0" role="textbox" aria-label="Cells" width="90" height="60"></canvas>
+    <script>
+    const sheet = { cells: ['Ford', 'Volvo'], all: false };
+    const note = document.getElementById('note'); const cells = document.getElementById('cells');
+    for (const [el, text] of [[note, 'old note'], [cells, 'Ford']]) { el.editContext = new EditContext({ text, selectionStart: text.length, selectionEnd: text.length }); }
+    note.addEventListener('keydown', (e) => { const c = note.editContext; if ((e.ctrlKey || e.metaKey) && e.key === 'a') c.updateSelection(0, c.text.length); if (e.key === 'Backspace') { c.updateText(c.selectionStart, c.selectionEnd, ''); c.updateSelection(c.selectionStart, c.selectionStart); } });
+    cells.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'a') sheet.all = true; if (e.key === 'Backspace') { sheet.cells = sheet.cells.map((c, i) => (sheet.all || !i ? '' : c)); cells.editContext.updateText(0, 9, ''); } });</script>`),
   // What has the focus but is no text field: keys do things to the cells and rows.
   '/cells': page('Cells', `
     <table id="grid" role="grid" tabindex="0" aria-label="Sheet"><tr><td>Ford</td><td>Volvo</td></tr><tr><td>10</td><td>11</td></tr></table>
@@ -430,6 +439,14 @@ test('an editor of its own make with an EditContext: cleared if what it shows ca
   assert.deepEqual(await inPage('[keys, texts.can]'), [[], 'secret plan']);
   assert.match(await ok('type', { selector: '#can', text: '!' }), /^Sent 1 character to textbox "Drawn"\. cctether can't read what it shows now: take a screenshot\.$/);
   assert.equal(await inPage('texts.can'), 'secret plan!');
+  await ok('close_tab', { tab });
+
+  // What the EditContext holds and has selected counts, if the editor keeps it up to date.
+  await open('/context-kept');
+  assert.equal(await ok('type', { selector: '#note', text: 'new', clear: true }), 'Sent 3 characters to textbox "Note" (after clearing it). cctether can\'t read what it shows now: take a screenshot.');
+  assert.equal(await inPage('note.editContext.text'), 'new');
+  assert.match(await fails('type', { selector: '#cells', text: 'x', clear: true }, 'no_element'), /^Could not clear textbox "Cells": the select-all keys did not select its text .* Nothing was deleted or typed\./);
+  assert.deepEqual(await inPage('sheet.cells'), ['Ford', 'Volvo']);
 });
 
 // ---- terminals ---------------------------------------------------------------------------------------
