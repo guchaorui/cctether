@@ -102,10 +102,13 @@ export function applyStatic(root, t) {
 export function afterPress(draw) {
   let press = null;
   let due = false;
+  const render = () => { if (press === null) draw(); else due = true; };
   const release = () => {
     clearTimeout(press);
     press = null;
-    if (due) setTimeout(draw); // after the click, which comes right behind the release
+    // After the click, which comes right behind the release. On a busy computer the next press can
+    // come before that, too: then after that one.
+    if (due) setTimeout(render);
     due = false;
   };
   const hold = () => { clearTimeout(press); press = setTimeout(release, 5000); };
@@ -116,7 +119,7 @@ export function afterPress(draw) {
   on(['keydown'], (e) => { if (e.key === ' ') hold(); });
   on(['keyup'], (e) => { if (e.key === ' ') release(); });
   addEventListener('blur', release); // (of the window only: not capturing)
-  return () => { if (press === null) draw(); else due = true; };
+  return render;
 }
 
 // ---------------------------------------------------------------------------------------------

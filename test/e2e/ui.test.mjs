@@ -198,6 +198,25 @@ test('an update is shown although the release of the button is never reported', 
   }
 });
 
+test('Pause counts also when it is pressed right after another click, on a computer too busy to have drawn an update in between', async () => {
+  for (const url of [POPUP, OPTIONS]) {
+    await setState();
+    await open(url);
+    await catchMessages('setPaused');
+    const [beside, at] = [{ x: 5, y: 5 }, await middle(PAUSE[url])];
+    await mouse('mousePressed', beside);
+    await write({ status: REJECTED }); // there is no Pause on an error
+    await sleep(150);
+    // The release and the next press arrive together.
+    const busy = page.evaluate('{ const end = performance.now() + 500; while (performance.now() < end); }');
+    await Promise.all([busy, mouse('mouseReleased', beside), mouse('mousePressed', at)]);
+    await sleep(150);
+    await mouse('mouseReleased', at);
+    assert.deepEqual(await until(async () => { const s = await sent(); return s.length && s; }, `${url}: the message`), [{ type: 'setPaused', paused: true }]);
+    await until(() => page.evaluate(`document.querySelector('.status-title, .conn-title').textContent.startsWith('This server')`), 'the update');
+  }
+});
+
 test('a pause that the service worker did not confirm is sent again', async () => {
   for (const url of [POPUP, OPTIONS]) {
     await setState();
