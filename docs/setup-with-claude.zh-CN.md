@@ -13,7 +13,7 @@
 4. 用不提问的方式运行安装向导，比如：
    npx cctether@latest setup --yes --mode https --url wss://browser.example.com/cctether --claude-md --lang zh
    按我的回答把 --mode 换成 local 或 ssh；第 3 步我说不要的话，去掉 --claude-md。把它的输出给我看，标了 ✗ 或 ! 的地方给我解释清楚。
-5. 输出里如果有要 sudo 的命令，交给我自己运行。
+5. 输出里如果有要 sudo 的命令，或者说要不加 --yes 再运行一次安装向导，把命令交给我自己运行。
 6. 运行 `cctether check`，它报什么问题就帮我解决。
 7. 然后一步一步告诉我还剩什么：
    - 在 Chrome 里装 cctether 插件：https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib ；

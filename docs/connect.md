@@ -36,7 +36,7 @@ Some facts that apply everywhere:
 
 - Claude Code starts the service when a session starts. Before that, nothing is running and the extension shows "Can't reach the server". That is normal: it connects by itself shortly after you start Claude Code.
 - macOS works the same way but has not been tested. No background service is installed on macOS; the service starts when Claude Code needs it.
-- If port 27182 is taken, pass another one: `npx cctether@latest setup --port 27300`.
+- If port 27182 is taken, setup says so and names a free one. You can also choose one yourself: `npx cctether@latest setup --port 27300`.
 
 ## 2. SSH tunnel
 
@@ -45,7 +45,7 @@ Some facts that apply everywhere:
 **Steps**
 
 1. On the server, run `npx cctether@latest setup` and choose **2** ("Through an SSH tunnel").
-2. Say yes to the background service. It is recommended here. Without it, the service only runs while a Claude Code session is using it, and the browser can't connect the rest of the time.
+2. Say yes to the background service. It is recommended here. Without it, the service only starts when Claude Code needs it. From then on it keeps running, but after a restart of the server the browser can't connect until you use Claude Code again.
 3. On the computer where Chrome runs, forward the port. Either add this line under the server's entry in `~/.ssh/config`:
 
    ```
@@ -196,7 +196,7 @@ Run this on the computer where the service runs:
 cctether check
 ```
 
-It connects to the address in your connection code the way the extension does. It checks that the service is running, then that the address reaches this computer's cctether. It never replaces a browser that is connected, and it doesn't count as a failed login.
+It connects to the address in your connection code the way the extension does. It checks that the service is running, that the background service and Claude Code start this copy of cctether, and that the address reaches this computer's cctether. It never replaces a browser that is connected, and it doesn't count as a failed login.
 
 If it fails, the message says why:
 
@@ -212,6 +212,9 @@ If it fails, the message says why:
 | Something answered, but it isn't cctether | Wrong address, or another program is on that path. |
 | The service refused the extension ID | The ID isn't in `extensionIds` in `config.json`. |
 | Too many failed attempts | Wait 5 minutes and try again. |
+| Port … is already used | Another program has the port, or another user's cctether. Run the `cctether setup --port …` command it gives, and pair again. With a reverse proxy, change the port there, too. |
+| … starts another copy of cctether, or a file that doesn't exist any more | Usually after switching to another version of Node.js. Run `cctether setup` again (with Volta: `npx cctether@latest setup`). A restart doesn't help here. |
+| The connection code has the address …, but the service uses port … | You chose another port for your end of the SSH tunnel. That's fine if the tunnel is set up the way it says. |
 | The cctether there is older / newer | Update the older side (see the README's "Updating"). |
 
 The check runs from the server itself. A few cloud servers can't reach their own public address, so the check can fail there even though the extension connects fine. If the check fails but the popup says "Connected", all is well.

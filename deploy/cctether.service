@@ -1,6 +1,7 @@
 # systemd user service: keeps cctether running on a server, even when you're logged out.
 # `cctether setup` writes and starts this for you; this copy is for doing it by hand.
 #
+#   cctether init                            # makes ~/.config/cctether: the service can't start without it
 #   mkdir -p ~/.config/systemd/user
 #   cp cctether.service ~/.config/systemd/user/
 #   # edit ExecStart if `command -v cctether` is somewhere else. systemd's PATH is short: if node

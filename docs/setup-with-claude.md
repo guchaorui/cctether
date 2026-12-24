@@ -13,7 +13,7 @@ Please set up cctether for me. It lets you use my own Chrome browser over my own
 4. Run setup without its questions, for example:
    npx cctether@latest setup --yes --mode https --url wss://browser.example.com/cctether --claude-md
    Use --mode local or --mode ssh instead when that's my answer, and leave out --claude-md if I said no to step 3. Show me what it printed and explain anything marked ✗ or !.
-5. If it printed a command that needs sudo, give it to me to run myself.
+5. If it printed a command that needs sudo, or says to run setup without --yes, give me the command to run myself.
 6. Run `cctether check` and help me fix whatever it reports.
 7. Then tell me what's left, step by step:
    - install the cctether extension in Chrome: https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib ;

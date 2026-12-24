@@ -13,10 +13,9 @@ cctether 让 Claude Code（或者任何 MCP 客户端）用上你自己的 Chrom
 - 用 API key 或 `claude setup-token` 登录 Claude Code；
 - 通过 Amazon Bedrock、Google Cloud 或 Microsoft Foundry 使用 Claude；
 - 在 WSL 里跑 Claude Code；
-- 所在的网络连不上那个中转服务器；
-- Claude Code 跑在远程服务器上，浏览器却在你自己的电脑上。
+- 所在的网络连不上那个中转服务器。
 
-cctether 这些情况都能用，因为浏览器连的是你自己跑的服务。
+cctether 这些情况都能用，因为浏览器连的是你自己跑的服务。Claude Code 可以和浏览器在同一台电脑上，也可以在远程服务器上。
 
 ## 工作原理
 
@@ -105,7 +104,7 @@ cctether 这些情况都能用，因为浏览器连的是你自己跑的服务�
 - 想让 Claude 看你已经打开的页面：点工具栏上的 cctether 按钮，再点**共享**；或者直接把标签页拖进 cctether 组。
 - 想收回来：点**停止共享**，或者把标签页拖出组。
 - Claude 操作页面时，Chrome 顶部会出现“cctether”已开始调试此浏览器的提示条。这是正常的，是 Chrome 的规定，去不掉。在提示条上点**取消**，cctether 会暂停。
-- 随时可以点工具栏按钮里的**暂停**。暂停时 Claude 碰不了任何页面，点**继续**就恢复。
+- 随时可以点工具栏按钮里的**暂停**。暂停时 Claude 碰不了任何页面，正在做的事也会停下。点**继续**就恢复。
 - 弹窗里能看到最近的操作记录：Claude 点了什么、输入了什么、读了什么、截了什么图。
 - 如果安装时对「以后自己就用 cctether」选了「要」，任务需要浏览器时 Claude 会自己用 cctether；没选的话，跟它说一声就行（比如「用浏览器看看……」）。这个设置是 `~/.claude/CLAUDE.md` 里一小段带标记的说明，删掉就撤销了。
 
@@ -129,15 +128,15 @@ cctether 这些情况都能用，因为浏览器连的是你自己跑的服务�
 | `cctether setup` | 一步步装好一切，从这里开始。可以重复运行。 |
 | `cctether init [--port N] [--url URL]` | 生成密钥和设置。第一次用到时会自动做。 |
 | `cctether pair [--url URL]` | 显示要粘贴到插件里的连接码。 |
-| `cctether check` | 测试插件用的地址能不能连到这台电脑上的服务，以及 `upload_file`（上传文件）能不能用它的文件夹。 |
+| `cctether check` | 测试插件用的地址能不能连到这台电脑上的服务，后台服务和 Claude Code 启动的是不是这一份 cctether，以及 `upload_file`（上传文件）能不能用它的文件夹。 |
 | `cctether status [--json]` | 服务在运行吗？有浏览器连着吗？ |
 | `cctether rotate` | 换一把新密钥，旧的连接码立刻失效。 |
 | `cctether daemon [--takeover]` | 在前台运行服务。systemd 后台服务用的是 `--takeover`：Claude Code 已经拉起过一个的话，由它接手。 |
-| `cctether stop` | 停掉正在运行的服务。 |
+| `cctether stop` | 停掉正在运行的服务。装了后台服务的话，systemd 会把它再启动起来；想让它一直停着，用 `systemctl --user stop cctether`。 |
 | `cctether mcp` | 在 stdin/stdout 上提供 MCP（Claude Code 会运行它）。 |
 | `cctether version` | 显示版本号。 |
 
-选项：`--url URL` 是插件要连的地址（会记住，下次不用再给），`--port N` 是本机服务的端口（默认 27182）。要在脚本里跑 `setup`，还有 `--yes`、`--mode local|ssh|https`、`--no-install`、`--no-service`、`--no-mcp`、`--claude-md` / `--no-claude-md` 和 `--lang en|zh`。
+选项：`--url URL` 是插件要连的地址（会记住，下次不用再给），`--port N` 是本机服务的端口（默认 27182）。在任何命令后面加 `--help`，只显示说明，不会真的运行。要在脚本里跑 `setup`，还有 `--yes`、`--mode local|ssh|https`、`--no-install`、`--no-service`、`--no-mcp`、`--claude-md` / `--no-claude-md` 和 `--lang en|zh`。
 
 设置存放在 `$CCTETHER_HOME`；没设的话是 `$XDG_CONFIG_HOME/cctether`；再没有就是 `~/.config/cctether`。
 
@@ -212,6 +211,13 @@ Claude 能用这 25 个工具：
 1. `npm install -g cctether@latest`
 2. 重启服务。装了后台服务的：`systemctl --user restart cctether`。没装的：`cctether stop`，Claude Code 下次用到时它会自己再启动。
 
+有两种情况不一样：
+
+- **装好以后换过 Node.js 版本**（比如用 nvm 或 fnm 换的）。这时后台服务和 Claude Code 启动的还是旧的那份 cctether。第 2 步改成在终端里再运行一次 `cctether setup`，它问要不要替换 Claude Code 里的「cctether」时选「要」。密钥和设置都会保留。
+- **Node.js 是用 Volta 装的。** 两步都不用做，改成运行 `npx cctether@latest setup`。
+
+拿不准就运行 `cctether check`，光重启不够的时候它会告诉你。
+
 已经开着的 Claude Code 会话不用重开：cctether 会告诉它们哪些工具是新增的、改了的（0.6.2 起；用更早版本开的会话，要重开才看得到新工具）。
 
 **自己加载的插件**：下载新的 zip，用新文件替换 `cctether-extension` 文件夹里的内容，然后在 `chrome://extensions` 里点 cctether 卡片上的重新加载按钮。
@@ -225,6 +231,7 @@ Claude 能用这 25 个工具：
 - 「服务器身份不对」或「服务器不再接受这个浏览器」：密钥换过了（比如运行过 `cctether rotate`）。运行 `cctether pair`，用新的连接码重新配对。
 - 「另一个浏览器连上了」：服务同一时间只连一个浏览器。点「在这里重新连接」就切回来。
 - 「请更新插件」或「请更新服务器上的 cctether」：见[更新](#更新)。
+- 「这台电脑的 27182 端口已经被……占着」：别的程序，或者别的用户的 cctether，占了这个端口。运行提示里给的命令（`cctether setup --port ……`），再用新的连接码重新配对。
 - 各种连法的更多细节：[docs/connect.zh-CN.md](docs/connect.zh-CN.md)。
 
 ## 占用大吗？
@@ -237,6 +244,8 @@ Claude 能用这 25 个工具：
 
 - 别的网站的 iframe、加了 sandbox 的 iframe 读不到也搜不到，里面的控制台消息和网络请求也拿不到。同源 iframe 和页面本身一样能用，只是还不能把 iframe 里滚动的内容一次截全；用 CSS 旋转、缩放过的 iframe 能读，但不能按位置点。
 - 封闭的 shadow DOM 读不了。开放的可以：`read_page`（正文文字和可交互元素清单）、`wait_for` 等文字、按文字找元素都能看到里面的；CSS 选择器和 `read_page` 给的 HTML 进不去。
+- PDF 里的文字读不了，因为 Chrome 不让插件进它的 PDF 阅读器。给 PDF 截图没问题。
+- 用一个在别处泄露过的密码登录以后，Chrome 可能会弹出它自己的提醒。关掉它之前，在页面上点什么都没有反应。cctether 看不到也关不掉这个提醒，要你自己关。
 - `reload_extension` 能让代码改动生效，但 `manifest.json` 的改动不行，那种要你自己在 `chrome://extensions` 点重新加载。
 - 很长的整页截图会被缩小（为了不超过图片尺寸上限），所以会很窄。
 - `resize_viewport` 模拟的是「窄的桌面视口」，不是手机：UA、触摸、像素比都不变，所以能检查这个宽度下的布局，不能代替真手机上的效果。
@@ -255,9 +264,9 @@ Claude 能用这 25 个工具：
 
 ## 卸载
 
-1. `claude mcp remove -s user cctether`；如果安装时加过，再删掉 `~/.claude/CLAUDE.md` 里那段 cctether 说明
+1. `claude mcp remove -s user cctether`；如果安装时加过，再删掉 `~/.claude/CLAUDE.md` 里那段 cctether 说明。然后把开着的 Claude Code 都关掉，不然它们会把服务再启动起来。
 2. 如果装过后台服务：`systemctl --user disable --now cctether`，然后删掉 `~/.config/systemd/user/cctether.service`。
-3. `npm uninstall -g cctether`
+3. 先 `cctether stop`，再 `npm uninstall -g cctether`。别漏了前一条：不然服务还在运行，一直占着端口，以后重装时 cctether 就启动不了。
 4. 删掉设置文件夹：`~/.config/cctether`（如果设过 `$CCTETHER_HOME`，就删那个）。脚本文件夹和上传文件夹也在里面。
 5. 在 Chrome 的 `chrome://extensions` 里移除插件。如果是自己加载的，再删掉 `cctether-extension` 文件夹。
 
