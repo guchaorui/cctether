@@ -158,6 +158,9 @@ function renderDetails(t, lang) {
 
 function renderValidation(t) {
   const v = els.validation;
+  // A code can't be changed while it is being sent: another one pasted over it would be thrown away
+  // with the form if the first is taken, and be called wrong if it is not.
+  els.code.readOnly = pairing;
   if (!check) {
     v.hidden = true;
     setChildren(v);

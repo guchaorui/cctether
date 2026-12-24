@@ -407,6 +407,35 @@ test('the code box is red only with a wrong code in it, and a code that was not 
   await page.evaluate(`chrome.runtime.sendMessage({ type: 'unpair' })`);
 });
 
+test('a code stays as it is while it is being sent', async () => {
+  await setState({ pairing: null, status: { ...CONNECTED, conn: 'unpaired', server: null } });
+  await open(OPTIONS);
+  await page.session.send('Page.bringToFront');
+  const code = encodePairingCode(NOBODY, KEY);
+  const box = () => page.evaluate(`[document.getElementById('code').value, document.getElementById('code').matches('[aria-invalid="true"]'), document.getElementById('validation').innerText, document.getElementById('pair-submit').disabled]`);
+  /** Select what is in the box and put this in its place, as the user does. */
+  const replace = async (text) => {
+    await page.evaluate(`document.getElementById('code').focus(), document.getElementById('code').select()`);
+    if (text) await page.session.send('Input.insertText', { text });
+    else for (const type of ['keyDown', 'keyUp']) await page.session.send('Input.dispatchKeyEvent', { type, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+  };
+  await replace(code);
+  assert.deepEqual(await box(), [code, false, 'Looks good. Server: 127.0.0.1:9', false]);
+  // The worker is only starting, and then it doesn't answer.
+  await page.evaluate(`self.realSend = chrome.runtime.sendMessage, chrome.runtime.sendMessage = () => new Promise((_, no) => { self.fail = () => no(new Error('gone')); }), document.getElementById('pair-submit').click()`);
+  for (const text of ['', encodePairingCode('wss://other.example.com/cctether', KEY)]) {
+    await replace(text);
+    assert.deepEqual(await box(), [code, false, 'Looks good. Server: 127.0.0.1:9', true], js(text));
+  }
+  await page.evaluate('fail()');
+  await until(async () => (await box())[2].startsWith('Pairing didn’t work'), 'the message');
+  assert.deepEqual(await box(), [code, false, 'Pairing didn’t work. Please try again.', false]);
+  // Now it can be changed again.
+  await page.evaluate('chrome.runtime.sendMessage = realSend, true');
+  await replace('');
+  assert.deepEqual(await box(), ['', false, '', true]);
+});
+
 test('unpairing goes straight to the form, and what is pasted there at once stays', async () => {
   await setState();
   await open(OPTIONS);
