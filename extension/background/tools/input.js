@@ -551,7 +551,7 @@ export function macHint({ bits, def, modifierOnly }, pressed) {
   return instead ? `This browser is on macOS, where ${pressed} isn't an editing shortcut. Did you mean ${instead}?` : null;
 }
 
-function keyEvent(s, type, def, modifiers, { txt, commands } = {}) {
+function keyEvent(s, type, def, modifiers, { txt, commands, timeoutMs } = {}) {
   const p = {
     type, key: def.key, windowsVirtualKeyCode: def.keyCode, nativeVirtualKeyCode: def.keyCode,
     modifiers, location: def.location ?? 0, autoRepeat: false, isKeypad: false,
@@ -559,46 +559,67 @@ function keyEvent(s, type, def, modifiers, { txt, commands } = {}) {
   if (def.code) p.code = def.code;
   if (txt) { p.text = txt; p.unmodifiedText = txt; }
   if (commands) p.commands = commands;
-  return s.send('Input.dispatchKeyEvent', p);
+  return s.send('Input.dispatchKeyEvent', p, { timeoutMs });
 }
 
-export async function pressCombo(s, { bits, def }, mac = isMac()) {
+/** timeoutMs(): how long the page may take for each event (default: as for any command). */
+export async function pressCombo(s, { bits, def }, mac = isMac(), timeoutMs = () => undefined) {
   let cur = 0;
   const held = [];
   for (const m of ['Control', 'Alt', 'Meta', 'Shift']) {
     if (bits & MOD_BITS[m]) {
       cur |= MOD_BITS[m];
       held.push(m);
-      await keyEvent(s, 'rawKeyDown', MOD_DEFS[m], cur);
+      await keyEvent(s, 'rawKeyDown', MOD_DEFS[m], cur, { timeoutMs: timeoutMs() });
     }
   }
   // With Control/Alt/Meta held the key produces no character (only Shift changes the text).
   const txt = bits & ~MOD_BITS.Shift ? '' : (def.text ?? '');
   const commands = mac ? macCommands(bits, def) : undefined;
-  await keyEvent(s, txt ? 'keyDown' : 'rawKeyDown', def, bits, { txt, commands });
-  await keyEvent(s, 'keyUp', def, bits);
+  await keyEvent(s, txt ? 'keyDown' : 'rawKeyDown', def, bits, { txt, commands, timeoutMs: timeoutMs() });
+  await keyEvent(s, 'keyUp', def, bits, { timeoutMs: timeoutMs() });
   for (const m of held.reverse()) {
     cur &= ~MOD_BITS[m];
-    await keyEvent(s, 'keyUp', MOD_DEFS[m], cur);
+    await keyEvent(s, 'keyUp', MOD_DEFS[m], cur, { timeoutMs: timeoutMs() });
   }
 }
 
-export async function pressKey({ tab, s }, args) {
+/** No key is pressed again this close to the end of a call's time: what comes after it takes a while too. */
+const KEYS_REST_MS = 3000;
+/** How long a command may take that far into a call, so that its answer still arrives. */
+const leftFor = (deadline, max = 10000) => Math.max(1, Math.min(max, deadline + 1000 - Date.now()));
+/** What settle() is told about the call: the title before, and how long it may take. */
+const settleFrom = (tab, deadline) => ({ beforeTitle: tab.title, deadline, loadMs: Math.max(0, Math.min(10000, Math.floor((deadline - Date.now()) / 100) * 100)) });
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+export async function pressKey(ctx, args) {
+  // Keys scroll and open things: a tab in the background must draw that, or it comes much later.
+  return whilePainting(ctx.s, ctx.tab.id, () => pressKeys(ctx, args));
+}
+
+async function pressKeys({ tab, s, deadline }, args) {
   const combo = parseKey(args.key);
   const repeat = args.repeat ?? 1;
-  const before = (await tabSummary(tab.id)).url;
+  const timeoutMs = () => leftFor(deadline);
+  const before = await tabSummary(tab.id);
   const w = s.navWatch();
+  let done = 0;
   try {
-    for (let i = 0; i < repeat; i++) {
+    while (done < repeat) {
+      if (done && Date.now() > deadline - KEYS_REST_MS) break;
       const r = await s.raceDialog(combo.modifierOnly
-        ? keyEvent(s, 'rawKeyDown', combo.def, combo.bits | MOD_BITS[combo.modifierOnly]).then(() => keyEvent(s, 'keyUp', combo.def, combo.bits))
-        : pressCombo(s, combo));
+        ? keyEvent(s, 'rawKeyDown', combo.def, combo.bits | MOD_BITS[combo.modifierOnly], { timeoutMs: timeoutMs() })
+          .then(() => keyEvent(s, 'keyUp', combo.def, combo.bits, { timeoutMs: timeoutMs() }))
+        : pressCombo(s, combo, undefined, timeoutMs));
+      done++;
       if (r.dialog) {
-        return { content: [text(`Pressed ${args.key}${i ? ` ${i + 1} times` : ''}. ${dialogNote(tab.id, r.dialog)}`)] };
+        return { content: [text(`Pressed ${args.key}${done > 1 ? ` ${done} times` : ''}. ${dialogNote(tab.id, r.dialog)}`)] };
       }
     }
-    const lines = [`Pressed ${args.key}${repeat > 1 ? ` ${repeat} times` : ''}.`];
-    const note = await settle(s, w, tab.id, before, { startMs: 250 });
+    const lines = [done < repeat
+      ? `Pressed ${args.key} ${plural(done, 'time')}, not ${repeat}: the page answers so slowly that the time for this call ran out. Look at the page before you press it again.`
+      : `Pressed ${args.key}${repeat > 1 ? ` ${repeat} times` : ''}.`];
+    const note = await settle(s, w, tab.id, before.url, { startMs: 250, ...settleFrom(before, deadline) });
     if (note) lines.push(note);
     else {
       try {
@@ -609,16 +630,46 @@ export async function pressKey({ tab, s }, args) {
     const hint = isMac() ? macHint(combo, args.key) : null;
     if (hint) lines.push(hint);
     return { content: [text(lines.join(' '))] };
+  } catch (e) {
+    if (repeat > 1 && done < repeat && (e.detached || e.noAnswer)) {
+      e.account = `${args.key} had been pressed ${done} of ${repeat} times; one more may already have taken effect.`;
+      e.message += ` (${e.account})`; // kept if tools/index.js words the rest anew
+    }
+    throw e;
   } finally {
     w.stop();
   }
 }
 
 // ---- type --------------------------------------------------------------------------------------
+//
+// What has the focus decides how text goes in and what `clear` may do. typingKind in the page
+// library says what it is, for every way of getting here, and is asked again before each step.
 
-export async function type({ tab, s }, args) {
+/** Some editors (Slate) take over a selection only a moment later. */
+const SELECTION_MS = 150;
+/** How long an editor may take to show that it was cleared, or that text went in. */
+const SHOWN_MS = 1200;
+
+/**
+ * Call a function of the page library that changes something: { value }, or { dialog } if the page
+ * opened a dialog while it ran (it goes on when the dialog is closed).
+ */
+async function change(s, fn, args) {
+  let sent = false;
+  try {
+    return { value: await s.lib(fn, [args], { check: () => { sent = true; } }) };
+  } catch (e) {
+    if (sent && e.code === 'dialog_open' && s.dialog) return { dialog: s.dialog };
+    throw e;
+  }
+}
+
+export async function type(ctx, args) {
+  const { tab, s } = ctx;
   if (args.ref != null && args.selector != null) throw bad('Pass `ref` or `selector`, not both.');
-  const target = { ref: args.ref, selector: args.selector };
+  const write = args.clear === true || args.text.length > 0;
+  const target = { ref: args.ref, selector: args.selector, write };
   const hasTarget = args.ref != null || args.selector != null;
   // Typing is pinned to one element (SPEC §5.2): the one that got the focus for the target, or
   // the focused one. Before each step the focus must still be on it.
@@ -630,7 +681,7 @@ export async function type({ tab, s }, args) {
     const f = await s.lib('focus', [target]);
     if (f.focused) {
       if (f.blind) throw blindTarget(f.desc);
-      a = { desc: f.desc, editable: f.editable, ref: f.ref, doc: f.doc, blind: false };
+      a = f;
     } else {
       // Not focusable by script (e.g. a wrapper element): click it like a user would, but only
       // if it is what gets the click, and only accept the focus if it went to it. The element
@@ -654,56 +705,268 @@ export async function type({ tab, s }, args) {
     if (a.none) throw new ToolError('no_element', 'No element is focused. Pass `ref` or `selector` to say where to type.');
   }
   const pin = { ref: a.ref, doc: a.doc };
-  const desc = a.desc;
-  if (a.blind && (args.clear || args.submit)) {
+  const { kind, monaco, what } = await s.lib('pinnedKind', [{ pin, write, when: 'before typing' }]);
+  const desc = a.desc + what;
+  if (kind === 'blind' && (args.clear || args.submit)) {
     throw new ToolError('no_element', `The focus is in ${desc}, a frame cctether can't see into (another site's, or sandboxed), so it can't check what clear or submit would act on. Type without clear and submit (press_key can press Enter).`);
   }
-  let cleared = false;
-  if (args.clear) {
-    const sel = await s.lib('selectAllInFocused', [{ pin, when: 'before clearing' }]);
-    if (sel.len > 0) {
-      await s.lib('checkFocus', [{ pin, when: 'before clearing' }]);
-      const r = await s.raceDialog(pressCombo(s, parseKey('Backspace')));
-      if (r.dialog) return { content: [text(`Cleared ${desc}. ${dialogNote(tab.id, r.dialog)}`)] };
-      if ((await s.lib('focusedLength', [{ pin, when: 'while clearing' }])) > 0) await s.lib('forceClear', [{ pin, when: 'while clearing' }]);
+  if (args.clear && kind === 'other') {
+    throw new ToolError('no_element', `${desc} is not a text field, so cctether can't tell what clear would delete there (in a table or a list perhaps everything). Nothing was cleared or typed. Focus the text field itself (a table cell often has to be double-clicked first), or type without clear.`);
+  }
+  if (args.clear && kind === 'terminal') {
+    throw bad(`${desc}: what can be deleted there is up to the program that runs in it, so clear does nothing. Nothing was typed. Press Control+U (deletes the line, in a shell) or Control+C with press_key, then type without clear.`);
+  }
+  const chars = kind === 'terminal' ? terminalChars(args.text, desc) : null;
+  const t = { ...ctx, desc, kind, monaco, chars, pin };
+  // Whether an editor was cleared, and whether it took the text, is read off what it shows: a tab
+  // in the background must draw it for that.
+  const go = () => typeInto(t, args);
+  return kind === 'code' || (kind === 'rich' && args.clear) ? whilePainting(s, tab.id, go) : go();
+}
+
+/** Send nothing more to the page once the time for the call is over. `done`: what was done until then. */
+function inTime(deadline, done, next = 'Try again.') {
+  if (Date.now() > deadline) throw new ToolError('timeout', `${done}: the time for this call ran out, as the page answers slowly. ${next}`);
+}
+
+const press = ({ s, deadline }, key) => s.raceDialog(pressCombo(s, parseKey(key), undefined, () => leftFor(deadline)));
+
+async function typeInto(t, args) {
+  const { tab, s, deadline, desc, kind, pin } = t;
+  const lines = [];
+  const answer = (dialog) => {
+    if (dialog) lines.push(dialogNote(tab.id, dialog));
+    return { content: [text(lines.join(' '))] };
+  };
+  let cleared = ''; // what the result says about it
+  if (args.clear && kind !== 'date') {
+    const c = await clearFocused(t);
+    if (c.dialog) {
+      lines.push(`${c.did} Nothing was typed.`);
+      return answer(c.dialog);
     }
-    cleared = true;
+    cleared = ` (${c.cleared})`;
   }
-  if (args.text.length) {
-    await s.lib('checkFocus', [{ pin, when: cleared ? 'after clearing, before typing' : 'before typing' }]);
-    const r = await s.raceDialog(s.send('Input.insertText', { text: args.text }, { timeoutMs: 20000 }));
-    if (r.dialog) return { content: [text(`Typed into ${desc}. ${dialogNote(tab.id, r.dialog)}`)] };
+  const p = await putText({ ...t, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args, cleared);
+  lines.push(...p.lines);
+  if (p.dialog) {
+    if (args.submit) lines.push('Enter was not pressed.');
+    return answer(p.dialog);
   }
-  const n = [...args.text].length;
-  const lines = [`Typed ${n} character${n === 1 ? '' : 's'} into ${desc}${cleared ? ' (after clearing it)' : ''}.`];
-  if (a.blind) lines.push("It is inside a frame cctether can't see into, so it can't check where the text went or what the field shows now; take a screenshot.");
-  else if (!a.editable) lines.push('Note: it is not a text field, so the text may not have gone anywhere; check with read_page.');
   if (!args.submit) {
-    if (!a.blind) {
+    if (kind === 'date' || kind === 'field' || kind === 'rich') {
       try {
         const v = await s.lib('valueOf', [{ pin }], { timeoutMs: 3000 });
-        if (v.value != null && !v.password) lines.push(`Its value is now ${q(v.value, 200)}.`);
+        if (v.empty && args.text.trim()) lines.push('It holds nothing now, so the page may not have taken the text: take a screenshot.');
+        else if (v.value != null) lines.push(`Its value is now ${q(v.value, 200)}.`); // (none for a password)
       } catch { /* ignore */ }
     }
-  } else {
-    const before = (await tabSummary(tab.id)).url;
-    const w = s.navWatch();
-    try {
-      // Right before the key: nothing between this check and Enter.
-      await s.lib('checkFocus', [{ pin, when: 'before pressing Enter (the text was typed)' }]);
-      const r = await s.raceDialog(pressCombo(s, parseKey('Enter')));
-      if (r.dialog) {
-        lines.push(`Pressed Enter. ${dialogNote(tab.id, r.dialog)}`);
-      } else {
-        lines.push('Pressed Enter.');
-        const note = await settle(s, w, tab.id, before, { startMs: 500 });
-        if (note) lines.push(note);
-      }
-    } finally {
-      w.stop();
-    }
+    return answer();
   }
-  return { content: [text(lines.join(' '))] };
+  const before = await tabSummary(tab.id);
+  const w = s.navWatch();
+  try {
+    // Right before the key: nothing between this check and Enter.
+    await s.lib('checkFocus', [{ pin, when: 'before pressing Enter (the text was typed)' }]);
+    inTime(deadline, 'The text was typed, but Enter was not pressed', 'Look at the page, then press it with press_key.');
+    const r = await press(t, 'Enter');
+    lines.push('Pressed Enter.');
+    if (r.dialog) return answer(r.dialog);
+    const note = await settle(s, w, tab.id, before.url, { startMs: 500, ...settleFrom(before, deadline) });
+    if (note) lines.push(note);
+    return answer();
+  } finally {
+    w.stop();
+  }
+}
+
+/**
+ * Empty what has the focus. Returns { cleared } (what to say about it), or { dialog, did } if the
+ * page opened a dialog meanwhile. Throws, with nothing typed, if text is left.
+ */
+async function clearFocused(t) {
+  const { s, deadline, desc, kind, pin } = t;
+  const o = { pin, kind, when: 'before clearing' };
+  let start;
+  for (const until = Date.now() + SHOWN_MS; ;) {
+    start = await s.lib('clearStart', [o]);
+    if (!start.unread || Date.now() > until) break;
+    await s.sleep(50); // an editor that hasn't drawn its lines yet
+  }
+  if (start.unread) {
+    throw new ToolError('no_element', `cctether can't read what ${desc} shows, so it could not check that clear works there. Nothing was cleared or typed. Use press_key (Control+A, or Meta+A if the browser is on macOS, then Backspace), look at a screenshot, then type without clear.`);
+  }
+  const empty = { cleared: 'it was empty already' };
+  if (!start.len) return empty;
+  if (kind !== 'field') {
+    inTime(deadline, 'Nothing was cleared or typed');
+    const r = await press(t, isMac() ? 'Meta+A' : 'Control+A');
+    if (r.dialog) return { dialog: r.dialog, did: `Pressed the select-all keys in ${desc} to clear it. Nothing was deleted.` };
+    await s.sleep(SELECTION_MS);
+  }
+  if ((await s.lib('clearReady', [o])).nothing) return empty;
+  inTime(deadline, 'Nothing was cleared or typed');
+  const r = await press(t, 'Backspace');
+  if (r.dialog) return { dialog: r.dialog, did: `Selected everything in ${desc} and pressed Backspace. Whether it is empty now is not known: look at it once the dialog is closed.` };
+  const left = async () => (await s.lib('clearLeft', [{ ...o, when: 'while clearing' }])).left;
+  if (kind === 'field') {
+    if (!(await left())) return { cleared: 'after clearing it' };
+    inTime(deadline, `Pressed Backspace in ${desc}, but it still holds something. Nothing was typed`, 'Look at the page before you try again.');
+    const f = await change(s, 'forceClear', { ...o, when: 'while clearing' });
+    if (f.dialog) return { dialog: f.dialog, did: `Emptied ${desc}. Look at it once the dialog is closed: the page may have put something back.` };
+    return { cleared: f.value.left ? 'after clearing it, but the page put something back' : 'after clearing it' };
+  }
+  for (const until = Date.now() + SHOWN_MS; ;) {
+    if (!(await left())) return { cleared: 'after clearing it' };
+    if (Date.now() > until) {
+      throw new ToolError('no_element', `Could not clear ${desc}: it still shows text after select-all and Backspace, so it may be read-only. Nothing was typed. Take a screenshot to see what it holds now.`);
+    }
+    await s.sleep(50);
+  }
+}
+
+/**
+ * Put the text in, in the way that is right for what has the focus. Returns { lines } (what to say
+ * about it) and, if the page opened one meanwhile, { dialog }.
+ */
+async function putText(t, args, cleared) {
+  const { s, deadline, desc, kind, pin, size, to } = t;
+  const o = { pin, kind, when: cleared ? 'after clearing, before typing' : 'before typing' };
+  const late = `${cleared ? 'It was cleared, but n' : 'N'}othing was typed`;
+  if (kind === 'terminal') return pressText(t);
+  if (kind === 'date' && (args.text || args.clear)) {
+    inTime(deadline, late);
+    const r = await change(s, 'setDate', { ...o, text: args.text });
+    return { dialog: r.dialog, lines: [args.text ? `Set ${desc} to ${q(args.text)}.` : `Cleared ${desc}.`] };
+  }
+  if (!args.text) return { lines: [`Typed ${size} into ${to}.`] };
+  const manyLines = /[\r\n]/.test(args.text);
+  if (kind === 'code') return putCode(t, args.text, o, late, t.monaco && manyLines);
+  await s.lib('checkReady', [o]);
+  inTime(deadline, late);
+  const r = await insertText(t, args.text);
+  if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it holds once the dialog is closed.`] };
+  const lines = [`Typed ${size} into ${to}.`];
+  if (kind === 'blind') {
+    lines.push("It is inside a frame cctether can't see into, so it can't check where the text went or what the field shows now; take a screenshot.");
+    if (manyLines) lines.push('If it is a code editor, it may have indented the lines itself or added brackets.');
+  } else if (kind === 'other') lines.push('Note: it is not a text field, so the text may not have gone anywhere; check with read_page.');
+  return { lines };
+}
+
+async function insertText({ s, deadline, desc }, value) {
+  const timeoutMs = leftFor(deadline, 20000);
+  try {
+    return await s.raceDialog(s.send('Input.insertText', { text: value }, { timeoutMs }));
+  } catch (e) {
+    if (e.noAnswer) {
+      e.noAnswer = false; // said here, and better
+      e.message = `The page did not answer within ${Math.round(timeoutMs / 1000)} s while the text went into ${desc}. All of it may still arrive (many lines take long): wait a moment and read the field before you type anything again.`;
+    }
+    throw e;
+  }
+}
+
+/**
+ * Text into a code editor. Its hidden input doesn't tell what became of it, but the lines the
+ * editor shows do: they must have changed. asPaste: several lines into Monaco, which takes typed
+ * text as single key presses, so it indents every line itself and adds closing brackets. It takes
+ * a paste as it is.
+ */
+async function putCode(t, value, o, late, asPaste) {
+  const { s, deadline, pin, size, to } = t;
+  await s.lib('drawn'); // so that what changes from here on is the text's doing
+  inTime(deadline, late);
+  let pasted = false;
+  if (asPaste) {
+    const r = await change(s, 'pasteInto', { ...o, text: value });
+    if (r.dialog) return { dialog: r.dialog, lines: [`Handed ${size} to ${to} as one paste. Look at what it shows once the dialog is closed.`] };
+    pasted = r.value.taken;
+  }
+  if (!pasted) {
+    await s.lib('codeBefore', [o]);
+    const r = await insertText(t, value);
+    if (r.dialog) return { dialog: r.dialog, lines: [`Sent ${size} to ${to}. Look at what it shows once the dialog is closed.`] };
+  }
+  const rows = value.replace(/(\r\n?|\n)$/, '').split(/\r\n?|\n/);
+  const last = pasted ? rows.findLast((l) => l.trim())?.trim() : null;
+  let now = null;
+  for (const until = Date.now() + SHOWN_MS; ;) {
+    // (The text can lead away from the editor, or close it.)
+    now = await s.lib('codeAfter', [{ pin, last }]).catch((e) => { if (e.detached) throw e; return { unread: true }; });
+    if ((now.changed && (now.last || !last)) || now.unread || Date.now() > until) break;
+    await s.sleep(30);
+  }
+  const note = asPaste && !pasted ? ' It did not take a paste, so this went in like typing: it may have indented the lines itself or added brackets.' : '';
+  if (now.unread) return { lines: [`Sent ${size} to ${to}.${note} cctether can't read what it shows now: take a screenshot.`] };
+  if (now.changed) {
+    return { lines: [pasted ? `Pasted ${size} (${plural(rows.length, 'line')}) into ${to} as one block${now.last ? '; it shows the last line' : ''}.` : `Typed ${size} into ${to}.${note}`] };
+  }
+  const same = 'but the lines it shows are the same as before, so it may be read-only';
+  if (pasted) throw new ToolError('no_element', `Handed ${size} to ${to} as one paste, ${same}. Take a screenshot before you try again.`);
+  return { lines: [`Sent ${size} to ${to}, ${same} (or the text only went over a bracket the editor had added). Take a screenshot.${note}`] };
+}
+
+const TERMINAL_MAX = 2000;
+const TERMINAL_BATCH = 100;
+
+/** Characters that arrive only as the key they stand for. All others go by their text, control characters too. */
+const TERMINAL_KEYS = { '\n': NAMED.enter, '\t': NAMED.tab, '\x7f': NAMED.backspace };
+
+/** The characters to press in a terminal, line breaks as \n. Throws for what can't be pressed. */
+function terminalChars(value, desc) {
+  const chars = [...value.replace(/\r\n?/g, '\n')];
+  const no = (why) => bad(`Nothing was typed. ${desc} gets text as key presses, ${why}`);
+  if (chars.some((c) => c.length > 1 || (c >= '\ud800' && c <= '\udfff'))) throw no('which can\'t carry emoji and other characters outside the basic plane. Write them another way (e.g. as escapes in the command).');
+  if (chars.length > TERMINAL_MAX) throw no(`so at most ${TERMINAL_MAX} characters per call (this has ${chars.length}). Send it in parts, or put it into a file on that computer another way.`);
+  return chars;
+}
+
+/**
+ * Text into a terminal built on xterm.js, as real key presses. With its screen reader support on
+ * it ignores inserted text, and otherwise it loses the line breaks in it. The events go out
+ * without waiting for each answer, up to the next line break and at most TERMINAL_BATCH at a time;
+ * in between it is checked that they still go where they should.
+ */
+async function pressText({ s, deadline, desc, kind, pin, chars }) {
+  let sent = 0;
+  let batch = 0; // the last ones sent
+  const total = chars.length;
+  const soFar = () => `${sent} of ${plural(total, 'character')} had been sent as key presses`;
+  const check = async () => {
+    await s.lib('checkReady', [{ pin, kind, when: sent ? 'typing' : 'before typing' }]);
+    while (s.scopeCheck) await s.scopeCheck; // then all of a batch goes out in one go, or nothing
+  };
+  try {
+    while (sent < total) {
+      await check();
+      inTime(deadline, 'Stopped typing', '');
+      const nl = chars.indexOf('\n', sent) + 1 || total;
+      const part = chars.slice(sent, Math.min(nl, sent + TERMINAL_BATCH));
+      const timeoutMs = leftFor(deadline);
+      const events = (c) => {
+        const def = TERMINAL_KEYS[c] ?? { key: c, code: '', keyCode: 0, text: c };
+        return [keyEvent(s, def.text ? 'keyDown' : 'rawKeyDown', def, 0, { txt: def.text, timeoutMs }), keyEvent(s, 'keyUp', def, 0, { timeoutMs })];
+      };
+      const out = !s.closed;
+      const presses = Promise.all(part.flatMap(events));
+      if (out) { batch = part.length; sent += batch; }
+      const r = await s.raceDialog(presses);
+      if (r.dialog) return { dialog: r.dialog, lines: [`Typing into ${desc} stopped: ${soFar()}. Look at the terminal before you send the rest.`] };
+    }
+    if (total) await check();
+  } catch (e) {
+    const where = batch && e.fromPage ? `, the last ${batch} of them perhaps not to the terminal` : '';
+    e.account = `${soFar()}${where}. Look at the terminal (screenshot) before you send the rest.`; // kept if tools/index.js words the rest anew
+    if (sent) {
+      e.message += ` ${e.account}`;
+      e.noAnswer = false; // says all there is to say
+    }
+    throw e;
+  }
+  const count = (c) => chars.filter((x) => x === c).length;
+  const keys = [[count('\n'), 'line break', 'Enter'], [count('\t'), 'tab', 'the Tab key']].filter(([n]) => n).map(([n, name, key]) => `${plural(n, name)} as ${key}`);
+  return { lines: total ? [`Sent ${plural(total, 'character')} to ${desc} as key presses${keys.length ? ` (${keys.join(', ')})` : ''}. cctether can't see what the program in the terminal did with them: take a screenshot.`] : [] };
 }
 
 // ---- scroll ------------------------------------------------------------------------------------
@@ -789,7 +1052,11 @@ export async function selectOption({ tab, s }, args) {
   const t = await s.lib('ddTarget', [{ ref: args.ref, selector: args.selector }]);
   if (!t.native) return customSelect(tab, s, t, values);
   // The select ddTarget found, by its number: the selector is not looked up a second time.
-  const r = await s.lib('selectOption', [{ ref: t.ref, doc: t.doc, values }]);
+  const did = await change(s, 'selectOption', { ref: t.ref, doc: t.doc, values });
+  if (did.dialog) {
+    return { content: [text(`Tried to select ${values.map((v) => q(v)).join(', ')} in ${t.desc}. ${dialogNote(tab.id, did.dialog)} Then check what is selected before you select anything again.`)] };
+  }
+  const r = did.value;
   if (!r.matched) {
     const list = r.options.map((o) => `value=${JSON.stringify(o.value)} label=${JSON.stringify(o.label)}${o.disabled ? ' (disabled)' : ''}`).join('\n');
     throw new ToolError('not_found', `No option of ${r.desc} matches ${values.map((v) => q(v)).join(', ')} (by value or label). Options${r.total > r.options.length ? ` (first ${r.options.length} of ${r.total})` : ''}:\n${untrusted(list || '(none)')}`);

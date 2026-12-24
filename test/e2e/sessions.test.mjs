@@ -8,6 +8,7 @@
 import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -35,14 +36,21 @@ const PAGES = {
   '/unsaved': `<!doctype html><title>Unsaved</title><input id="a">
     <script>addEventListener('beforeunload', (e) => { if (document.getElementById('a').value) e.preventDefault(); });</script>`,
   '/plain': '<!doctype html><title>Plain</title><p>Nothing here</p>',
+  '/typing': `<!doctype html><title>Typing</title><input id="a" value="old"> <input id="day" type="date" value="2026-01-01">
+    <div id="rich" contenteditable>old text</div>`,
   '/loading': '<!doctype html><title>Loading</title><p>Never done</p><img src="/never">',
   '/doc.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
     + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF',
 };
 
 before(async () => {
-  server = http.createServer((req, res) => {
+  server = http.createServer(async (req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
+    if (/^\/(terminal|code-editor)\.html$/.test(pathname)) {
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      res.end(await readFile(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pages', pathname.slice(1))));
+      return;
+    }
     if (pathname === '/never') return; // a page that never arrives
     if (pathname === '/nothing') { res.statusCode = 204; res.end(); return; } // no page: the tab keeps the one it has
     res.setHeader('content-type', pathname.endsWith('.pdf') ? 'application/pdf' : 'text/html; charset=utf-8');
@@ -429,7 +437,7 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
         // (Not kept waiting by what is held, a call can end between the pause and the resuming.)
         assert.match(r.text, how === 'blink' ? /The user has resumed it since\.$|ask the user to resume it/ : /ask the user to resume it/, where);
       }
-      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then/, `${where}: admits it may have worked`);
+      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then|had been sent as key presses/, `${where}: admits it may have worked`);
     }
     await check?.(r);
     if (how === 'pause') assert.deepEqual(await setPaused(false), { ok: true });
@@ -448,6 +456,39 @@ test('a click stopped at any moment: nothing more reaches the page, also when th
   await stopEverywhere('click', 'pause', { ...opts, skip: /^(?!debugger.*(IsolatedWorld|callFunctionOn|Input))/ });
   // (Attaching is all it may still do: it finds out then, and lets go again.)
   await stopEverywhere('click', 'leave', { ...opts, skip: /\.enable|getFrameTree|Emulation/, allowed: /^debugger\.attach$/ });
+});
+
+test('typing stopped at any moment, into each thing that takes it in its own way', async () => {
+  const skip = /^(?!debugger.*(callFunctionOn|Input|Screencast))/; // attaching: tried with the click above
+  const keys = /Input\.(dispatchKeyEvent|insertText)/;
+  let tab;
+  /** The same page anew for every try (loading it takes longer than putting it back). */
+  const args = (reset, a) => async () => { await inPage(tab, `${reset}; document.activeElement.blur(); 1`); return { tab, ...a }; };
+
+  tab = await newTab('/typing', { active: true });
+  const field = await stopEverywhere('type', 'blink', { skip, acts: keys, args: args('a.value = "old"', { selector: '#a', text: 'new', clear: true, submit: true }) });
+  assert.equal(field.filter((m) => /rawKeyDown|keyDown/.test(m)).length, 2, 'Backspace and Enter');
+  assert.ok(field.includes('debugger.sendCommand Input.insertText'));
+  await stopEverywhere('type', 'leave', { skip, acts: keys, args: args('a.value = "old"', { selector: '#a', text: 'new', clear: true }) });
+  await stopEverywhere('type', 'pause', { skip, acts: keys, args: args('rich.textContent = "old text"', { selector: '#rich', text: 'new', clear: true }) });
+  await stopEverywhere('type', 'blink', { skip, acts: /callFunctionOn/, args: args('day.value = "2026-01-01"', { selector: '#day', text: '2026-02-02', clear: true }) });
+
+  // A code editor in a tab in the background, reached by a click: cleared by keys, filled by a paste.
+  tab = await newTab('/code-editor.html?ec');
+  const code = await stopEverywhere('type', 'blink', { skip, acts: /Input|callFunctionOn/, args: args('doc = "old"; draw()', { selector: '#ed', text: 'a {\n  b\n}', clear: true }) });
+  for (const m of [/mousePressed/, /startScreencast/, /rawKeyDown/]) assert.ok(code.some((x) => m.test(x)), `${m} in ${code.join(', ')}`);
+
+  // A terminal: what it says was sent is what arrived, also when it stopped in the middle.
+  tab = await newTab('/terminal.html', { active: true });
+  const text = 'ls\nabc';
+  await stopEverywhere('type', 'blink', {
+    skip, acts: /Input\.dispatchKeyEvent/, args: args('got = ""', { selector: '#t', text }),
+    check: async (r) => {
+      const said = r.ok ? text.length : Number(r.text.match(/(\d) of 6 characters had been sent as key presses/)?.[1] ?? 0);
+      assert.equal((await inPage(tab, 'got')).length, said, r.text);
+    },
+  });
+  await stopEverywhere('press_key', 'blink', { skip, acts: /Input\.dispatchKeyEvent/, args: args('got = ""; ta.focus()', { key: 'x', repeat: 2 }) });
 });
 
 test('a call that changes the tab without the debugger, stopped at any moment', async () => {
