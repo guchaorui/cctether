@@ -450,8 +450,8 @@ class TabSession {
    * Follow the main frame's navigations from now on. A navigation goes through these states, and st
    * says which it has reached. What is said about a document is said anew with every commit.
    *
-   * - asked for by the page, or begun by Chrome: requested, and pending until it has come to
-   *   something. The document there is still the old one. Beginning to load alone says nothing:
+   * - asked for by the page, or begun by Chrome: requested, and pending (since pendingAt) until it
+   *   has come to something. The document there is still the old one. Beginning to load alone says nothing:
    *   Chrome also reports that when only the address changes.
    * - answered: the status and the type are kept by loader until the document with that loader is
    *   there. (Another answer, a 204 for one, says nothing about the document that stays.)
@@ -464,8 +464,8 @@ class TabSession {
    * told counts the news, so that one that came meanwhile is noticed.
    *
    * until(pred, ms) gives pred(st) as soon as it is true, a dialog is open, the session has ended,
-   * or the time is over. look(): something else that pred depends on has changed. expect(): the tab
-   * is on its way to a page the debugger has told nothing of yet. calledOff(): Chrome says that what
+   * or the time is over. look(): something else that pred depends on has changed. expect(since): the
+   * tab was on its way then to a page the debugger has told nothing of yet. calledOff(): Chrome says that what
    * is under way came to nothing. statusOf(loader): before its document is there.
    * fresh: a tab just opened, whose first, blank page may only be arriving now: that one is left out.
    * own: the caller begins a navigation itself: a page still coming from the one before is left out.
@@ -473,10 +473,11 @@ class TabSession {
   navWatch({ fresh = false, own = false } = {}) {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
-      pending: false, interactive: false, mime: '', url: null, error: null, told: 0,
+      pending: false, pendingAt: 0, interactive: false, mime: '', url: null, error: null, told: 0,
     };
     const before = this.begun; // its document may still be on its way
     let asked = false; // by the page; Chrome has not begun with it yet
+    let expected = false; // only the tab says that a further page is on its way
     let loader = null; // of the navigation Chrome has begun with
     let answers = new Map(); // loader -> { status, error, aborted }
     let notify = null;
@@ -486,22 +487,31 @@ class TabSession {
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
     const ask = () => {
       asked = true;
+      expected = false;
       turn++; // (that was about the one before)
     };
     const begun = (id) => {
-      asked = false;
+      asked = expected = false;
       loader = id;
       turn++;
       st.requested = true;
       st.stopped = false;
     };
     const nothingCame = () => {
-      asked = false;
+      asked = expected = false;
       loader = null;
       if (!st.committed) {
         st.requested = false;
         st.stopped = true;
       }
+    };
+    const came = (doc) => {
+      answers = new Map();
+      asked = expected = false;
+      loader = null;
+      turn++;
+      st.commits++;
+      Object.assign(st, { requested: true, committed: true, sameDoc: false, stopped: false }, doc);
     };
     // Not at once: another navigation may be taking its place, or the document come after all (one
     // from the back/forward cache is reported only after the loading has stopped).
@@ -511,25 +521,32 @@ class TabSession {
       clearTimeout(timer);
       timer = setTimeout(async () => {
         if (turn !== mine) return;
-        // It may have been the page before that stopped loading, just when this one began.
-        const goesOn = await chrome.tabs.get(this.tabId).then(underWay, () => false);
+        const tab = await chrome.tabs.get(this.tabId).catch(() => null);
         if (turn !== mine) return;
-        if (goesOn) { calledOff(); return; }
-        nothingCame();
+        // Did it come, and the debugger has not told, or no longer could? (It can have the same address.)
+        const there = tab && (expected || this.closed) && st.pending && cameToPageAt(this.tabId) >= st.pendingAt;
+        // It may have been the page before that stopped loading, just when this one began.
+        if (tab && (underWay(tab) || (there && tab.status === 'loading'))) { calledOff(); return; }
+        if (there) came({ url: tab.url, status: null, mime: '', error: null, bfcache: false, loaded: true, interactive: true });
+        else nothingCame();
         look();
       }, CALLED_OFF_MS);
     };
     const look = () => {
       st.told++;
-      st.pending = asked || loader != null;
+      const pending = asked || loader != null;
+      if (pending && !st.pending) st.pendingAt = Date.now();
+      st.pending = pending;
       notify?.();
     };
-    const expect = () => {
+    const expect = (since) => {
       if (!live || st.pending) return;
       st.requested = true;
       st.stopped = false;
       ask();
+      expected = true;
       look();
+      st.pendingAt = since;
       calledOff(); // unless the tab is still on its way then
     };
     const off = this.on((m, p) => {
@@ -575,18 +592,11 @@ class TabSession {
           // this one began, which takes its place in a moment.
           if (!bfcache && p.frame.loaderId === before && (own || (loader != null && loader !== before))) return;
           const a = answers.get(p.frame.loaderId);
-          answers = new Map();
-          asked = false;
-          loader = null;
-          turn++;
-          st.requested = st.committed = true;
-          st.commits++;
-          st.loaded = st.interactive = st.bfcache = bfcache;
-          st.sameDoc = st.stopped = false;
-          st.status = a?.status ?? null;
-          st.mime = p.frame.mimeType ?? '';
-          st.url = p.frame.unreachableUrl || p.frame.url;
-          st.error = p.frame.unreachableUrl ? a?.error || 'net::ERR_FAILED' : null;
+          const failed = p.frame.unreachableUrl;
+          came({
+            url: failed || p.frame.url, status: a?.status ?? null, mime: p.frame.mimeType ?? '',
+            error: failed ? a?.error || 'net::ERR_FAILED' : null, bfcache, loaded: bfcache, interactive: bfcache,
+          });
           break;
         }
         case 'Page.navigatedWithinDocument':
@@ -1384,7 +1394,8 @@ function recheckScope(tabIds) {
 }
 /**
  * When each tab last came to another document (or address), by its id: what cctether has to go by
- * for the time it wasn't attached to it.
+ * for the time it wasn't attached to it. (Chrome says "loading" then, also for the same address,
+ * but not when a navigation leads nowhere.)
  */
 const loadingAt = new Map();
 export const cameToPageAt = (tabId) => loadingAt.get(tabId) ?? 0;

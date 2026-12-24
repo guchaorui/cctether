@@ -7,7 +7,7 @@ import {
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
-  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay,
+  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay, cameToPageAt,
 } from '../debugger.js';
 
 /** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
@@ -30,14 +30,17 @@ const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
 /** Does st (navWatch) tell of the page at this address, if it tells of any? */
 const tellsOf = (st, url) => st.url === null || samePage(url, st.url);
 
+/** Has a further page come that the debugger couldn't tell of, as the session had ended? It can have the same address. */
+const untold = (s, st) => s.closed && st.pending && cameToPageAt(s.tabId) >= st.pendingAt;
+
 /** The page at url is one more than st tells of. Only the tab says how far it is. */
 const oneMore = (st, url, loaded) => ({
   ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
   pending: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
 });
 
-/** What is known of the page a tab is at, once the debugger tells no more. */
-export const lastKnown = (st, url, loaded) => (tellsOf(st, url) ? st : oneMore(st, url, loaded));
+/** What is known of the page a tab is at, once the debugger tells no more (session s, its last state st). */
+export const lastKnown = (s, st, url, loaded) => (tellsOf(st, url) && !untold(s, st) ? st : oneMore(st, url, loaded));
 
 /** How long Chrome and the debugger may differ about where a tab is. */
 const AGREE_MS = 1000;
@@ -45,32 +48,36 @@ const AGREE_MS = 1000;
 /**
  * The page that is in the tab, and what the debugger tells of it (the state of w, navWatch of
  * session s): { t, st, to }. t is like tabSummary, but always with the address of the page that is
- * there; to is the one the tab goes to, or the same. Each of the two can know a moment before the
- * other that a further page is on its way, or there: then this waits for the other, so that the
- * address and title of one page don't come with the status of another. If the debugger doesn't
- * tell in time, st says what the tab does: another page, on its way to the next one (pending).
+ * there; to is the one the tab goes to, or the same. If only the tab says yet that a further page
+ * is on its way, w follows that from now on. Each of the two can also know a moment before the
+ * other that a page is there: then this waits for the other, so that the address and title of one
+ * page don't come with the status of another. If the debugger doesn't tell in time, st says what
+ * the tab does: another page, on its way to the next one (pending).
  */
 export async function arrivedSummary(s, w, tabId) {
   let end = null;
   for (let looks = 1; ; looks++) {
-    const st = { ...w.st };
+    let st = { ...w.st };
     const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const seen = Date.now();
     const t = await tabSummary(tabId, tab);
     const to = t.url;
     if (t.shared) t.url = tab.url || '';
-    const now = w.st;
     const goesOn = t.shared && underWay(tab);
-    if (!t.shared || !(now.committed || arrived(now))) { // nothing to compare
-      if (goesOn && !s.closed) w.expect();
-      return { t, st: { ...now }, to };
+    if (goesOn && !st.pending && !s.closed && w.st.told === st.told) {
+      w.expect(seen);
+      st = { ...w.st };
     }
+    const now = w.st;
+    const more = untold(s, now);
+    if (!t.shared || !(now.committed || arrived(now) || more)) return { t, st: { ...now }, to }; // nothing to compare
     // The tab was at the page of st, unless another document has come to the same address meanwhile.
-    const same = tellsOf(st, t.url) && (now.commits === st.commits || (now.commits === st.commits + 1 && !samePage(now.url, t.url)));
+    const same = !more && tellsOf(st, t.url) && (now.commits === st.commits || (now.commits === st.commits + 1 && !samePage(now.url, t.url)));
     // News can be newer than the tab's answer: look again. (Of a page that goes on and on there is always news.)
-    if (same && (st.pending || !goesOn) && (now.told === st.told || looks > 3)) return { t, st, to };
+    const latest = now.told === st.told || looks > 3;
+    if (same && latest && !s.closed && (st.pending || !goesOn)) return { t, st, to };
     end ??= Date.now() + AGREE_MS;
-    if (s.closed || Date.now() > end) {
-      if (goesOn && !s.closed) w.expect();
+    if (s.closed ? latest : Date.now() > end) {
       return { t, st: { ...(same ? st : oneMore(st, t.url, tab.status === 'complete')), pending: goesOn }, to };
     }
     await sleep(30);

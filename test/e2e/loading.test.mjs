@@ -24,6 +24,7 @@ let base;
 let port;
 let closed; // a port nothing listens on
 let inAdvance = 0; // how often a page was asked for to be rendered in advance
+let twice = 0; // how often /twice was asked for
 
 // ---- the server ----------------------------------------------------------------------------------
 
@@ -85,6 +86,19 @@ before(async () => {
       case '/302': res.writeHead(302, { location: '/plain?302' }).end(); return;
       case '/download': res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.bin"' }).end('data'); return;
       case '/doc.pdf': send(PDF, 200, 'application/pdf'); return;
+      case '/topdf': res.writeHead(302, { location: '/doc.pdf' }).end(); return;
+      // The answer to its form has the same address, and so has the page /toself leads to.
+      case '/self':
+        if (req.method === 'GET') send(html('Form', '<form method="post"><button>Send</button></form>'));
+        else setTimeout(() => send(html('Thanks', '<p>it was sent</p>')), 900);
+        return;
+      case '/toself': setTimeout(() => res.writeHead(302, { location: '/self' }).end(), ms); return;
+      // Not there yet the first time, and loads itself again.
+      case '/twice':
+        twice++;
+        if (twice === 1) send(html('Gone', '<meta http-equiv="refresh" content="0"><p>not here yet</p>'), 404);
+        else setTimeout(() => send(html('Ready', '<p>now it is</p>')), 400);
+        return;
       case '/404': send(html('Gone', '<p>not here</p>'), 404); return;
       case '/gonelate': send(html('Gone', '<meta http-equiv="refresh" content="0;url=/late?ms=6000"><p>not here any more</p>'), 404); return;
       case '/gone': send(html('Gone', '<meta http-equiv="refresh" content="0;url=/plain?quick"><p>not here any more</p>'), 404); return;
@@ -361,6 +375,21 @@ test('Chrome lets go of the tab before the debugger has told of the next page: t
   assert.match((await click).text, /^Clicked link "Go" at \(\d+, \d+\)\. The page navigated to \/late\?ms=901: "Late"\.$/);
 });
 
+test('Chrome lets go of the tab before the debugger has told of the next page, which has the same address', async () => {
+  const tab = await newTab('/self');
+  await ok('find', { tab, selector: 'button' });
+  const asked = (path) => until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.pendingUrl === ${js(base + path)})`), 'the page to be asked for');
+  const click = call('click', { tab, text: 'Send' });
+  await asked('/self');
+  await letsGo(tab);
+  assert.match((await click).text, /^Clicked button "Send" at \(\d+, \d+\)\. The page navigated to \/self: "Thanks"\.$/);
+  await ok('find', { tab, text: 'it was sent' });
+  const nav = call('navigate', { tab, url: `${base}/toself?ms=900`, wait_for: { selector: 'button' } });
+  await asked('/toself?ms=900');
+  await letsGo(tab);
+  assert.match((await nav).text, /^Loaded \/self: "Form" (Found an element matching "button"|An element matching "button" was already there)/);
+});
+
 test('time is up while a page that has loaded waits for the next one, or once Chrome has let go of the tab', async () => {
   const tab = await newTab('/plain');
   const between = 'Still loading after 1500 ms: /gonelate (HTTP 404) "Gone" came, but now the tab goes on to /late?ms=6000, '
@@ -390,6 +419,34 @@ test('time is up while a page that has loaded waits for the next one, or once Ch
     await letsGo(tab);
     assert.equal((await nav).text, text);
   }
+});
+
+test('a page that loads itself again: the status of the first one is not told as that of the second', async () => {
+  const tab = await newTab('/plain');
+  await ok('find', { tab, text: 'plain page' });
+  assert.equal(await ok('navigate', { tab, url: `${base}/twice` }), 'Loaded /twice (HTTP 200): "Ready"');
+  // The debugger tells of the first one only, and that late: Chrome is on its way to the second by
+  // then. The address is the same, so it is Chrome's word alone that another page came.
+  await ok('navigate', { tab, url: `${base}/plain` });
+  twice = 0;
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    const { handleEvent } = s;
+    let loaded = false;
+    s.handleEvent = async (m, p) => {
+      if (loaded || m === 'Page.frameScheduledNavigation') return;
+      if (m === 'Page.loadEventFired') {
+        loaded = true;
+        while (!(await chrome.tabs.get(${tab})).pendingUrl) await new Promise((r) => { setTimeout(r, 5); });
+      }
+      handleEvent.call(s, m, p);
+    };
+    return true;
+  })()`);
+  const r = await call('navigate', { tab, url: `${base}/twice` });
+  assert.equal(r.text, 'Loaded /twice: "Ready"');
+  assert.ok(r.ms < 5000, `${r.ms} ms`);
+  assert.equal(twice, 2);
 });
 
 test('a click whose navigation only Chrome knows of at first: it is waited for, and called one', async () => {
@@ -676,7 +733,8 @@ test('a page that sends the browser on, when Chrome is there before the debugger
 });
 
 test('the address, the title and the status of a page belong together, whichever is told first', async () => {
-  const inert = new Proxy(function () {}, { get: (_t, k) => (k === 'then' ? undefined : inert), apply: () => inert });
+  const updated = []; // who listens to what Chrome tells of tabs
+  const inert = new Proxy(function () {}, { get: (_t, k) => (k === 'then' ? undefined : k === 'onUpdated' ? { addListener: (f) => updated.push(f) } : inert), apply: () => inert });
   globalThis.chrome = inert; // the extension's modules use it when they are loaded
   const { arrivedSummary } = await import(join(EXT, 'background', 'tools', 'browser.js'));
   const tabAt = (url, more) => ({ id: 1, groupId: 7, url: `http://x/${url}`, title: url.toUpperCase(), status: 'complete', ...more });
@@ -688,15 +746,18 @@ test('the address, the title and the status of a page belong together, whichever
   const run = async (tabs, first, news = [], closed = false) => {
     const w = { st: first };
     let n = 0;
-    let expected = false; // the debugger was told that a further page is on its way
-    w.expect = () => { expected = true; };
+    let expected = false; // the watch was told that a further page is on its way
+    w.expect = (since) => {
+      expected = true;
+      w.st = { ...w.st, pending: true, pendingAt: since, told: w.st.told + 1 };
+    };
     globalThis.chrome = {
       tabs: { get: async () => { const t = tabs(++n, w); await sleep(2); return t; } },
       tabGroups: { get: async () => ({ title: 'cctether' }) },
     };
     const timers = news.map(([ms, st]) => setTimeout(() => { w.st = st; }, ms));
     const t0 = Date.now();
-    const { t, st, to } = await arrivedSummary({ closed }, w, 1);
+    const { t, st, to } = await arrivedSummary({ closed, tabId: 1 }, w, 1);
     timers.forEach(clearTimeout);
     return { at: t.url.slice(9), title: t.title, status: st.status, loaded: st.loaded, pending: st.pending, to: to.slice(9), expected, asked: n, ms: Date.now() - t0 };
   };
@@ -726,21 +787,27 @@ test('the address, the title and the status of a page belong together, whichever
     await check('pages of the same address', run((n, w) => { w.st = page('a', 200 + n, { commits: n + 1 }); return tabAt('a', { title: 'one of them' }); }, a), { at: 'a', title: 'one of them', status: null, ms: [990, 2500] });
     // The next one is asked for: that is told, with the page that is still there.
     const goesOn = () => tabAt('a', { pendingUrl: 'http://x/b', status: 'loading' });
-    await check('on its way, told later', run(goesOn, a, [[150, page('a', 404, { pending: true })]]), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', ms: [140, 900] });
-    await check('on its way, never told', run(goesOn, a), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', expected: true, ms: [990, 2500] });
+    const asked = page('a', 404, { pending: true });
+    await check('on its way', run(goesOn, asked), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', ms: [0, 100] });
+    await check('on its way, only Chrome knows', run(goesOn, a), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', expected: true, ms: [0, 100] });
+    await check('there by the time Chrome has answered', run((n, w) => { if (n > 1) return tabAt('b'); w.st = b; return goesOn(); }, a), { at: 'b', title: 'B', status: 200, ms: [0, 900] });
     // An address that led nowhere can stay: nothing is on its way then.
     await check('led nowhere', run(() => tabAt('a', { pendingUrl: 'http://x/b' }), a), { at: 'a', title: 'A', status: 404, ms: [0, 900] });
     // Chrome has let go of the tab: nobody will tell more.
     await check('let go of', run(() => tabAt('b'), page('a', 404, { pending: true }), [], true), { at: 'b', title: 'B', status: null, ms: [0, 900] });
     await check('let go of between two', run(goesOn, a, [], true), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', ms: [0, 900] });
+    // The next one can have the same address: Chrome tells whether one has come.
+    const old = () => page('a', 404, { pending: true, pendingAt: Date.now() });
+    await check('let go of, and nothing came', run(() => tabAt('a'), old(), [], true), { at: 'a', title: 'A', status: 404, ms: [0, 900] });
+    const later = run(async () => { await sleep(5); updated.forEach((f) => f(1, { status: 'loading' })); return tabAt('a', { title: 'New' }); }, old(), [], true);
+    await check('let go of, and another came', later, { at: 'a', title: 'New', status: null, ms: [0, 900] });
     // It is there, but the debugger has only told that it was asked for.
-    const asked = page('a', 404, { pending: true });
     await check('there before that is told', run(() => tabAt('b'), asked, [[150, b]]), { at: 'b', title: 'B', status: 200, ms: [140, 900] });
     await check('there, never told', run(() => tabAt('b', { status: 'loading' }), asked), { at: 'b', title: 'B', status: null, loaded: false, ms: [990, 2500] });
     // Nothing has come yet.
     const none = page(null, null, { commits: 0, committed: false, loaded: false, requested: false });
-    await check('nothing yet', run(goesOn, { ...none, pending: true }), { at: 'a', title: 'A', status: null, loaded: false, pending: true, to: 'b', expected: true, ms: [0, 900] });
-    await check('only Chrome knows', run(goesOn, none), { at: 'a', title: 'A', status: null, loaded: false, to: 'b', expected: true, ms: [0, 900] });
+    await check('nothing yet', run(goesOn, { ...none, pending: true }), { at: 'a', title: 'A', status: null, loaded: false, pending: true, to: 'b', ms: [0, 100] });
+    await check('nothing yet, only Chrome knows', run(goesOn, none), { at: 'a', title: 'A', status: null, loaded: false, pending: true, to: 'b', expected: true, ms: [0, 100] });
   } finally {
     delete globalThis.chrome;
   }
@@ -815,6 +882,7 @@ test('a PDF that is loaded again, or gone back to, has loaded', async () => {
   for (let i = 0; i < 2; i++) {
     assert.match(await ok('navigate', { tab, url: `${base}/doc.pdf` }), loadedIt);
     assert.match(await ok('navigate', { tab, action: 'reload' }), loadedIt);
+    assert.match(await ok('navigate', { tab, url: `${base}/topdf` }), loadedIt);
   }
   await ok('navigate', { tab, url: `${base}/plain` });
   assert.match(await ok('navigate', { tab, action: 'back' }), loadedIt);
@@ -942,6 +1010,83 @@ test('evaluate after cctether attached to a page that was too busy to say anythi
     };
   } true`);
   assert.match(await ok('evaluate', { tab, expression: 'document.title' }), /"Plain"/);
+});
+
+test('evaluate after such a page went on to one Chrome had ready in advance, of which the debugger tells little', async (t) => {
+  const tab = await newTab('/plain', { active: true });
+  const n = inAdvance;
+  await go(tab, '/advance?3');
+  if (!await until(() => inAdvance > n, '', 5000).catch(() => false)) { t.skip('Chrome did not ask for the page in advance'); return; }
+  await sleep(500);
+  await sw.evaluate(`{
+    const real = chrome.debugger.sendCommand;
+    let asked = 0;
+    self.go = null;
+    chrome.debugger.sendCommand = async function (target, method, ...rest) {
+      if (method !== 'Page.getFrameTree') return real.call(this, target, method, ...rest);
+      if (++asked === 1) throw new Error('no answer');
+      chrome.debugger.sendCommand = real;
+      await new Promise((r) => { self.go = r; });
+      return real.call(this, target, method, ...rest);
+    };
+  } true`);
+  const running = call('evaluate', { tab, expression: MARK });
+  await until(() => sw.evaluate('!!self.go'), 'evaluate to look for the frame');
+  await read(tab, 'document.querySelector("a").click()').catch(() => {});
+  await until(async () => (await tabUrl(tab)).endsWith('/ready'), 'the next page');
+  await sw.evaluate('self.go(), true');
+  const r = await running;
+  assert.equal(r.code, 'navigated', r.text);
+  assert.match(r.text, /^Nothing was run: the tab went to another page \(or reloaded\) before the script could start.* The tab is now at \/ready "Ready"\./);
+  assert.equal(await read(tab, 'name'), '');
+});
+
+test('evaluate that can only begin when its time is over does not begin', async () => {
+  const tab = await newTab('/plain');
+  // Its time is 3.1 s. Looking for the frame takes longer: once while cctether attaches, and once more.
+  await sw.evaluate(`{
+    const real = chrome.debugger.sendCommand;
+    const waits = [2400, 900];
+    chrome.debugger.sendCommand = async function (target, method, ...rest) {
+      if (method !== 'Page.getFrameTree') return real.call(this, target, method, ...rest);
+      const ms = waits.shift();
+      if (!waits.length) chrome.debugger.sendCommand = real;
+      await new Promise((r) => { setTimeout(r, ms); });
+      if (waits.length) throw new Error('no answer');
+      return real.call(this, target, method, ...rest);
+    };
+  } true`);
+  assert.equal(await fails('evaluate', { tab, expression: MARK, timeout_ms: 100 }, 'timeout'), 'Not done: the time for this call ran out before cctether got to it. Try again.');
+  assert.equal(await read(tab, 'name'), '');
+});
+
+test('evaluate whose time is over just as the user takes the tab away: where it goes is not told', async () => {
+  await newTab('/other'); // (stays in the group)
+  const tab = await newTab('/plain');
+  await ok('find', { tab, text: 'plain page' });
+  await go(tab, '/late?ms=3000&private');
+  await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => /private/.test(t.pendingUrl ?? ''))`), 'the page to be asked for');
+  await sw.evaluate(`{
+    const { sendCommand } = chrome.debugger;
+    const { get } = chrome.tabs;
+    let sent = false;
+    chrome.debugger.sendCommand = function (target, method, ...rest) {
+      sent ||= method === 'Runtime.evaluate' && target.tabId === ${tab};
+      return sendCommand.call(this, target, method, ...rest);
+    };
+    chrome.tabs.get = async function (id) {
+      if (sent && id === ${tab}) {
+        Object.assign(chrome.tabs, { get });
+        chrome.debugger.sendCommand = sendCommand;
+        await chrome.tabs.ungroup(id);
+      }
+      return get.call(this, id);
+    };
+  } true`);
+  const r = await call('evaluate', { tab, expression: 'new Promise(() => {})', timeout_ms: 500 });
+  assert.equal(r.code, 'not_shared', r.text);
+  assert.doesNotMatch(r.text, /late|private/);
+  assert.match(r.text, /^The user took tab \d+ out of the cctether group while this call was running, which stopped it\. What was running may already have taken effect\./);
 });
 
 test('evaluate in a tab that Chrome has put to sleep: its page has to come back first', async () => {

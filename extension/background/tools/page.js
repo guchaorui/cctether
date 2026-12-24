@@ -2,7 +2,7 @@
 // resize_viewport, set_color_scheme, evaluate, wait_for. Each gets ctx = { tab, s } where s is the
 // tab's debugger session (debugger.js).
 
-import { ToolError } from './errors.js';
+import { ToolError, tooLateError } from './errors.js';
 import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
@@ -40,6 +40,9 @@ function loadedText(t, st, ok, timeoutMs, to = t.url) {
 
 /** A page that is there but hasn't loaded yet. */
 const stillLoading = (t, st) => `Opened ${t.url}${howText(st)}: ${q(t.title || '(no title)', 100)}. It can be used, but parts of it are still loading.`;
+
+/** The user has taken the tab away from the call: closed it, paused, or taken it out of the group. */
+const takenAway = (s) => detachedError(s.tabId, s.closed && s.endReason !== 'chrome' ? s.endReason : 'left_group');
 
 /** Wait without the debugger until the tab has loaded, for a page tool: it ends as its session would. */
 async function tabLoaded(ctx, ms) {
@@ -85,6 +88,7 @@ async function navigateWithoutDebugger(ctx, args, timeoutMs) {
 async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading, seen = null) {
   const { tab, paused, since } = ctx;
   const now = await chrome.tabs.get(tab.id).catch(() => null);
+  const came = cameToPageAt(tab.id) >= started;
   const t = await tabSummary(tab.id, now);
   if (paused() || cameBackSince(tab.id, since)) throw detachedError(tab.id, paused() ? 'paused' : 'left_group');
   if (!t.shared) {
@@ -95,11 +99,11 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   const to = t.url;
   t.url = now.url || t.url;
   // Chrome can let go of the tab before the debugger tells of a page: extensions can't control it, or
-  // none came, as for an address that another program opens. The tab's own address tells which.
-  const none = ok && seen && !seen.committed && args.url != null && now.url === tab.url && normalizeUrl(args.url) !== tab.url;
-  const known = seen?.committed ? lastKnown(seen, t.url, ok) : null;
+  // none came, as for an address that another program opens.
+  const none = ok && seen && !seen.committed && !came;
+  const known = seen?.committed ? lastKnown(ctx.s, seen, t.url, ok) : null;
   const st = !ok && underWay(now) ? { ...known, pending: true } : known;
-  let msg = none ? `No new page came: ${OTHER_PROGRAM} The tab shows ${t.url}.` : loadedText(t, st, ok, timeoutMs, to);
+  let msg = none ? `No new page came${args.url != null ? `: ${OTHER_PROGRAM}` : '.'} The tab shows ${t.url}.` : loadedText(t, st, ok, timeoutMs, to);
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
     // The new page may be one cctether can work on: attach to wait for the condition there.
@@ -186,7 +190,7 @@ export async function navigate(ctx, args) {
         return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), () => false, w.st);
       }
       ({ t, st, to } = await arrivedSummary(s, w, tab.id));
-      if (!t.shared || s.taken) throw detachedError(tab.id, s.closed && s.endReason !== 'chrome' ? s.endReason : 'left_group');
+      if (!t.shared || s.taken) throw takenAway(s);
       if (wait?.met && (wait.doc !== st.commits || st.pending)) wait = { met: false, looked: false }; // in a page that is being left
       if (wait?.met || s.dialog || arrived(st) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
@@ -1089,12 +1093,9 @@ async function scriptContext({ tab, s, startedAt }, world) {
   if (tab.discarded && s.attachedAt >= startedAt) {
     throw new ToolError('navigated', 'Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now. Wait for something on the page (wait_for), then run the script again.');
   }
-  if (s.docSince >= startedAt) throw await documentGone(tab.id);
-  // Nobody was watching the tab until cctether attached to it: go by what Chrome tells of any tab.
-  if (s.attachedAt >= startedAt) {
-    const now = await chrome.tabs.get(tab.id).catch(() => null);
-    if (now?.url !== tab.url || cameToPageAt(tab.id) >= startedAt) throw await documentGone(tab.id);
-  }
+  if (s.docSince >= startedAt) throw await documentGone(s);
+  // Nobody was watching the tab until cctether attached to it, or while its frame is not known.
+  const unwatched = s.attachedAt >= startedAt || !s.mainContext();
   if (!s.mainContext()) {
     // Which frame is the page's may not be known: a page that is busy while cctether attaches can't say.
     const until = Date.now() + CONTEXT_MS;
@@ -1103,26 +1104,29 @@ async function scriptContext({ tab, s, startedAt }, world) {
   }
   const main = s.mainContext();
   if (s.closed) throw detachedError(tab.id, s.endReason);
-  if (s.docGen !== gen) throw await documentGone(tab.id);
+  // Go by what Chrome tells of any tab then.
+  const now = unwatched && await chrome.tabs.get(tab.id).catch(() => null);
+  if (s.docGen !== gen || (now && (now.url !== tab.url || cameToPageAt(tab.id) >= startedAt))) throw await documentGone(s);
   if (!main) throw new ToolError('timeout', 'Nothing was run: the page has no place to run scripts in yet. It may be busy, or still starting: try again in a moment.');
   if (world !== 'isolated') return main.uniqueId;
   let id;
   try {
     id = await s.guardDialog(s.world());
   } catch (e) {
-    if (s.docGen !== gen && isContextGone(e)) throw await documentGone(tab.id);
+    if (s.docGen !== gen && isContextGone(e)) throw await documentGone(s);
     throw e;
   }
   // It may have been made in the document after that.
   const own = s.contexts.get(id);
-  if (s.docGen !== gen || !own || s.contexts.get(main.id)?.uniqueId !== main.uniqueId) throw await documentGone(tab.id);
+  if (s.docGen !== gen || !own || s.contexts.get(main.id)?.uniqueId !== main.uniqueId) throw await documentGone(s);
   return own.uniqueId;
 }
 
-async function documentGone(tabId) {
-  const t = await tabSummary(tabId);
+async function documentGone(s) {
+  const t = await tabSummary(s.tabId);
+  if (s.taken || !t.shared) return Object.assign(takenAway(s), { account: 'Nothing was run.' });
   return new ToolError('navigated', 'Nothing was run: the tab went to another page (or reloaded) before the script could start, and it was meant for the page before. '
-    + `${t.shared ? `The tab is now at ${t.url} ${q(t.title, 100)}. ` : ''}Look at the page first (read_page), then run the script again if it is meant for this one.`);
+    + `The tab is now at ${t.url} ${q(t.title, 100)}. Look at the page first (read_page), then run the script again if it is meant for this one.`);
 }
 
 export async function evaluate(ctx, args) {
@@ -1130,6 +1134,9 @@ export async function evaluate(ctx, args) {
   const world = args.world ?? 'page';
   const group = `cctether-eval-${++evalSeq}`;
   const uniqueContextId = await scriptContext(ctx, world);
+  while (s.scopeCheck) await s.scopeCheck; // (send would)
+  if (s.dialog) throw dialogError(tab.id, s.dialog);
+  if (Date.now() > deadline) throw tooLateError();
   const timeoutMs = Math.max(1, Math.min(args.timeout_ms ?? 10000, deadline - Date.now()));
   const params = {
     expression: args.expression,
@@ -1143,9 +1150,11 @@ export async function evaluate(ctx, args) {
     objectGroup: group,
   };
   const timeoutError = async () => {
-    const next = await chrome.tabs.get(tab.id).then((t) => underWay(t) && t.pendingUrl, () => null);
+    const now = await chrome.tabs.get(tab.id).catch(() => null);
+    const t = await tabSummary(tab.id, now);
+    if (s.taken || !t.shared) return takenAway(s);
     // Chrome may hold everything for the page back then (see scriptContext).
-    if (next) return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page (${q(next, 300)}), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
+    if (underWay(now)) return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page (${q(t.url, 300)}), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
     return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
   };
   let r;
@@ -1156,7 +1165,7 @@ export async function evaluate(ctx, args) {
     if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
     // Refused before anything ran. (A script cut off by a navigation gets "Inspected target
     // navigated or closed" instead.)
-    if (e instanceof CdpError && /Cannot find context|uniqueContextId not found/i.test(e.cdpMessage)) throw await documentGone(tab.id);
+    if (e instanceof CdpError && /Cannot find context|uniqueContextId not found/i.test(e.cdpMessage)) throw await documentGone(s);
     if (isContextGone(e)) throw navigatedError();
     // A script stopped by Runtime.evaluate's own `timeout` ends with a bare "Internal error".
     if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw await timeoutError();
