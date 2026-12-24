@@ -115,6 +115,13 @@ export function detachedError(tabId, endReason = null) {
   return e;
 }
 
+/** The page's process has ended ("Aw, Snap!"): nothing will answer until the page is loaded again. */
+export function crashedError(tabId) {
+  const e = new ToolError('no_tab', `The page in tab ${tabId} has crashed, so there is nothing to look at or act on. Load it again with navigate (action: "reload").`);
+  e.crashed = true;
+  return e;
+}
+
 /**
  * Why cctether no longer has the tab of an ended session: "(...)" after a sentence about the tab.
  * shared: false if the tab is known to be out of the group (Chrome may have let go of it before).
@@ -208,6 +215,9 @@ function noAnswerError(ms, what) {
   return e;
 }
 
+/** What only the page itself can answer. */
+const TO_PAGE = /^(Runtime|Input|DOM)\.|^Page\.(captureScreenshot|createIsolatedWorld|getFrameTree|getLayoutMetrics)$/;
+
 class TabSession {
   /** since: returnsSoFar() when cctether began to attach. */
   constructor(tabId, since) {
@@ -224,6 +234,8 @@ class TabSession {
     /** Main-frame navigations that committed since cctether attached, and when the last one did. */
     this.docGen = 0;
     this.docSince = 0;
+    /** The page there has crashed. What is sent to it then never gets an answer. */
+    this.crashed = false;
     this.busy = 0;
     /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
     this.lanes = new Map();
@@ -314,6 +326,8 @@ class TabSession {
   async send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     while (this.scopeCheck) await this.scopeCheck;
     if (this.closed) throw detachedError(this.tabId, this.endReason);
+    const toPage = TO_PAGE.test(method);
+    if (toPage && this.crashed) throw crashedError(this.tabId);
     const p = chrome.debugger.sendCommand(this.target, method, params).then((answer) => {
       if (this.taken) throw detachedError(this.tabId, this.endReason);
       return answer;
@@ -331,7 +345,10 @@ class TabSession {
     // The session can end some time before Chrome detaches (detach): what waits here ends with it.
     let off;
     const ended = new Promise((_, reject) => {
-      off = this.on((m) => { if (m === 'cctether.detached') reject(detachedError(this.tabId, this.endReason)); });
+      off = this.on((m) => {
+        if (m === 'cctether.detached') reject(detachedError(this.tabId, this.endReason));
+        else if (m === 'Inspector.targetCrashed' && toPage) reject(crashedError(this.tabId));
+      });
     });
     return withTimeout(Promise.race([p, ended]).finally(off), timeoutMs, () => noAnswerError(timeoutMs, method));
   }
@@ -915,8 +932,12 @@ class TabSession {
       case 'Page.frameStartedNavigating':
         if (p.frameId === this.mainFrameId && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
         break;
+      case 'Inspector.targetCrashed':
+        this.crashed = true;
+        break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
+          this.crashed = false;
           this.cleared = false;
           this.mainFrameId = p.frame.id;
           this.docGen++;

@@ -1562,6 +1562,36 @@ test('"Cancel" on Chrome\'s debugging bar pauses, which stops every call', async
   await ok('find', { tab: a, selector: '#go' }, S(14));
 });
 
+test('a page that has crashed: every call says so at once, and loading it again brings it back', async () => {
+  const tab = await newTab('/form?crashes', { active: true });
+  const crashed = `The page in tab ${tab} has crashed, so there is nothing to look at or act on. Load it again with navigate (action: "reload").`;
+  await ok('evaluate', { tab, expression: 'console.log("before the end")' }, S(17));
+  const running = call('evaluate', { expression: 'new Promise(() => {})', timeout_ms: 20_000 }, S(17));
+  await until(() => sw.evaluate(`self.cctether.existingSession(${tab})?.busy === 1`), 'the call to run');
+  const kill = async () => { const page = await pageOf(tab); page.send('Page.crash').catch(() => {}); await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'unloaded')`), 'the page to crash'); };
+  await kill();
+  assert.equal((await running).text, `${crashed} What was running may already have taken effect.`);
+  const from = Date.now();
+  for (const [tool, args] of [['read_page', {}], ['click', { selector: '#go' }], ['press_key', { key: 'Tab' }], ['screenshot', {}], ['evaluate', { expression: '1' }], ['wait_for', { text: 'Go' }]]) {
+    assert.equal(await fails(tool, args, S(17), 'no_tab'), crashed, tool);
+  }
+  assert.ok(Date.now() - from < 5000, `${Date.now() - from} ms`);
+  assert.match(await ok('console_messages', {}, S(17)), /before the end/);
+  assert.match(await ok('navigate', { action: 'reload' }, S(17)), /^Loaded .*\/form\?crashes \(HTTP 200\): "Form"$/);
+  assert.match(await ok('click', { selector: '#go' }, S(17)), /^Clicked button "Go"/);
+
+  // It crashed while cctether was not there. That shows only after a while, but then it is known.
+  await setPaused(true);
+  await setPaused(false);
+  await kill();
+  await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
+  assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
+  await shorterWaits(null);
+  assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
+  assert.match(await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17)), /^Loaded .*\/form\?crashes/);
+  await ok('find', { selector: '#go' }, S(17));
+});
+
 /** The worker crashes; what the user clicks next is what starts the new one. (It has no TRACE.) */
 async function crash(clicks) {
   const helper = await browser.cdp.attach((await browser.cdp.send('Target.createTarget', { url: 'about:blank' })).targetId);

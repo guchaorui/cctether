@@ -8,7 +8,7 @@ import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
-  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, underWay, cameToPageAt, crashedError,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
@@ -208,6 +208,7 @@ export async function navigate(ctx, args) {
         : `${dialogError(tab.id, s.dialog).message} The navigation waits for it.`;
       return { content: [text(msg)], tab: t };
     }
+    if (s.crashed) throw crashedError(tab.id);
     if (st.error) throw notLoaded(t.url, st.error, st.status);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
     if (!args.wait_for) {

@@ -13,7 +13,7 @@ import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, chec
 import {
   resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince,
 } from '../tabs.js';
-import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay } from '../debugger.js';
+import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -70,6 +70,7 @@ function checkDrag(a) {
  *   doing it twice is the same as once.
  * check(args): argument combinations to refuse before any tab is touched.
  * lane: calls of this lane on one tab run one after another (debugger.js inTurn).
+ * records: it tells what cctether has recorded, also of a page that has crashed.
  * gesture: the tool holds the mouse button (drag): it runs alone on its tab.
  */
 const unlessCleared = (a) => a.clear !== true;
@@ -179,14 +180,14 @@ const TOOLS = {
     run: uploadFile,
   },
   console_messages: {
-    kind: 'page', looks: unlessCleared,
+    kind: 'page', looks: unlessCleared, records: true,
     args: {
       level: oneOf('error', 'warning', 'all'), pattern: str(0, 500), limit: int(1, 500), clear: bool(), tab: A.tab,
     },
     run: consoleMessages,
   },
   network_requests: {
-    kind: 'page', looks: unlessCleared,
+    kind: 'page', looks: unlessCleared, records: true,
     args: {
       id: int(1), body: bool(), pattern: str(0, 500),
       type: oneOf('document', 'xhr', 'fetch', 'script', 'stylesheet', 'image', 'font', 'media', 'websocket', 'other'),
@@ -255,11 +256,16 @@ function withNote(e, note) {
  * that acts says that it may have worked, or exactly how far it got if it knows (error.account).
  */
 async function explained(e, { def, args, tab, s, paused, since, began }) {
-  if (!e?.detached && !e?.noAnswer) return e;
+  if (!e?.detached && !e?.noAnswer && !e?.crashed) return e;
   // Looking again, or setting the same state again, does no harm.
   const again = looksOnly(def, args) || def.ownsEmulation;
+  const now = e.detached ? null : await chrome.tabs.get(tab.id).catch(() => null);
+  if (e.noAnswer && now && noPage(now)) e = crashedError(tab.id); // before cctether came to the tab
+  if (e.crashed) {
+    if (began && !again) e.message += ' What was running may already have taken effect.';
+    return e;
+  }
   if (e.noAnswer) {
-    const now = await chrome.tabs.get(tab.id).catch(() => null);
     if (tab.shared && now && underWay(now)) {
       e.message += ` The tab is waiting for another page (${q(tab.url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered.`
         + `${again ? '' : ' What was sent may still take effect.'} Wait for something on the new page (wait_for), or load another one (navigate).`;
@@ -285,6 +291,9 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   }
 }
 
+/** The page's process has ended. (A page that Chrome has put to sleep has none either, but attaching to it loads it.) */
+const noPage = (tab) => tab.status === 'unloaded' && !tab.discarded;
+
 const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(args) : def.looks === true);
 
 async function runPageTool(def, args, ctx) {
@@ -304,7 +313,12 @@ async function runPageTool(def, args, ctx) {
         throw new ToolError('restricted_url', `Tab ${tab.id} shows ${url.split(/[?#]/)[0]}. ${restrictedMessage(url)} Navigate the tab to a web page first (navigate), or use open_tab.`);
       }
     } else {
-      s = await session(tab.id, ctx);
+      // Did it crash before cctether came to the tab? Then the debugger tells nothing of the next
+      // page either, only the tab does.
+      const known = existingSession(tab.id);
+      const blind = noPage(tab) && !known?.mainFrameId;
+      if ((known?.crashed || (known && blind)) && !def.restrictedOk && !def.records) throw crashedError(tab.id);
+      if (!blind || !def.restrictedOk) s = await session(tab.id, ctx);
     }
     if (s && s.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
     // Only for a shared tab cctether is attached to and that is not blocked: taking the record
