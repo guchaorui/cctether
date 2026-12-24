@@ -325,6 +325,9 @@ test('over the real connection, a call says which session it comes from', async 
     assert.match(await answer('read_page', {}, two), /\?b\n/);
     assert.match(await answer('press_key', { key: 'x' }, '5b0e6ad2-31c4-4a5e-9f0e-6d1f0c6f7a03'), /^Not done: cctether doesn't know which tab you mean\./);
   } finally {
+    // Half a minute after the connection has ended, cctether lets go of every tab: in the middle of
+    // a later test, which calls without one. Here it does so at once.
+    await shorterWaits('(ms) => (ms === 30_000 ? 0 : ms)');
     await ui.evaluate("chrome.runtime.sendMessage({ type: 'unpair' })");
     service.close();
   }
