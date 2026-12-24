@@ -426,17 +426,23 @@ const PICTURE_LOST_MS = 1000;
  * call has ended (a dialog, a time limit): pictureRest. If the size was changed all the same, or
  * the answer went away with the page, the tab is put right after it.
  */
-function takePicture(s, tabId, params, timeoutMs) {
+function takePicture({ s, tab, docGen }, params, timeoutMs) {
+  const tabId = tab.id;
+  const navigated = () => {
+    throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
+  };
   let off;
   const lost = new Promise((resolve) => {
     off = s.on((m, p) => { if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS, true); });
   });
   let size = null;
   const answer = (async () => {
-    if (s.unsettled) await fitTab(s, tabId);
     size = await tabSize(tabId);
     if (s.dialog) throw dialogError(tabId, s.dialog);
-    return s.send('Page.captureScreenshot', params, { timeoutMs });
+    const r = await s.send('Page.captureScreenshot', params, { timeoutMs });
+    // Of which page it is can't be told then, nor whether that one had drawn anything yet.
+    if (s.docGen !== docGen) navigated();
+    return r;
   })();
   s.pictureRest = (async () => {
     const gone = await Promise.race([answer.catch(() => {}).then(() => s.picture), lost]);
@@ -446,9 +452,7 @@ function takePicture(s, tabId, params, timeoutMs) {
     const now = await tabSize(tabId);
     if (gone || (now && (now.width !== size.width || now.height !== size.height))) await fitTab(s, tabId);
   })().catch(() => {});
-  return Promise.race([answer, lost.then(() => {
-    throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
-  })]);
+  return Promise.race([answer, lost.then(navigated)]);
 }
 
 /**
@@ -495,7 +499,7 @@ async function capture(ctx, params, hidden) {
     }
     const left = deadline - Date.now();
     if (left <= 0) throw new ToolError('timeout', 'Not done: the time for this call ran out before the screenshot was finished. Try again.');
-    const picture = s.guardDialog(takePicture(s, tab.id, params, Math.min(PICTURE_MS, left)));
+    const picture = s.guardDialog(takePicture(ctx, params, Math.min(PICTURE_MS, left)));
     const slow = await Promise.race([picture.then(() => false, () => false), new Promise((r) => { timer = setTimeout(r, FRONT_MS, true); })]);
     // Still nothing: bring the tab to the front, and go on waiting. (Not ask again: see takePicture.)
     if (slow && !(await stillAllowed(ctx, tab.id)).active) {
@@ -562,6 +566,7 @@ function scaleNote(cssPerPx, smaller) {
 
 export async function screenshot(ctx, args) {
   const { tab, s } = ctx;
+  if (s.unsettled) await fitTab(s, tab.id);
   if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot(ctx, args);
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
@@ -570,9 +575,13 @@ export async function screenshot(ctx, args) {
   let beyond = false;
   let cut = '';
   let m;
+  const measure = async () => {
+    m = await s.lib('metrics', [{ shot: true }]);
+    ctx.docGen = s.docGen; // the page this is about (takePicture)
+  };
   if (args.ref != null || args.selector != null) {
     const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     const x = Math.max(0, r.x + m.scrollX);
     const y = Math.max(0, r.y + m.scrollY);
     clip = { x, y, width: Math.min(r.width, m.docW - x), height: Math.min(r.height, m.docH - y) };
@@ -581,7 +590,7 @@ export async function screenshot(ctx, args) {
     if (r.cut) cut += ' Only the part that can be seen through its frame (iframe) is in the image.';
     mode = `element ${r.desc}`;
   } else if (args.full_page) {
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     const lm = await s.guardDialog(s.send('Page.getLayoutMetrics'));
     const W = Math.ceil(lm.cssContentSize?.width ?? m.docW);
     const H = Math.ceil(lm.cssContentSize?.height ?? m.docH);
@@ -590,7 +599,7 @@ export async function screenshot(ctx, args) {
     beyond = true;
     mode = 'full page';
   } else {
-    m = await s.lib('metrics', [{ shot: true }]);
+    await measure();
     clip = { x: m.scrollX, y: m.scrollY, width: m.vw, height: m.vh };
     mode = 'viewport';
   }
@@ -710,6 +719,7 @@ async function scrollerShot(ctx, args) {
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
   const info = await s.lib('scrollerInfo', [{ ref: args.ref, selector: args.selector }]);
+  ctx.docGen = s.docGen;
   const dpr = (await s.lib('metrics')).dpr || 1;
   const zoom = await pageZoom(tab.id);
   // Keep the tab painting for the whole run (one screencast, frames acknowledged), so that each
