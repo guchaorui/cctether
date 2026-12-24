@@ -1390,7 +1390,9 @@ test('a page that does not answer: try again after looking, look first after act
 });
 
 test('a frozen page does not reload, but the advice works: close its tab, open the address again', async () => {
-  const tab = await newTab('/form?frozen');
+  // (On an address of its own: Chrome can put many tabs of one site into one process, and all of them freeze.)
+  const url = `${base.replace('127.0.0.1', 'localhost')}/form?frozen`;
+  const tab = Number((await ok('open_tab', { url }, S(12))).match(/tab (\d+)/)[1]);
   await ok('find', { tab, selector: '#go' }, S(12));
   await inPage(tab, 'setTimeout(() => { const end = Date.now() + 30_000; while (Date.now() < end); }, 1); undefined');
   await shorterWaits((ms) => (ms === 10_000 ? 200 : ms));
@@ -1400,7 +1402,7 @@ test('a frozen page does not reload, but the advice works: close its tab, open t
   assert.match(text, /close the tab and open its address again \(close_tab, open_tab\)/);
   assert.match(await fails('wait_for', { text: 'x', timeout_ms: 500 }, S(12), 'timeout'), /^Waited 500 ms, but the page did not answer.* or close the tab and open its address again \(close_tab, open_tab\)\.$/);
   assert.match(await ok('close_tab', { tab }, S(12)), /^Closed tab/);
-  assert.match(await ok('open_tab', { url: `${base}/form?frozen` }, S(12)), /^Opened tab/);
+  assert.match(await ok('open_tab', { url }, S(12)), /^Opened tab/);
   assert.match(await ok('find', { selector: '#go' }, S(12)), /button/);
 });
 
