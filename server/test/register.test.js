@@ -1,0 +1,489 @@
+// What Claude Code and systemd are told to start (SPEC §8.1 step 5, §8.2): which node and which
+// cctether, how an existing entry is replaced, and what `cctether check` says of a stale one.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { until } from './helpers.js';
+import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
+import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, setupCommand, setupsOwn, unitCommand, UNIT_HEADER } from '../src/system.js';
+import { adminRequest } from '../src/control.js';
+import { paths } from '../src/config.js';
+
+const PACKAGE = dirname(dirname(CLI));
+
+/** Files of an imitated computer, under a temporary root. */
+function layout(t) {
+  const root = mkdtempSync(join(tmpdir(), 'cct-reg-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const at = (p) => join(root, p);
+  const link = (p, target) => { mkdirSync(dirname(at(p)), { recursive: true }); symlinkSync(target, at(p)); return at(p); };
+  const script = (p, text) => { mkdirSync(dirname(at(p)), { recursive: true }); writeFileSync(at(p), text, { mode: 0o755 }); return at(p); };
+  return {
+    root, at, link, script,
+    /** A node: this very one, or a stand-in that only knows its version. */
+    node: (p, version) => (version ? script(p, `#!/bin/sh\necho ${version}\n`) : link(p, process.execPath)),
+    /** `npm install -g cctether` with this prefix: this package, linked into place. */
+    npmInstall(prefix) {
+      link(`${prefix}/lib/node_modules/cctether`, PACKAGE);
+      link(`${prefix}/bin/cctether`, '../lib/node_modules/cctether/bin/cctether.js');
+    },
+    /** What setup would register, when that `node` runs it with that PATH and that npm prefix. */
+    registers({ node, path = [], prefix = null, cliPath = CLI }) {
+      const asked = [];
+      const runFn = (cmd, args) => {
+        asked.push([cmd, ...args].join(' '));
+        if (cmd === 'npm') return prefix ? { status: 0, stdout: `${at(prefix)}\n`, stderr: '' } : { status: 1, stdout: '', stderr: '' };
+        return spawnSync(cmd, args, { encoding: 'utf8' });
+      };
+      const self = locateSelf({ cliPath, nodePath: node, env: { PATH: path.map(at).join(':') }, runFn });
+      return { self, asked, cmd: mcpCommand(self, node) };
+    },
+  };
+}
+
+/** Run a registered command the way a Claude Code would that has no PATH of a shell. */
+const bare = (cmd, env = {}) => spawnSync(cmd[0], cmd.slice(1), { env: { PATH: '/usr/bin:/bin', ...env }, encoding: 'utf8', timeout: 60_000 });
+
+test('the node and the cctether of one folder: nvm, fnm, Volta, a tarball, /usr/bin, Homebrew', (t) => {
+  const v = 'v24.1.0';
+  const cases = {
+    nvm(l) {
+      const dir = `.nvm/versions/node/${v}`;
+      const node = l.node(`${dir}/bin/node`);
+      l.npmInstall(dir);
+      return { on: { node, path: [`${dir}/bin`] }, dir: `${dir}/bin` };
+    },
+    'fnm: never the folder of the shell'(l) {
+      const dir = `fnm/node-versions/${v}/installation`;
+      const node = l.node(`${dir}/bin/node`);
+      l.npmInstall(dir);
+      l.link('run/fnm_multishells/12_34', l.at(dir));
+      return { on: { node, path: ['run/fnm_multishells/12_34/bin'], prefix: 'run/fnm_multishells/12_34' }, dir: `${dir}/bin` };
+    },
+    'Volta, installed through npx: next to its node'(l) {
+      const dir = `.volta/tools/image/node/${v.slice(1)}`;
+      const node = l.node(`${dir}/bin/node`);
+      l.npmInstall(dir);
+      l.script('.volta/bin/node', '#!/bin/sh\n');
+      return { on: { node, path: ['.volta/bin'], prefix: dir }, dir: `${dir}/bin` };
+    },
+    'a tarball, with links to it on the PATH'(l) {
+      const node = l.node('share/node/bin/node');
+      l.npmInstall('share/node');
+      l.link('.local/bin/node', '../../share/node/bin/node');
+      l.link('.local/bin/cctether', '../../share/node/bin/cctether');
+      return { on: { node, path: ['.local/bin'], prefix: 'share/node' }, dir: 'share/node/bin' };
+    },
+    '/usr/bin'(l) {
+      const node = l.node('usr/bin/node');
+      l.npmInstall('usr');
+      return { on: { node, path: ['usr/local/bin', 'usr/bin'], prefix: 'usr' }, dir: 'usr/bin' };
+    },
+    'Homebrew: not the folder that goes with the next update'(l) {
+      const node = l.node('opt/homebrew/Cellar/node/24.1.0/bin/node');
+      l.link('opt/homebrew/bin/node', '../Cellar/node/24.1.0/bin/node');
+      l.npmInstall('opt/homebrew');
+      return { on: { node, path: ['opt/homebrew/bin'], prefix: 'opt/homebrew' }, dir: 'opt/homebrew/bin' };
+    },
+    'npm doesn’t answer: the folder of the cctether on PATH'(l) {
+      const node = l.node('cellar/bin/node');
+      l.link('brew/bin/node', '../../cellar/bin/node');
+      l.npmInstall('brew');
+      return { on: { node, path: ['brew/bin'] }, dir: 'brew/bin' };
+    },
+    'another node there, new enough'(l) {
+      const node = l.node('a/bin/node');
+      l.node('b/bin/node', 'v22.0.0');
+      l.npmInstall('b');
+      return { on: { node, path: ['b/bin'], prefix: 'b' }, dir: 'b/bin', runs: false };
+    },
+  };
+  for (const [name, make] of Object.entries(cases)) {
+    const l = layout(t);
+    const { on, dir, runs = true } = make(l);
+    const { self, cmd, asked } = l.registers(on);
+    assert.deepEqual(cmd, [l.at(`${dir}/node`), l.at(`${dir}/cctether`), 'mcp'], name);
+    assert.equal(self.kind, 'installed', name);
+    assert.equal(self.binPath, l.at(`${dir}/cctether`), name);
+    if (dirname(on.node) === l.at(dir)) assert.deepEqual(asked, [], `${name}: npm isn’t asked for nothing`);
+    if (runs) {
+      const r = bare([...cmd.slice(0, -1), 'version']);
+      assert.equal(r.stdout, `${VERSION}\n`, `${name}: starts without the PATH of a shell (${r.stderr})`);
+    }
+  }
+});
+
+test('no folder has both: registered as before, by a path that lasts', (t) => {
+  const cases = {
+    'Debian: node from apt, cctether in /usr/local'(l) {
+      const node = l.node('usr/bin/node');
+      l.npmInstall('usr/local');
+      return { on: { node, path: ['usr/local/bin', 'usr/bin'], prefix: 'usr/local' }, cmd: [l.at('usr/local/bin/cctether'), 'mcp'] };
+    },
+    'npm’s folder isn’t on the PATH'(l) {
+      const node = l.node('usr/bin/node');
+      l.npmInstall('.local');
+      return { on: { node, path: ['usr/bin'], prefix: '.local' }, cmd: [l.at('.local/bin/cctether'), 'mcp'] };
+    },
+    'Homebrew’s node@22, and another node too old for cctether'(l) {
+      const node = l.node('opt/homebrew/Cellar/node@22/22.9.0/bin/node');
+      l.node('opt/homebrew/bin/node', 'v20.11.0');
+      l.npmInstall('opt/homebrew');
+      return { on: { node, path: ['opt/homebrew/bin'], prefix: 'opt/homebrew' }, cmd: [l.at('opt/homebrew/bin/cctether'), 'mcp'] };
+    },
+    'Volta after npm install -g: its launcher isn’t cctether'(l) {
+      const node = l.node('.volta/tools/image/node/24.1.0/bin/node');
+      l.script('.volta/bin/volta-shim', '#!/bin/sh\n');
+      l.link('.volta/bin/node', 'volta-shim');
+      l.link('.volta/bin/cctether', 'volta-shim');
+      return { on: { node, path: ['.volta/bin'], prefix: '.volta/tools/image/node/24.1.0' }, cmd: [node, CLI, 'mcp'] };
+    },
+    'only fnm’s folder of the shell has it'(l) {
+      const node = l.node('other/bin/node');
+      l.node('real/bin/node');
+      l.npmInstall('real');
+      l.link('run/fnm_multishells/12_34', l.at('real'));
+      return { on: { node, path: ['run/fnm_multishells/12_34/bin'] }, cmd: [node, CLI, 'mcp'] };
+    },
+  };
+  for (const [name, make] of Object.entries(cases)) {
+    const l = layout(t);
+    const { on, cmd } = make(l);
+    const r = l.registers(on);
+    assert.deepEqual(r.cmd, cmd, name);
+    assert.equal(r.self.pair ?? null, null, name);
+  }
+  // Another copy next to the node is not this one.
+  const l = layout(t);
+  const node = l.node('n/bin/node');
+  l.script('n/bin/cctether', '#!/bin/sh\n');
+  assert.equal(findPair({ cliPath: CLI, nodePath: node, env: { PATH: '' }, prefix: () => null }), null);
+});
+
+test('the registered command serves an MCP client that has no PATH but /usr/bin:/bin', async (t) => {
+  const l = layout(t);
+  const node = l.node('.nvm/versions/node/v24.1.0/bin/node');
+  l.npmInstall('.nvm/versions/node/v24.1.0');
+  const { cmd } = l.registers({ node });
+  const env = { HOME: l.root, CCTETHER_HOME: l.at('c') };
+  assert.equal(bare([...cmd.slice(0, -1), 'init', '--port', String(await freePort())], env).status, 0);
+  t.after(() => adminRequest(paths(l.at('c'), {}).socket, { cmd: 'stop' }));
+  const c = spawn(cmd[0], cmd.slice(1), { env: { PATH: '/usr/bin:/bin', ...env } });
+  let said = '';
+  c.stdout.on('data', (d) => { said += d; });
+  c.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n');
+  c.stdin.write('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_tabs","arguments":{}}}\n');
+  await until(() => /"id":2/.test(said) || c.exitCode !== null, 30_000);
+  assert.match(said, /No browser is connected/, 'the service runs, too: it was started with that node');
+  c.stdin.end();
+  await new Promise((r) => c.once('exit', r));
+});
+
+// --- replacing an entry ---------------------------------------------------------------------
+
+/** A sandbox whose cctether has a node next to it, as with nvm. */
+async function withPair(t, o) {
+  const sb = await sandbox(t, { systemd: false, ...o });
+  const dir = join(sb.root, 'node', 'bin');
+  mkdirSync(dir, { recursive: true });
+  symlinkSync(process.execPath, join(dir, 'node'));
+  symlinkSync(CLI, join(dir, 'cctether'));
+  const pair = { node: join(dir, 'node'), cctether: join(dir, 'cctether') };
+  const self = { kind: 'installed', binPath: pair.cctether, pair, cliPath: CLI, onPath: true };
+  return {
+    sb, pair, own: { CCTETHER_HOME: sb.dir },
+    set: (entry) => writeFileSync(sb.claudeJson, JSON.stringify({ theme: 'dark', mcpServers: { other: { type: 'http', url: 'https://x.example' }, ...(entry ? { cctether: entry } : {}) } })),
+    entry: () => sb.readClaude().mcpServers.cctether,
+    run: (opts = {}, answers = []) => sb.setup({ mode: 'local', claudeMd: false, ...opts }, answers, { self }),
+  };
+}
+
+test('setup registers node and cctether, and brings an entry of its own up to that without asking', async (t) => {
+  const w = await withPair(t);
+  const now = { type: 'stdio', command: w.pair.node, args: [w.pair.cctether, 'mcp'], env: w.own };
+  const first = await w.run({ yes: true });
+  assert.equal(first.code, 0, first.out);
+  assert.deepEqual(w.entry(), now);
+
+  // What 0.10.2 registered: the same cctether, here even by another path to it.
+  const other = join(w.sb.root, 'global', 'bin', 'cctether');
+  for (const [command, opts, answers] of [[w.pair.cctether, { yes: true }], [other, { yes: true }], [w.pair.cctether, {}, []]]) {
+    w.set({ type: 'stdio', command, args: ['mcp'], env: w.own });
+    const r = await w.run(opts, answers);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(w.entry(), now);
+    assert.match(r.out, /✓ Updated the “cctether” server in Claude Code: it now has the full path of Node too/);
+    assert.ok(w.sb.readClaude().mcpServers.other, 'other servers stay');
+  }
+  assert.match((await w.run({ yes: true })).out, /Already added to Claude Code/);
+});
+
+test('setup leaves every other entry alone with --yes, and asks without', async (t) => {
+  const w = await withPair(t);
+  const there = join(w.sb.root, 'global', 'bin', 'cctether');
+  const copy = join(w.sb.root, 'copy', 'bin', 'cctether.js');
+  mkdirSync(dirname(copy), { recursive: true });
+  writeFileSync(copy, '');
+  const kept = {
+    'an environment of its own': { type: 'stdio', command: there, args: ['mcp'], env: { ...w.own, HTTPS_PROXY: 'http://p' } },
+    'other settings': { type: 'stdio', command: there, args: ['mcp'], env: { CCTETHER_HOME: '/else' } },
+    'more arguments': { type: 'stdio', command: there, args: ['mcp', '--x'], env: w.own },
+    'another field': { type: 'stdio', command: there, args: ['mcp'], env: w.own, timeout: 5000 },
+    'another copy that is there': { type: 'stdio', command: process.execPath, args: [copy, 'mcp'], env: w.own },
+    npx: { type: 'stdio', command: 'npx', args: ['cctether', 'mcp'], env: w.own },
+  };
+  for (const [name, entry] of Object.entries(kept)) {
+    w.set(entry);
+    const r = await w.run({ yes: true });
+    assert.equal(r.code, 0, `${name}\n${r.out}`);
+    assert.deepEqual(w.entry(), entry, name);
+    assert.match(r.out, /Kept it: --yes doesn’t replace it/, name);
+    const no = await w.run({}, ['n']);
+    assert.match(no.prompts[0], /Replace it with/, name);
+    assert.deepEqual(w.entry(), entry, name);
+  }
+  w.set({ type: 'http', url: 'https://mcp.example/' });
+  const r = await w.run({}, ['']);
+  assert.match(r.prompts[0], /runs:\n\s+https:\/\/mcp\.example\/\n/);
+  assert.equal(w.entry().command, w.pair.node, 'Enter replaces it');
+});
+
+test('setup --yes replaces an entry whose file is gone only if setup itself made it; else it says so and fails', async (t) => {
+  const w = await withPair(t);
+  const gone = join(w.sb.root, 'v20', 'bin');
+  const made = {
+    'as before 0.11.0': [join(gone, 'cctether'), 'mcp'],
+    'with its node': [join(gone, 'node'), join(gone, 'cctether'), 'mcp'],
+    'only the node is gone': [join(gone, 'node'), w.pair.cctether, 'mcp'],
+    'from a source folder': [process.execPath, join(gone, 'cctether.js'), 'mcp'],
+  };
+  for (const [name, [command, ...args]] of Object.entries(made)) {
+    w.set({ type: 'stdio', command, args, env: w.own });
+    const r = await w.run({ yes: true });
+    assert.equal(r.code, 0, `${name}\n${r.out}`);
+    assert.equal(w.entry().command, w.pair.node, name);
+    assert.match(r.out, new RegExp(`Replaced the “cctether” server in Claude Code: ${gone}/\\S+ doesn’t exist any more`), name);
+  }
+
+  const mine = { type: 'stdio', command: join(gone, 'my-wrapper'), args: ['mcp'], env: w.own };
+  w.set(mine);
+  const r = await w.run({ yes: true });
+  assert.equal(r.code, 1, 'not "ready": Claude Code can’t start it');
+  assert.deepEqual(w.entry(), mine);
+  assert.match(r.out, /✗ Claude Code has a different “cctether” server, and that one can’t start: \S+my-wrapper doesn’t exist/);
+  assert.match(r.out, /Something above needs fixing/);
+
+  const asked = await w.run({}, ['']);
+  assert.match(asked.out, /! Claude Code can’t start the “cctether” it has now/);
+  assert.equal(w.entry().command, w.pair.node);
+});
+
+test('a folder that can’t be looked into isn’t taken for a missing file', { skip: process.getuid?.() === 0 && 'root can look everywhere' }, async (t) => {
+  const w = await withPair(t);
+  const shut = join(w.sb.root, 'shut');
+  mkdirSync(shut);
+  const entry = { type: 'stdio', command: join(shut, 'cctether'), args: ['mcp'], env: w.own };
+  w.set(entry);
+  chmodSync(shut, 0);
+  const r = await w.run({ yes: true }).finally(() => chmodSync(shut, 0o700));
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(w.entry(), entry);
+});
+
+test('an entry is never lost: whatever step of replacing it fails, it is back afterwards, or in a file', async (t) => {
+  const failing = new Map(); // a step of `claude mcp` → how often it still fails
+  const w = await withPair(t, {
+    claudeFails: ([step]) => {
+      const n = failing.get(step) ?? 0;
+      if (n) failing.set(step, n - 1);
+      return n > 0;
+    },
+  });
+  const old = { type: 'stdio', command: 'npx', args: ['cctether', 'mcp'], env: { TOKEN: 'secret-value', ...w.own }, timeout: 5000 };
+  const cases = [
+    { fails: { remove: 9 }, same: true },
+    { fails: { add: 9 }, same: true },
+    { fails: { remove: 9, add: 9, 'add-json': 9 }, same: true },
+    { fails: { add: 9, 'add-json': 2 }, same: true },
+    { fails: { add: 9, 'add-json': 9 }, same: false },
+  ];
+  for (const { fails, same } of cases) {
+    const name = JSON.stringify(fails);
+    w.set(old);
+    failing.clear();
+    for (const [k, n] of Object.entries(fails)) failing.set(k, n);
+    const r = await w.run({}, ['y']);
+    assert.equal(r.code, 1, `${name}\n${r.out}`);
+    assert.doesNotMatch(r.out, /secret-value/, 'what is in its environment isn’t shown');
+    assert.match(r.out, /✗ Claude Code didn’t take the new “cctether” server/, name);
+    const saved = join(w.sb.dir, 'claude-code-entry.json');
+    if (same) {
+      assert.deepEqual(w.entry(), old, name);
+      assert.match(r.out, /It still has the one from before:\n\s+npx cctether mcp/, name);
+      assert.ok(!existsSync(saved));
+    } else {
+      assert.equal(w.entry(), undefined);
+      assert.deepEqual(JSON.parse(readFileSync(saved, 'utf8')), old);
+      assert.equal(statSync(saved).mode & 0o777, 0o600);
+      assert.ok(r.out.includes(`claude mcp add-json -s user cctether "$(cat ${saved})"`), r.out);
+    }
+  }
+  assert.equal(process.listenerCount('SIGINT'), 0);
+
+  // The same when setup replaces its own entry without asking.
+  failing.clear();
+  failing.set('add', 9);
+  const mine = { type: 'stdio', command: w.pair.cctether, args: ['mcp'], env: w.own };
+  w.set(mine);
+  const r = await w.run({ yes: true });
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(w.entry(), mine);
+});
+
+// --- check: does the unit, does Claude Code start this copy? --------------------------------
+
+/** Another copy of the package (its version only). */
+function copyOf(root, name, version) {
+  const bin = join(root, name, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(root, name, 'package.json'), JSON.stringify({ name: 'cctether', version }));
+  writeFileSync(join(bin, 'cctether.js'), '');
+  return join(bin, 'cctether.js');
+}
+
+test('check: a service unit that starts another copy, or nothing, gets the advice that helps', async (t) => {
+  const sb = await sandbox(t, { claude: false, linger: true });
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  assert.doesNotMatch((await sb.check()).out, /[!✗]/, 'nothing to say about a good one');
+
+  const unit = (cliPath, nodePath = process.execPath) => renderUnit({ nodePath, cliPath, configDir: sb.dir, socketPath: sb.P.socket });
+  const old = copyOf(sb.root, 'v22', '0.10.1');
+  // The service runs the old copy (the version it says is newer than what `check` is told to be).
+  writeFileSync(sb.unitPath, unit(old));
+  const other = await sb.check({ version: '99.0.0' });
+  assert.equal(other.code, 0);
+  assert.ok(other.out.includes(`! The background service starts another copy of cctether: ${old} (version 0.10.1). This one is version 99.0.0.`), other.out);
+  assert.match(other.out, /To put it right, run: cctether setup$/m);
+  assert.doesNotMatch(other.out, /Restart it to update/);
+
+  // This copy, only not restarted since the update: a restart is right.
+  writeFileSync(sb.unitPath, unit(CLI));
+  assert.match((await sb.check({ version: '99.0.0' })).out, /Restart it to update: systemctl --user restart cctether/);
+
+  // The Node it names is gone. While the service still runs, and when it doesn't.
+  writeFileSync(sb.unitPath, unit(CLI, '/gone/v22/bin/node'));
+  const gone = await sb.check({ version: '99.0.0' });
+  assert.equal(gone.code, 1);
+  assert.match(gone.out, /✗ The background service starts a file that doesn’t exist any more: \/gone\/v22\/bin\/node/);
+  await adminRequest(sb.P.socket, { cmd: 'stop' });
+  await new Promise((r) => setTimeout(r, 400));
+  const down = await sb.check();
+  assert.equal(down.code, 3);
+  assert.match(down.out, /isn’t running\.\n[\s\S]*\/gone\/v22\/bin\/node[\s\S]*run: cctether setup/);
+  assert.doesNotMatch(down.out, /systemctl/, 'starting it can’t work');
+
+  // A unit the user wrote: reported, with what to change. And never changed by setup --yes.
+  const mine = `[Service]\nEnvironment="CCTETHER_HOME=${sb.dir}"\nExecStart=${old} daemon\n`;
+  writeFileSync(sb.unitPath, mine);
+  const yours = await sb.check();
+  assert.ok(yours.out.includes(`You wrote ${sb.unitPath} yourself, so cctether doesn’t change it.`), yours.out);
+  assert.doesNotMatch(yours.out, /cctether setup/);
+  await sb.setup({ yes: true, mode: 'ssh' });
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), mine);
+
+  // The unit of other settings is none of its business.
+  writeFileSync(sb.unitPath, unit('/gone/cctether.js').replaceAll(sb.dir, '/other/settings'));
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
+});
+
+test('check: Claude Code starting another copy, or nothing', async (t) => {
+  const sb = await sandbox(t, { systemd: false });
+  assert.equal((await sb.setup({ yes: true, mode: 'local' })).code, 0);
+  const set = (command, args, env = { CCTETHER_HOME: sb.dir }) => writeFileSync(sb.claudeJson, JSON.stringify({ mcpServers: { cctether: { type: 'stdio', command, args, env } } }));
+  const old = copyOf(sb.root, 'v22', '0.10.1');
+
+  set(process.execPath, [old, 'mcp']);
+  const other = await sb.check({ version: '99.0.0' });
+  assert.equal(other.code, 0);
+  assert.ok(other.out.includes(`! Claude Code starts another copy of cctether: ${old} (version 0.10.1). This one is version 99.0.0. To put it right, run: cctether setup`), other.out);
+  assert.doesNotMatch(other.out, /cctether stop/, 'the next service would be started from the same old copy');
+  assert.match((await sb.check({ version: '99.0.0', env: { ...sb.env, VOLTA_HOME: dirname(dirname(process.execPath)) } })).out, /run: npx cctether@latest setup/);
+
+  set('/gone/v22/bin/cctether', ['mcp']);
+  const gone = await sb.check();
+  assert.equal(gone.code, 1);
+  assert.match(gone.out, /✗ Claude Code can’t start cctether: \/gone\/v22\/bin\/cctether doesn’t exist any more\. To put it right, run: cctether setup/);
+
+  for (const [command, args, env] of [
+    [join(sb.root, 'global', 'bin', 'cctether'), ['mcp']], ['npx', ['cctether', 'mcp']], ['/gone/cctether', ['mcp'], { CCTETHER_HOME: '/other' }], ['/gone/cctether', ['mcp'], {}],
+  ]) {
+    set(command, args, env);
+    assert.doesNotMatch((await sb.check()).out, /Claude Code/, `${command}: this copy, can’t tell, or for other settings`);
+  }
+  assert.match((await sb.check({ version: '99.0.0' })).out, /Restart it to update: cctether stop/);
+});
+
+test('setup says that a background service stays when the answer is no', async (t) => {
+  const sb = await sandbox(t, { claude: false, linger: true });
+  assert.match((await sb.setup({ yes: true, mode: 'local' })).out, /✓ No background service\./);
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  const unit = readFileSync(sb.unitPath, 'utf8');
+  for (const r of [await sb.setup({ mode: 'ssh' }, ['n']), await sb.setup({ yes: true, mode: 'ssh', service: false })]) {
+    assert.doesNotMatch(r.out, /✓ No background service/);
+    assert.ok(r.out.includes(`The one you already have stays as it is: ${sb.unitPath}`), r.out);
+    assert.match(r.out, /systemctl --user disable --now cctether\n\s+rm \S+cctether\.service/);
+    assert.equal(readFileSync(sb.unitPath, 'utf8'), unit);
+  }
+});
+
+// --- the pieces -----------------------------------------------------------------------------
+
+test('the command of a service unit is read as systemd reads it', () => {
+  const odd = { nodePath: '/opt/node 22/bin/no"de', cliPath: '/h/100%/$x/a\\b/cctether.js', configDir: '/h/c', socketPath: '/h/c/s' };
+  assert.deepEqual(unitCommand(renderUnit(odd)), [odd.nodePath, odd.cliPath, 'daemon', '--takeover']);
+  const of = (line, env = {}) => unitCommand(`[Service]\n${line}\nRestart=always\n`, env);
+  assert.deepEqual(of('ExecStart=%h/.local/bin/cctether daemon --takeover'), [join(homedir(), '.local/bin/cctether'), 'daemon', '--takeover']);
+  assert.deepEqual(of('ExecStart=-/usr/bin/env cctether daemon'), ['/usr/bin/env', 'cctether', 'daemon']);
+  assert.deepEqual(of("ExecStart = '/a b/cctether' daemon"), ['/a b/cctether', 'daemon']);
+  assert.deepEqual(of('ExecStart=/a/node \\\n  /a/cctether daemon'), ['/a/node', '/a/cctether', 'daemon']);
+  assert.deepEqual(of('ExecStart=/first\nExecStart=\nExecStart=/last daemon'), ['/last', 'daemon']);
+  assert.deepEqual(of('ExecStart=${NODE} /a/%i/cctether "/a\\x20b"'), [null, null, null], 'what can’t be told isn’t guessed');
+  assert.deepEqual(of('ExecStartPre=/bin/true'), []);
+});
+
+test('checkCommand, setupsOwn and setupCommand: when in doubt, nothing is said and nothing is replaced', (t) => {
+  const l = layout(t);
+  const me = { cliPath: CLI, version: VERSION };
+  assert.equal(checkCommand([process.execPath, CLI, 'daemon'], me), null);
+  assert.equal(checkCommand([], me), null);
+  assert.equal(checkCommand([null, null], me), null);
+  assert.equal(checkCommand(['cctether', 'mcp'], me), null);
+  const wrapper = l.script('bin/cctether', '#!/bin/sh\n');
+  assert.equal(checkCommand([wrapper, 'mcp'], me), null, 'a program of that name that isn’t the package');
+  assert.deepEqual(checkCommand([l.link('dangling/cctether', 'nowhere'), 'mcp'], me), { gone: l.at('dangling/cctether') });
+  const same = copyOf(l.root, 'same', VERSION);
+  assert.deepEqual(checkCommand([same, 'mcp'], me), { other: same, version: VERSION });
+  const npx = copyOf(l.root, '_npx/1/node_modules/cctether', VERSION);
+  assert.equal(checkCommand([same, 'mcp'], { cliPath: npx, version: VERSION }), null, 'npx cctether check: the installed one is as good');
+  assert.deepEqual(checkCommand([copyOf(l.root, 'old', '0.1.0'), 'mcp'], { cliPath: npx, version: VERSION }).version, '0.1.0');
+
+  const e = (command, args, env = {}, more = {}) => setupsOwn({ type: 'stdio', command, args, env, ...more }, {});
+  assert.deepEqual(e('/a/cctether', ['mcp']), { node: undefined, cctether: '/a/cctether' });
+  assert.deepEqual(e('/a/node', ['/b/cctether.js', 'mcp']), { node: '/a/node', cctether: '/b/cctether.js' });
+  for (const no of [
+    e('cctether', ['mcp']), e('/a/cctether', []), e('/a/cctether', ['daemon']), e('/a/bun', ['/a/cctether', 'mcp']), e('/a/node', ['--inspect', '/a/cctether', 'mcp']),
+    e('/a/node', ['/a/node', '/a/cctether', 'mcp']), e('/a/node', ['mcp']), e('/a/cctether', ['mcp'], { A: '1' }), e('/a/cctether', ['mcp'], {}, { timeout: 1 }), e('/a/cctether', ['mcp'], {}, { type: 'sse' }),
+    e(undefined, ['mcp']), e('/a/cctether', 'mcp'),
+  ]) assert.equal(no, null);
+
+  assert.equal(setupCommand(CLI, {}, '/usr/bin/node'), 'cctether setup');
+  assert.equal(setupCommand(npx, {}, '/usr/bin/node'), 'npx cctether@latest setup');
+  assert.equal(setupCommand('/home/u/.volta/tools/image/packages/cctether/lib/node_modules/cctether/bin/cctether.js', {}, '/usr/bin/node'), 'npx cctether@latest setup');
+  assert.equal(setupCommand(CLI, { VOLTA_HOME: '/v' }, '/v/tools/image/node/24.0.0/bin/node'), 'npx cctether@latest setup');
+  assert.equal(setupCommand(CLI, { VOLTA_HOME: '/v' }, '/vv/bin/node'), 'cctether setup');
+  assert.ok(UNIT_HEADER.startsWith('#'));
+});

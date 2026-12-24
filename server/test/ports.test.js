@@ -1,0 +1,132 @@
+// A port that is taken, and an address in the connection code with another port (SPEC §8.1, §8.2).
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { sandbox, freePort } from './sandbox.js';
+import { sleep, EXT_ID } from './helpers.js';
+import { Gateway } from '../src/gateway.js';
+import { WS_PATH, loadConfig } from '../src/config.js';
+import { adminRequest } from '../src/control.js';
+import { freePortAfter, isListening } from '../src/system.js';
+
+/** Another program on a port. */
+async function hold(t, port) {
+  const s = createServer((c) => c.destroy());
+  await new Promise((r, no) => { s.once('error', no); s.listen(port, '127.0.0.1', r); });
+  const release = () => new Promise((r) => s.close(r));
+  t.after(release);
+  return release;
+}
+
+const TAKEN = (port) => new RegExp(`✗ Port ${port} on this computer is already used by another program, or by a cctether with other settings \\([^)]*\\)\\. Choose another port:\\n\\s+cctether setup --port (\\d+)`);
+
+test('setup stops at a taken port before it changes or asks anything, and names a free one', async (t) => {
+  const sb = await sandbox(t);
+  await hold(t, sb.port);
+  const r = await sb.setup({}, []);
+  assert.equal(r.code, 1);
+  const free = Number(TAKEN(sb.port).exec(r.out)?.[1]);
+  assert.ok(free > 0 && free !== sb.port, r.out);
+  assert.equal(await isListening(free), false);
+  assert.ok(!existsSync(join(sb.dir, 'config.json')), 'no settings were made');
+  assert.ok(!existsSync(sb.unitPath));
+  assert.deepEqual(r.prompts, []);
+
+  const zh = await sb.setup({ yes: true, lang: 'zh', mode: 'ssh' });
+  assert.match(zh.out, new RegExp(`这台电脑的 ${sb.port} 端口已经被别的程序占着.*\\n\\s+cctether setup --port \\d+`));
+
+  // Following it works.
+  const again = await sb.setup({ yes: true, mode: 'ssh', port: free });
+  assert.equal(again.code, 0, again.out);
+  // Back to the taken one: the service that runs isn't stopped for it.
+  const no = await sb.setup({ yes: true, mode: 'ssh' });
+  assert.equal(no.code, 1);
+  assert.match(no.out, TAKEN(sb.port));
+  assert.equal(loadConfig(sb.dir).port, free);
+  assert.equal((await adminRequest(sb.P.socket, { cmd: 'status' }))?.port, free);
+});
+
+test('check names a taken port, and says what is true when the service is only stopped', async (t) => {
+  const sb = await sandbox(t, { systemd: false });
+  assert.equal((await sb.setup({ yes: true, mode: 'local' })).code, 0);
+  await adminRequest(sb.P.socket, { cmd: 'stop' });
+  await sleep(300);
+  const stopped = await sb.check();
+  assert.equal(stopped.code, 3);
+  assert.match(stopped.out, /isn’t running\..*To start it now: cctether daemon/);
+  assert.doesNotMatch(stopped.out, /already used/);
+
+  const release = await hold(t, sb.port);
+  const taken = await sb.check();
+  assert.equal(taken.code, 3);
+  assert.match(taken.out, TAKEN(sb.port));
+  assert.doesNotMatch(taken.out, /To start it now/, 'it can’t start');
+  await release();
+});
+
+test('setup says so when the port turns out to be taken only at the start', async (t) => {
+  // systemd calls the service active, but it doesn't answer: it may be what has the port, and a
+  // restart would help, so setup goes on. Here it isn't.
+  const sb = await sandbox(t, { claude: false });
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh' })).code, 0);
+  await adminRequest(sb.P.socket, { cmd: 'stop' });
+  await sleep(300);
+  await hold(t, sb.port);
+  assert.ok(sb.active);
+  const r = await sb.setup({ yes: true, mode: 'ssh', service: false });
+  assert.equal(r.code, 1);
+  assert.match(r.out, TAKEN(sb.port));
+  assert.doesNotMatch(r.out, /To see why, run/);
+});
+
+test('an address with a port of its own: the SSH line has it, and check says when it fits', async (t) => {
+  const sb = await sandbox(t, { systemd: false, claude: false });
+  const url = 'ws://127.0.0.1:28999/cctether';
+  const ssh = await sb.setup({ yes: true, mode: 'ssh', url });
+  assert.equal(ssh.code, 0, ssh.out);
+  assert.match(ssh.out, new RegExp(`LocalForward 28999 127\\.0\\.0\\.1:${sb.port}\\n[^\\n]*ssh -L 28999:127\\.0\\.0\\.1:${sb.port} `));
+  const c = await sb.check();
+  assert.equal(c.code, 0);
+  assert.ok(c.out.includes(`! The connection code has the address ${url}, but the service uses port ${sb.port}.`), c.out);
+  const cmd = `cctether setup --mode local --url ws://127.0.0.1:${sb.port}/cctether`;
+  assert.ok(c.out.includes(cmd), c.out);
+
+  // Chrome on this computer, with that address still saved: setup says so, too.
+  const local = await sb.setup({ yes: true, mode: 'local' });
+  assert.ok(local.out.includes(cmd), local.out);
+  await sb.setup({ yes: true, mode: 'local', url: `ws://127.0.0.1:${sb.port}/cctether` });
+  assert.equal(loadConfig(sb.dir).publicUrl, `ws://127.0.0.1:${sb.port}/cctether`);
+  assert.doesNotMatch((await sb.check()).out, /The connection code has/);
+  // Without a saved address the two are the same port.
+  writeFileSync(sb.P.config, readFileSync(sb.P.config, 'utf8').replace(/"publicUrl": "[^"]*"/, '"publicUrl": null'));
+  const plain = await sb.setup({ yes: true, mode: 'ssh' });
+  assert.match(plain.out, new RegExp(`LocalForward ${sb.port} 127\\.0\\.0\\.1:${sb.port}`));
+});
+
+test('the service leaves nothing behind at each try for a taken port', async (t) => {
+  const port = await freePort();
+  const release = await hold(t, port);
+  const gw = new Gateway({ key: Buffer.alloc(32, 7), extensionIds: [EXT_ID], path: WS_PATH, version: '0', log: () => {}, trustProxy: false });
+  t.after(() => gw.close());
+  const warnings = [];
+  const onWarning = (w) => warnings.push(w.message);
+  process.on('warning', onWarning);
+  t.after(() => process.off('warning', onWarning));
+  for (let i = 0; i < 15; i++) await assert.rejects(gw.listen(port), { code: 'EADDRINUSE' });
+  await release();
+  assert.equal(await gw.listen(port), port);
+  await sleep(20);
+  assert.deepEqual(warnings, [], 'no “possible memory leak”');
+});
+
+test('freePortAfter skips what is taken and stays in range', async (t) => {
+  const port = await freePort();
+  const next = await freePortAfter(port);
+  await hold(t, next);
+  assert.notEqual(await freePortAfter(port), next);
+  const high = await freePortAfter(65535);
+  assert.ok(high > 1024 && high < 65535);
+});
