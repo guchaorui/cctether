@@ -13,6 +13,9 @@ dist/
 coverage/
 test-results/
 
+# What scripts/e2e.sh leaves behind
+test-logs/
+
 # Logs and OS files
 *.log
 .DS_Store

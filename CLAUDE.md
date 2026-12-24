@@ -26,14 +26,16 @@ extension/          浏览器插件：MV3，零依赖，不打包，用户能直
   shared/           contract.js（后台和界面之间的约定）、pairing.js（连接码）、i18n、ui.css
   icons/            图标；源文件和生成脚本是 scripts/icons.mjs
 server/             npm 包 cctether：bin/cctether.js 命令行；src/ 里 gateway（插件入口）、control（控制入口）、
-                    mcp、shim（cctether mcp）、listwatch（服务换版本后通知客户端工具清单变了）、daemon、protocol、config、tools（工具定义，唯一来源）、evalfile（evaluate 读脚本文件）、uploads（upload_file 读上传目录）、logins（结果里网址的账号密码换掉）、
+                    mcp、shim（cctether mcp）、listwatch（服务换版本后通知客户端工具清单变了）、daemon、protocol、config、tools（工具定义，唯一来源）、evalfile（evaluate 读脚本文件）、uploads（upload_file 读上传目录）、retry（没等到结果时该不该说「再试一次」）、logins（结果里网址的账号密码换掉）、
                     setup（安装向导）、check（自检）、system（探测 npm/systemd/claude）、text（setup 和 check 的中英文案）
-test/e2e/           端到端测试：无界面 Chrome for Testing + 插件 + 服务；lib/ 是自写的 CDP 客户端和 Chrome 启动器
+test/e2e/           端到端测试：无界面 Chrome for Testing + 插件 + 服务；lib/ 是自写的 CDP 客户端和 Chrome 启动器。按主题分文件：
+                    mouse（点击）、pictures（截图和视口）、keyboard（打字、清空、终端）、loading（打开网页、等待）、reading（读页面）、
+                    sessions（多个会话、暂停、标签页范围）、ui（弹窗和设置页）、tools（其余工具）、fullstack、security、harness
 docs/               SPEC（施工图）、HANDOFF（交接）、install-mac.zh-CN.md（Mac 安装步骤）、
                     connect.md / connect.zh-CN.md（各种连法）、setup-with-claude.md / .zh-CN.md（让 Claude 帮别人装的提示词）、
                     PROTOCOL.md（协议说明，英文）
 deploy/             通用部署示例（Caddy、systemd），不放主人的真实配置
-scripts/            icons.mjs（生成图标）、screenshots.mjs（界面批量截图，输出到 screenshots/，不进仓库）、
+scripts/            e2e.sh（跑端到端测试）、icons.mjs（生成图标）、screenshots.mjs（界面批量截图，输出到 screenshots/，不进仓库）、
                     pack-extension.mjs（打插件 zip 到 dist/，可复现；--flat 打商店用的）、store-images.mjs（商店宣传图）
 store/              Chrome 应用商店要填的内容（listing.md 中英）和宣传图（images/）
 .github/workflows/  ci.yml（每次 push 跑测试和打包）、release.yml（推 v* 标签：跑测试、发 npm、建 Release 草稿）
@@ -42,10 +44,20 @@ README.md / README.zh-CN.md / SECURITY.md / PRIVACY.md   给用户看的说明�
 
 ## 命令
 
-- 服务端单元测试：`cd server && npm test`（约 15 秒）
-- 端到端测试：`node --test test/e2e/*.test.mjs`（约 75 秒，用 `~/.cache/ms-playwright` 里的 Chrome for Testing，或设 `CHROME_PATH`）
-  - 有界面跑（多测 1 项弹框）：先 `Xvfb :97 -screen 0 1280x900x24 -nolisten tcp &`，再 `CCTETHER_HEADED=1 DISPLAY=:97 node --test test/e2e/tools.test.mjs`
-- 界面截图：`node scripts/screenshots.mjs [过滤词]`（全量约 2.5 分钟），看 `screenshots/sheet-*.png`
+- 服务端单元测试：`cd server && npm test`（约 40 秒）
+- **浏览器测试默认放到主人的 Mac 上跑**（主人 2026-12-25 定的）：前面加 `mac-test`，用 `scripts/e2e.sh` 起（每个文件一个进程、一起跑，各打一行结果）。
+  - 全套（约 3 分钟；在开发机上一个一个跑要 25 分钟以上）：`mac-test --mac --artifacts test-logs --timeout 900 bash scripts/e2e.sh`
+  - 只跑几个文件：`mac-test --artifacts test-logs bash scripts/e2e.sh mouse pictures`；只跑名字对得上的几条：`… bash scripts/e2e.sh 'mouse::another row'`
+  - 每个文件的完整输出在 `test-logs/<文件名>.log`（不进仓库）。没过的先看这里；同一时间只跑一个，后跑的会盖掉前一次的。
+  - 跑的是命令发出那一刻工作区里的代码。退出码 69 = Mac 没连着，75 = 连接断了、结果不算，重跑；1 = 有没过的。
+  - Mac 正忙时会排队，所以放后台跑，不干等。全套用 `--mac`：Mac 没连着就报错，不会悄悄落到开发机上跑 25 分钟。
+- **必须留在开发机（Linux）上跑的**，直接 `scripts/e2e.sh …` 或 `node --test …`，不加 `mac-test`：
+  - 有界面的：Mac 上不弹窗口。先 `Xvfb :97 -screen 0 1280x900x24 -nolisten tcp &`，再 `CCTETHER_HEADED=1 DISPLAY=:97 scripts/e2e.sh tools`（tools 里多测 1 项弹框，其余文件也能这样跑）。
+  - 指定 Chrome 或 Node 版本的（比如和 GitHub 上一样的 Chrome 稳定版、Node 22）：`CHROME_PATH=… scripts/e2e.sh`。
+  - 要用工作区以外的文件的（`/tmp` 里的试验脚本、旧版本的副本、新旧版本混着测）：`mac-test` 只带工作区里的文件过去。
+  - 可能吃光内存的试验：不拿主人的 Mac 冒险，在开发机上用 `systemd-run --user --scope -q -p MemoryMax=2G -p MemorySwapMax=0` 包起来跑。
+  - 服务端单元测试不是浏览器测试，也留在开发机上：有几项测的是 Linux 的 systemd 和沙盒。
+- 界面截图：`mac-test --mac --artifacts screenshots --timeout 540 node scripts/screenshots.mjs [过滤词]`，看 `screenshots/sheet-*.png`。一定在 Mac 上出图：开发机没有苹方字体，图不能当准。
 - 重新生成图标：`node scripts/icons.mjs`
 - 打插件 zip：`node scripts/pack-extension.mjs`（`--check` 只核对两边版本号一致）
 - 本机试 setup：一定要带临时配置目录和别的端口，并加 `--no-service`，不然会碰到主人在用的服务：

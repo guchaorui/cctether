@@ -698,10 +698,14 @@ test('what keeps the size of the page for a picture is taken away again, whateve
   const page = await pageOf(tab);
   const left = () => page.evaluate('document.adoptedStyleSheets.length');
   // Chrome refuses to end the override of the size.
-  await sw.evaluate(`(() => { const real = chrome.debugger.sendCommand; chrome.debugger.sendCommand = (t, m, p) => {
-    if (m !== 'Emulation.clearDeviceMetricsOverride') return real.call(chrome.debugger, t, m, p);
-    chrome.debugger.sendCommand = real; return real.call(chrome.debugger, t, m, p).then(() => { throw new Error('{"code":-32000,"message":"No"}'); }); }; return true; })()`);
-  await ok('screenshot', { tab, full_page: true });
+  await sw.evaluate(`(() => { const real = chrome.debugger.sendCommand; self.sendAgain = () => { chrome.debugger.sendCommand = real; };
+    chrome.debugger.sendCommand = (t, m, p) => (m !== 'Emulation.clearDeviceMetricsOverride' ? real.call(chrome.debugger, t, m, p)
+      : real.call(chrome.debugger, t, m, p).then(() => { throw new Error('{"code":-32000,"message":"No"}'); })); return true; })()`);
+  try {
+    await ok('screenshot', { tab, full_page: true });
+  } finally {
+    await sw.evaluate('self.sendAgain(), true'); // (such an override isn't always needed)
+  }
   assert.equal(await left(), 0);
   // The time is over right after it was put there.
   await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const now = Date.now; s.lib = async function (name, ...a) {
