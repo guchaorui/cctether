@@ -172,7 +172,7 @@ PAGES['/go'] = page('Go', `<div id="where" role="combobox" tabindex="0" aria-has
   <div id="places" role="listbox"><div role="option">Here</div><div role="option" onclick="location.href = '/never'">There</div></div>`);
 
 // A link, and what lies at the same place in the page that it goes to.
-PAGES['/twice'] = page('Twice', '<a id="next" href="/there">Next page</a>', 'body { margin: 0 } a { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
+PAGES['/twice'] = page('Twice', '<a id="next" href="/there">Next page</a><p style="position:absolute;top:300px"><a id="nothing" href="/nothing">Nothing</a></p>', 'body { margin: 0 } #next { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
 PAGES['/there'] = page('There', '<button id="del">Delete</button><a id="here" href="#del">Here</a><script>window.pressed = 0; addEventListener("mousedown", () => pressed++);</script>', 'body { margin: 0 } button { position: absolute; left: 100px; top: 100px; width: 200px; height: 60px }');
 
 before(async () => {
@@ -185,6 +185,7 @@ before(async () => {
       return;
     }
     if (pathname === '/never') return;
+    if (pathname === '/nothing') { res.writeHead(204).end(); return; }
     // A frame from another site: the page is opened as 127.0.0.1.
     if (pathname.startsWith('/frame')) {
       res.end(page('Frame', `<iframe id="f" title="Map" style="width:600px;height:200px;border:0" src="http://localhost:${server.address().port}/inner"></iframe>${pathname === '/frame-long' ? LONG : ''}
@@ -738,6 +739,10 @@ test('a double or triple click on a link does not go on in the page that the lin
     assert.match(await ok('click', { selector: '#here', click_count: n }), n === 2 ? /^Double-clicked link "Here"/ : /^Triple-clicked link "Here"/);
     assert.equal(await inPage('pressed'), n);
   }
+  // Nor when no page comes of it. Then the answer doesn't say that one has.
+  await open('/twice');
+  assert.match(await ok('click', { selector: '#nothing', click_count: 2 }), /^Began to double-click link "Nothing" at .*\. The page was on its way to another address before all 2 clicks were made, and the rest was not sent\.(?!.*navigated to)/);
+  assert.equal(await inPage('document.title'), 'Twice');
 });
 
 test('something else on top still gets the click, and the result says so', async () => {
