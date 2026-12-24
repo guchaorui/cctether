@@ -651,7 +651,7 @@ async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, manage
     const wrong = unitTrouble(t, sys.readUnit(P.dir, env), { env, cliPath: self.cliPath, version, how: setupHow });
     if (wrong) out.line(wrong.text);
     else if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how: 'systemctl --user restart cctether' }));
-    if (st.port !== cfg.port) out.line(t('check.service.port', { running: st.port, port: cfg.port, how: 'systemctl --user restart cctether' }));
+    if (st.port !== cfg.port) out.line(t('check.service.port', { running: st.port, port: cfg.port, how: restartHow(wrong, setupHow) }));
     return true;
   } else if (restarting) {
     await adminRequest(P.socket, { cmd: 'stop' });
@@ -729,6 +729,9 @@ function unitTrouble(t, unit, { env, cliPath, version, how }) {
   return { text, gone: !!r.gone, ours: unit.ours };
 }
 
+/** What restarts the service that systemd runs, given unitTrouble(): setup, if it is what puts the unit right. */
+const restartHow = (trouble, how) => (trouble?.ours ? how : 'systemctl --user restart cctether');
+
 /** The same for what Claude Code starts, if that is for these settings. */
 function claudeTrouble(t, { dir, env, cliPath, version, how }) {
   const reg = sys.claudeRegistration(env);
@@ -792,14 +795,14 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   }
   out.line(t('check.service.up', { version: st.version, pid: st.pid }));
   const bySystemd = unit && sys.serviceActive(runFn);
-  const restart = bySystemd ? 'systemctl --user restart cctether' : 'cctether stop';
   // Whoever starts the service has another copy: restarting it would only bring back the same one.
   const wrong = bySystemd ? badUnit : badEntry;
+  const restart = bySystemd ? restartHow(badUnit, how) : badEntry ? how : 'cctether stop';
   if (st.version !== version && !wrong) out.line(t('check.service.old', { running: st.version, version, how: restart }));
+  if (badUnit) out.line(badUnit.text); // before the restart: a unit whose file is gone wouldn't start again
   if (st.port !== cfg.port) {
-    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }) : t('check.service.port', { running: st.port, port: cfg.port, how: wrong ? how : restart }));
+    out.line(await portTaken(P, cfg.port) ? await portTakenText(t, { P, cfg, port: cfg.port, env, runFn, how }) : t('check.service.port', { running: st.port, port: cfg.port, how: restart }));
   }
-  if (badUnit) out.line(badUnit.text);
   if (badEntry) out.line(badEntry.text);
   const publicUrl = cfg.publicUrl && !isLocalUrl(cfg.publicUrl) ? cfg.publicUrl : null;
   const r = await checkUrls({ t, out, cfg, publicUrl });

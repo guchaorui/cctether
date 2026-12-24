@@ -524,6 +524,26 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   await sb.setup({ yes: true, mode: 'ssh' });
   assert.equal(readFileSync(sb.unitPath, 'utf8'), mine);
 
+  // Another port in the settings, too: setup wouldn't restart a service of yours, that command does.
+  // A restart before the path is right would only end the service, so that comes first.
+  const settings = readFileSync(sb.P.config, 'utf8');
+  const moved = () => writeFileSync(sb.P.config, JSON.stringify({ ...JSON.parse(settings), port: nextPort }));
+  const nextPort = await freePort();
+  for (const [name, starts, more] of [['another copy', old, {}], ['nothing', '/gone/cctether', {}], ['nothing, after setup', '/gone/cctether', { setup: true }]]) {
+    writeFileSync(sb.unitPath, mine.replace(old, starts));
+    moved();
+    const { out } = more.setup ? await sb.setup({ yes: true, mode: 'ssh', port: nextPort, service: false }) : await sb.check();
+    assert.match(out, new RegExp(`You wrote [\\s\\S]*systemctl --user restart cctether\\n[\\s\\S]*uses port ${sb.port}, but the settings say ${nextPort}\\. Restart it: systemctl --user restart cctether$`, 'm'), name);
+    assert.doesNotMatch(out, /: cctether setup$/m, name);
+  }
+  // With a unit of setup's own it is setup again, which does both.
+  writeFileSync(sb.unitPath, unit('/gone/cctether.js'));
+  for (const r of [await sb.check(), await sb.setup({ yes: true, mode: 'ssh', port: nextPort, service: false })]) {
+    assert.match(r.out, /The running service uses port \d+, but [^\n]*Restart it: cctether setup$/m);
+    assert.doesNotMatch(r.out, /systemctl --user restart/);
+  }
+  writeFileSync(sb.P.config, settings);
+
   // What `systemctl --user edit` adds counts, as for systemd: here it mends the unit, here it breaks it.
   const edited = join(`${sb.unitPath}.d`, 'override.conf');
   mkdirSync(dirname(edited));
