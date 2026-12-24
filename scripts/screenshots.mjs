@@ -93,6 +93,7 @@ const POPUP = {
   'connected-shared': { status: connected, activity: ACTIVITY, tabInfo: { ok: true, shared: true, restricted: false } },
   'connected-restricted': { status: { ...connected, attachedTabs: 0 }, activity: ACTIVITY.slice(0, 3), tab: 'restricted', tabInfo: { ok: true, shared: false, restricted: true } },
   'connected-file': { status: { ...connected, attachedTabs: 0 }, activity: ACTIVITY.slice(0, 3), tab: 'file', tabInfo: { ok: true, shared: false, restricted: true } },
+  'connected-zoom110': { status: connected, activity: ACTIVITY, zoom: 1.1 },
   'connected-zoom125': { status: connected, activity: ACTIVITY, zoom: 1.25 },
   'connected-empty': { status: { ...connected, sharedTabs: 0, attachedTabs: 0 }, activity: [] },
   'paused-user': { status: connected, settings: { paused: true, pausedReason: 'user' }, activity: ACTIVITY },
@@ -208,18 +209,18 @@ async function main() {
         if (!want(file)) continue;
         await setState({ ...sc, status: { ...sc.status } }, lang);
         await popup.scheme(theme === 'dark');
-        await popup.viewport(360 * zoom, 600, 2);
+        await popup.viewport(Math.round(360 * zoom), 600, 2);
         await popup.goto(`${base}/popup/popup.html?tabId=${tabIds[sc.tab ?? 'gh']}`);
         await sleep(250);
         const height = Math.floor(await popup.evaluate('document.documentElement.getBoundingClientRect().height') * zoom + 0.001);
         if (height > 600) failures.push(`${file}: popup is ${height}px tall (Chrome caps popups at 600px)`);
-        await popup.viewport(360 * zoom, height, 2);
+        await popup.viewport(Math.round(360 * zoom), height, 2);
         await sleep(60);
         await popup.screenshot(join(OUT, file));
         shots.push({ file, label: `${lang} · ${theme}`, h: height });
       }
       if (zoom !== 1) await defaultZoom(1);
-      if (shots.length === 4) await sheet(chrome, `sheet-popup-${name}.png`, shots, 360 * zoom);
+      if (shots.length === 4) await sheet(chrome, `sheet-popup-${name}.png`, shots, Math.round(360 * zoom));
     }
 
     // ---- settings page
