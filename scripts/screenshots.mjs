@@ -84,7 +84,7 @@ const disc = (code, retryIn = 12000, detail) => ({
 });
 const settings = (over = {}) => ({ lang: 'auto', paused: false, pausedReason: null, ...over });
 
-/** popup scenarios: name → { status, settings, pairing, activity, tab: 'gh'|'restricted', tabInfo } */
+/** popup scenarios: name → { status, settings, pairing, activity, tab: 'gh'|'restricted'|'file', tabInfo, zoom } */
 const POPUP = {
   unpaired: { status: { conn: 'unpaired', server: null, sharedTabs: 0, attachedTabs: 0 }, pairing: null, activity: [] },
   connecting: { status: { ...connected, conn: 'connecting', attachedTabs: 0 }, activity: ACTIVITY },
@@ -92,6 +92,8 @@ const POPUP = {
   store: { status: connected, activity: STORE_ACTIVITY },
   'connected-shared': { status: connected, activity: ACTIVITY, tabInfo: { ok: true, shared: true, restricted: false } },
   'connected-restricted': { status: { ...connected, attachedTabs: 0 }, activity: ACTIVITY.slice(0, 3), tab: 'restricted', tabInfo: { ok: true, shared: false, restricted: true } },
+  'connected-file': { status: { ...connected, attachedTabs: 0 }, activity: ACTIVITY.slice(0, 3), tab: 'file', tabInfo: { ok: true, shared: false, restricted: true } },
+  'connected-zoom125': { status: connected, activity: ACTIVITY, zoom: 1.25 },
   'connected-empty': { status: { ...connected, sharedTabs: 0, attachedTabs: 0 }, activity: [] },
   'paused-user': { status: connected, settings: { paused: true, pausedReason: 'user' }, activity: ACTIVITY },
   'paused-debugger': { status: { ...connected, attachedTabs: 0 }, settings: { paused: true, pausedReason: 'debugger_canceled' }, activity: ACTIVITY },
@@ -107,13 +109,15 @@ const POPUP = {
   replaced: { status: { ...connected, conn: 'replaced', attachedTabs: 0 }, activity: ACTIVITY },
 };
 
-/** settings-page scenarios */
+/** settings-page scenarios: name → { status, settings, pairing, hash, type: into the code box, click } */
 const OPTIONS = {
   unpaired: { status: POPUP.unpaired.status, pairing: null },
   connected: { status: connected },
   'invalid-code': { status: POPUP.unpaired.status, pairing: null, type: 'cctether1:eyJ1Ijoid3NzOi8vYnJvd3Nlci5leGFtcGxlLmNvbS9jY3RldGhlciJ9' },
   'insecure-code': { status: POPUP.unpaired.status, pairing: null, type: codeFor('ws://203.0.113.7:27182/cctether') },
   'valid-code': { status: POPUP.unpaired.status, pairing: null, type: codeFor(`wss://${SERVER}/cctether`) },
+  'just-paired': { status: connected, hash: '#pair', type: codeFor(`wss://${SERVER}/cctether`), click: '#pair-submit' },
+  'just-paired-wrong-key': { status: disc('server_auth_failed', 30000), hash: '#pair', type: codeFor(`wss://${SERVER}/cctether`), click: '#pair-submit' },
   'change-server': { status: connected, click: '.details-actions .btn-secondary' },
   'server_auth_failed': { status: disc('server_auth_failed', 30000) },
   paused: { status: connected, settings: { paused: true, pausedReason: 'debugger_canceled' } },
@@ -167,11 +171,17 @@ async function main() {
 
     const ghTab = await fakeSiteTab(chrome, 'https://github.com/guchaorui/cctether/pulls', 'Pull requests · guchaorui/cctether');
     const restrictedTab = await openTab(chrome, 'chrome://version/');
+    const report = join(dir, 'report.html');
+    await writeFile(report, '<!doctype html><meta charset="utf-8"><title>2026 travel notes</title>');
+    const fileTab = await openTab(chrome, pathToFileURL(report).href);
+    const chromeSettings = await openTab(chrome, 'chrome://settings/appearance');
+    const defaultZoom = (z) => chromeSettings.evaluate(`chrome.settingsPrivate.setDefaultZoom(${z})`);
     const tabIds = {
       gh: await sw.evaluate(`chrome.tabs.query({ url: 'https://github.com/*' }).then((t) => t[0].id)`),
       restricted: await sw.evaluate(`chrome.tabs.query({}).then((t) => t.find((x) => x.url.startsWith('chrome://version')).id)`),
+      file: await sw.evaluate(`chrome.tabs.query({}).then((t) => t.find((x) => x.url.startsWith('file:')).id)`),
     };
-    void ghTab; void restrictedTab;
+    void ghTab; void restrictedTab; void fileTab;
 
     const setState = async ({ status: raw, settings: st = {}, pairing = PAIRING, activity = [], tabInfo }, lang) => {
       // retryAt is relative to the moment of the shot, so the countdown shows a real number.
@@ -191,22 +201,25 @@ async function main() {
     const popup = await openTab(chrome);
     for (const [name, sc] of Object.entries(POPUP)) {
       const shots = [];
+      const { zoom = 1 } = sc;
+      if (zoom !== 1) await defaultZoom(zoom);
       for (const [lang, theme] of VARIANTS) {
         const file = `popup-${name}-${lang}-${theme}.png`;
         if (!want(file)) continue;
         await setState({ ...sc, status: { ...sc.status } }, lang);
         await popup.scheme(theme === 'dark');
-        await popup.viewport(360, 600, 2);
+        await popup.viewport(360 * zoom, 600, 2);
         await popup.goto(`${base}/popup/popup.html?tabId=${tabIds[sc.tab ?? 'gh']}`);
         await sleep(250);
-        const height = await popup.evaluate('Math.ceil(document.documentElement.getBoundingClientRect().height)');
+        const height = Math.floor(await popup.evaluate('document.documentElement.getBoundingClientRect().height') * zoom + 0.001);
         if (height > 600) failures.push(`${file}: popup is ${height}px tall (Chrome caps popups at 600px)`);
-        await popup.viewport(360, height, 2);
+        await popup.viewport(360 * zoom, height, 2);
         await sleep(60);
         await popup.screenshot(join(OUT, file));
         shots.push({ file, label: `${lang} · ${theme}`, h: height });
       }
-      if (shots.length === 4) await sheet(chrome, `sheet-popup-${name}.png`, shots, 360);
+      if (zoom !== 1) await defaultZoom(1);
+      if (shots.length === 4) await sheet(chrome, `sheet-popup-${name}.png`, shots, 360 * zoom);
     }
 
     // ---- settings page
@@ -221,7 +234,8 @@ async function main() {
           await setState({ ...sc, activity: [] }, lang);
           await opt.scheme(theme === 'dark');
           await opt.viewport(width, 900, width === 400 ? 2 : 1);
-          await opt.goto(`${base}/options/options.html`);
+          await opt.goto('about:blank'); // (going to another #hash alone would not load the page again)
+          await opt.goto(`${base}/options/options.html${sc.hash ?? ''}`);
           await sleep(200);
           if (sc.type) {
             await opt.evaluate(`(() => { const c = document.getElementById('code'); c.value = ${JSON.stringify(sc.type)}; c.dispatchEvent(new Event('input')); c.blur(); })()`);
