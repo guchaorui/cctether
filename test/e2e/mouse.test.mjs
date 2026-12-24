@@ -84,9 +84,9 @@ const PAGES = {
     <button id="off" disabled>Pay now</button> <fieldset disabled><button id="off2">Send</button></fieldset> <div id="aria" role="button" aria-disabled="true">Archive</div>
     <button id="gone" onclick="this.disabled = true; location.hash = 'done'">Once</button>`,
   '.p { position: relative; width: 200px; height: 40px } .p :nth-child(2) { position: absolute; inset: 0; width: 200px }'),
-  '/still': page('Still', `${SMOOTH}<div id="it" draggable="true">Item</div><div id="drop">Drop here</div>
-    <script>it.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'x')); drop.addEventListener('dragover', (e) => e.preventDefault()); drop.addEventListener('drop', (e) => { e.preventDefault(); log.push('dropped'); });</script>`,
-  'body { margin: 0 } .line { height: 50px } #it, #drop { position: fixed; right: 40px; top: 20px; width: 100px; height: 40px; background: #cde } #drop { top: 120px }'),
+  '/still': page('Still', `${SMOOTH}<div id="drop">Drop here</div>
+    <script>window.down = []; window.up = []; addEventListener('mousedown', (e) => down.push(e.target.id)); addEventListener('mouseup', (e) => up.push(e.target.id));</script>`,
+  'body { margin: 0 } .line { height: 50px } #drop { position: fixed; right: 40px; top: 120px; width: 100px; height: 40px; background: #cde }'),
 };
 PAGES['/moving'] = `${PAGES['/still']}<div id="dot" style="position:fixed;right:0;bottom:0;width:20px;height:20px;background:red"></div>
   <script>let n = 0; (function f() { dot.style.bottom = (n++ % 300) + 'px'; requestAnimationFrame(f); })();</script>`;
@@ -325,6 +325,7 @@ for (const path of ['/still', '/moving']) {
       const [clicked, now] = await inPage('[log.splice(0), scrollY]');
       if (clicked.join() !== want || now !== y) wrong.push([t, want, clicked, now]);
     }
+    await inPage('down.length = up.length = 0');
     assert.deepEqual(wrong, []);
     for (let i = 0; i < 4; i++) {
       // The element ends up where the result says, and stays there.
@@ -334,8 +335,10 @@ for (const path of ['/still', '/moving']) {
       await sleep(200);
       assert.deepEqual(await inPage(`(() => { const r = b${20 + i * 40}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, scrollY].map(Math.round); })()`), at, t);
       // An element that is measured first and pressed afterwards.
-      await ok('scroll', { direction: 'up', amount: 300 });
-      assert.match(await ok('drag', { from: { selector: '#it' }, to: { selector: '#drop' } }), /drop on div "Drop here"/);
+      const y0 = Number((await ok('scroll', { direction: 'up', amount: 300 })).match(/y=(\d+)/)[1]);
+      const from = `b${Math.floor((y0 + 350) / 50) + 1}`;
+      assert.match(await ok('drag', { from: { selector: `#${from}` }, to: { selector: '#drop' } }), /^Dragged button "Edit \d+" from .* to .*Before the drag, div "Drop here" was at the end point/);
+      assert.deepEqual(await inPage('[down.splice(0), up.splice(0), scrollY]'), [[from], ['drop'], y0]);
       await ok('scroll', { direction: 'down', amount: 300 });
       const y = await inPage('scrollY');
       await ok('screenshot');
