@@ -37,6 +37,9 @@ const PAGES = {
   '/hover-fade': page('Mail', row(), `${ROW} .acts { opacity: 0; transition: opacity .15s } .row:hover .acts { opacity: 1 }`),
   '/hover-script': page('Mail', `${row('')}<script>row.addEventListener('mouseenter', () => setTimeout(() => row.insertAdjacentHTML('beforeend', '<div class="acts"><button id="del">Delete</button></div>')));
     row.addEventListener('mouseleave', () => row.querySelector('.acts')?.remove());</script>`, ROW),
+  // Buttons in the middle of a tile: there only under the mouse, or transparent until then.
+  '/tiles': page('Shop', ['added', 'faded'].map((c) => `<a id="${c}" class="tile" href="#${c}">Shirt <button id="quick-${c}" type="button">Quick view</button></a>`).join(''),
+    '.tile { display: block; position: relative; width: 200px; height: 200px; margin: 20px } .tile button { position: absolute; inset: 0; width: 100% } #added:not(:hover) button { display: none } #faded button { opacity: 0; transition: opacity .15s } #faded:hover button { opacity: 1 }'),
   '/shift': page('Shift', `<div id="ad"></div>${Array.from({ length: 60 }, (_, i) => `<div style="height:40px">Item <button id="edit${i + 1}">Edit</button></div>`).join('')}
     <script>addEventListener('scroll', () => { ad.style.height = '41px'; }, { once: true });</script>`, 'html { overflow-anchor: none }'),
   '/lift': page('Lift', '<button id="go">Get started</button> <button id="run">Catch me</button><script>let n = 0; run.addEventListener("mouseenter", () => { run.style.marginLeft = (++n % 2 ? 300 : 0) + "px"; });</script>',
@@ -216,6 +219,19 @@ for (const path of ['/hover-css', '/hover-fade', '/hover-script']) {
     }
   });
 }
+
+test('a button that shows up in the element itself under the mouse takes no click meant for the element', async () => {
+  await open('/tiles');
+  const t = await fails('click', { selector: '#added' }, 'no_element');
+  assert.match(t, /^Did not click link "Shirt( Quick view)?": button "Quick view" \(ref \d+\) showed up in it when the mouse went over it, so that would get the click\. If you mean that one, click it by its ref\./);
+  // This one is there all the time, and takes any click on the tile.
+  assert.match(await fails('click', { selector: '#faded' }, 'no_element'), /button "Quick view" \(ref \d+\) in it would get the click/);
+  assert.deepEqual(await got(), []);
+  await ok('hover', { x: 900, y: 600 });
+  await ok('hover', { selector: '#added' });
+  assert.match(await ok('click', { ref: refIn(t) }), /^Clicked button "Quick view" at/);
+  assert.deepEqual(await got(), ['quick-added']);
+});
 
 test('a preview that a thumbnail shows under the mouse is the same link; a "Delete" over it is not, nor a link within the page', async () => {
   await open('/thumb');
