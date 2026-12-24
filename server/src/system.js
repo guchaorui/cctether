@@ -180,15 +180,19 @@ export function mcpCommand(self, nodePath = process.execPath) {
 }
 
 /**
- * The command that sets up the newest cctether for this user. Through npx where typing `cctether`
- * may find nothing or another copy: run by npx, or a Node from Volta (it keeps `npm install -g`
- * apart from what setup installed).
+ * Must this user go through npx to set up the newest cctether? Where typing `cctether` may find
+ * nothing or another copy: run by npx, or a Node from Volta (it keeps `npm install -g` apart from
+ * what setup installed).
  */
-export function setupCommand(cliPath, env = process.env, nodePath = process.execPath) {
+function setupViaNpx(cliPath, env, nodePath = process.execPath) {
   const real = realpath(cliPath) ?? cliPath;
   const volta = [real, nodePath].some((p) => (env.VOLTA_HOME ? p.startsWith(join(env.VOLTA_HOME, sep)) : p.split(sep).includes('.volta')));
-  return isNpxCopy(real) || volta ? 'npx cctether@latest setup' : 'cctether setup';
+  return isNpxCopy(real) || volta;
 }
+
+/** The command that sets up the newest cctether for this user. */
+export const setupCommand = (cliPath, env = process.env, nodePath = process.execPath) => (
+  setupViaNpx(cliPath, env, nodePath) ? 'npx cctether@latest setup' : 'cctether setup');
 
 const isCctether = (word) => /^cctether(\.js)?$/.test(basename(word));
 
@@ -198,15 +202,15 @@ const isCctether = (word) => /^cctether(\.js)?$/.test(basename(word));
  * @returns {{ gone: string } | { other: string, version: string } | null}
  *   gone: a file that doesn't exist; other: another copy of cctether; null: this one, or can't tell
  */
-export function checkCommand(argv, { cliPath, version }) {
+export function checkCommand(argv, { cliPath, version, env = process.env }) {
   const program = argv.find((w) => w && isAbsolute(w) && isCctether(w));
   const files = [argv[0], program].filter((w) => w && isAbsolute(w));
   const gone = files.find(isGone);
   if (gone) return { gone };
   const there = program && versionAt(program);
   if (!there || sameFile(program, cliPath)) return null;
-  // npx runs a copy of its own, and the installed one of the same version is as good.
-  if (there === version && isNpxCopy(realpath(cliPath) ?? cliPath)) return null;
+  // There the copy that setup installs is never the one that runs here: the same version is as good.
+  if (there === version && setupViaNpx(cliPath, env)) return null;
   return { other: program, version: there };
 }
 

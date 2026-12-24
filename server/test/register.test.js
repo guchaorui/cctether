@@ -486,6 +486,9 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
 
 test('check: Claude Code starting another copy, or nothing', async (t) => {
   const sb = await sandbox(t, { systemd: false });
+  const withVolta = { ...sb.env, VOLTA_HOME: dirname(dirname(process.execPath)) };
+  assert.match((await sb.check()).out, /Not set up yet\. Run: cctether setup$/m);
+  assert.match((await sb.check({ env: withVolta })).out, /Not set up yet\. Run: npx cctether@latest setup$/m);
   assert.equal((await sb.setup({ yes: true, mode: 'local' })).code, 0);
   const set = (command, args, env = { CCTETHER_HOME: sb.dir }) => writeFileSync(sb.claudeJson, JSON.stringify({ mcpServers: { cctether: { type: 'stdio', command, args, env } } }));
   const old = copyOf(sb.root, 'v22', '0.10.1');
@@ -495,7 +498,7 @@ test('check: Claude Code starting another copy, or nothing', async (t) => {
   assert.equal(other.code, 0);
   assert.ok(other.out.includes(`! Claude Code starts another copy of cctether: ${old} (version 0.10.1). This one is version 99.0.0. To put it right, run: cctether setup`), other.out);
   assert.doesNotMatch(other.out, /cctether stop/, 'the next service would be started from the same old copy');
-  assert.match((await sb.check({ version: '99.0.0', env: { ...sb.env, VOLTA_HOME: dirname(dirname(process.execPath)) } })).out, /run: npx cctether@latest setup/);
+  assert.match((await sb.check({ version: '99.0.0', env: withVolta })).out, /run: npx cctether@latest setup/);
 
   set('/gone/v22/bin/cctether', ['mcp']);
   const gone = await sb.check();
@@ -553,6 +556,9 @@ test('checkCommand, setupsOwn and setupCommand: when in doubt, nothing is said a
   assert.deepEqual(checkCommand([same, 'mcp'], me), { other: same, version: VERSION });
   const npx = copyOf(l.root, '_npx/1/node_modules/cctether', VERSION);
   assert.equal(checkCommand([same, 'mcp'], { cliPath: npx, version: VERSION }), null, 'npx cctether check: the installed one is as good');
+  const volta = copyOf(l.root, '.volta/tools/image/packages/cctether', VERSION);
+  assert.equal(checkCommand([same, 'mcp'], { cliPath: volta, version: VERSION, env: {} }), null, 'Volta: setup never makes this copy the registered one');
+  assert.equal(checkCommand([same, 'mcp'], { cliPath: volta, version: '99.0.0', env: {} }).version, VERSION);
   assert.deepEqual(checkCommand([copyOf(l.root, 'old', '0.1.0'), 'mcp'], { cliPath: npx, version: VERSION }).version, '0.1.0');
 
   const e = (command, args, env = {}, more = {}) => setupsOwn({ type: 'stdio', command, args, env, ...more }, {});

@@ -213,6 +213,7 @@ If it fails, the message says why:
 | The service refused the extension ID | The ID isn't in `extensionIds` in `config.json`. |
 | Too many failed attempts | Wait 5 minutes and try again. |
 | Port … is already used | Another program has the port, or another user's cctether. Run the `cctether setup --port …` command it gives, and pair again. With a reverse proxy, change the port there, too. |
+| The cctether service runs, but it doesn't answer commands | Usually its control socket was deleted, for example while cleaning up the config folder. Restart the service the way the message says. |
 | … starts another copy of cctether, or a file that doesn't exist any more | Usually after switching to another version of Node.js. Run `cctether setup` again (with Volta: `npx cctether@latest setup`). A restart doesn't help here. |
 | The connection code has the address …, but the service uses port … | You chose another port for your end of the SSH tunnel. That's fine if the tunnel is set up the way it says. |
 | The cctether there is older / newer | Update the older side (see the README's "Updating"). |

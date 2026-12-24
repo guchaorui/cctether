@@ -213,6 +213,7 @@ cctether check
 | 服务拒绝了插件 ID | 这个 ID 不在 `config.json` 的 `extensionIds` 里。 |
 | 失败次数太多 | 等 5 分钟再试。 |
 | …… 端口已经被占着 | 别的程序，或者别的用户的 cctether，占了这个端口。运行它给出的 `cctether setup --port ……`，再重新配对。用了反向代理的话，那边的端口也要一起改。 |
+| cctether 服务在运行，可是不回应命令 | 多半是它用来收命令的 socket 文件被删掉了，比如清理设置文件夹的时候。照提示重启服务就好。 |
 | 启动的是另一份 cctether，或者要启动的文件已经不存在了 | 多半是换过 Node.js 版本。再运行一次 `cctether setup`（用 Volta 的话是 `npx cctether@latest setup`）。这时重启没有用。 |
 | 连接码里的地址是……，可是服务用的是……端口 | 你给 SSH 隧道自己这一头选了别的端口。只要隧道是照它写的那样设的，就没问题。 |
 | 那边的 cctether 比这里的旧或新 | 更新旧的那一边（见 README 的「更新」）。 |

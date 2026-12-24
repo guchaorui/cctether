@@ -645,7 +645,7 @@ async function ensureRunning({ t, out, runFn, env, P, cfg, version, self, manage
   else if (restarting && sys.serviceActive(runFn)) {
     // A service unit setup didn't write (or wasn't allowed to replace) runs it: don't fight it.
     out.line(t('check.service.up', { version: st.version, pid: st.pid }));
-    const wrong = unitTrouble(t, sys.readUnit(P.dir, env), { cliPath: self.cliPath, version, how: setupHow });
+    const wrong = unitTrouble(t, sys.readUnit(P.dir, env), { env, cliPath: self.cliPath, version, how: setupHow });
     if (wrong) out.line(wrong.text);
     else if (st.version !== version) out.line(t('check.service.old', { running: st.version, version, how: 'systemctl --user restart cctether' }));
     if (st.port !== cfg.port) out.line(t('check.service.port', { running: st.port, port: cfg.port, how: 'systemctl --user restart cctether' }));
@@ -713,8 +713,8 @@ const localCommand = (cfg, how) => `${how} --mode local --url ${localUrl(cfg)}`;
  * Does the service unit start this copy of cctether? If not, a restart changes nothing.
  * @returns {{ text: string, gone: boolean, ours: boolean } | null}
  */
-function unitTrouble(t, unit, { cliPath, version, how }) {
-  const r = unit && sys.checkCommand(unit.command, { cliPath, version });
+function unitTrouble(t, unit, { env, cliPath, version, how }) {
+  const r = unit && sys.checkCommand(unit.command, { cliPath, version, env });
   if (!r) return null;
   const text = [
     r.gone ? t('check.unit.gone', { path: r.gone }) : t('check.unit.other', { path: r.other, other: r.version, version }),
@@ -727,7 +727,7 @@ function unitTrouble(t, unit, { cliPath, version, how }) {
 function claudeTrouble(t, { dir, env, cliPath, version, how }) {
   const reg = sys.claudeRegistration(env);
   if (!reg || resolve(String(reg.env.CCTETHER_HOME || configDir({ ...env, CCTETHER_HOME: '' }))) !== resolve(dir)) return null;
-  const r = sys.checkCommand([reg.command ?? null, ...reg.args], { cliPath, version });
+  const r = sys.checkCommand([reg.command ?? null, ...reg.args], { cliPath, version, env });
   if (!r) return null;
   return {
     text: r.gone ? t('check.claude.gone', { path: r.gone, how }) : t('check.claude.other', { path: r.other, other: r.version, version, how }),
@@ -762,15 +762,15 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   const P = paths(dir, env);
   out.title(t('check.title'));
   out.blank();
+  const how = sys.setupCommand(cliPath, env);
   const cfg = loadConfig(dir);
   if (!cfg) {
-    out.line(t('check.notSetUp'));
+    out.line(t('check.notSetUp', { how }));
     out.blank();
     return 3;
   }
-  const how = sys.setupCommand(cliPath, env);
   const unit = sys.readUnit(dir, env);
-  const badUnit = unitTrouble(t, unit, { cliPath, version, how });
+  const badUnit = unitTrouble(t, unit, { env, cliPath, version, how });
   const badEntry = claudeTrouble(t, { dir, env, cliPath, version, how });
   let st = await adminRequest(P.socket, { cmd: 'status' });
   const taken = !st?.ok && await portTaken(P, cfg.port);
