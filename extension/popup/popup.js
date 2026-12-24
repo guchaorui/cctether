@@ -2,7 +2,7 @@
 
 import {
   h, rich, icon, setChildren, afterPress, applyStatic, statusView, retryText, stateBadge,
-  loadState, onStateChange, send, languageFor, setDocumentLanguage, MSG, REPO_URL,
+  loadState, onStateChange, send, setPaused, languageFor, setDocumentLanguage, MSG, REPO_URL,
 } from '../shared/ui.js';
 import { formatClock } from '../shared/i18n.js';
 
@@ -157,8 +157,7 @@ async function runAction(id) {
   }
   busyAction = id;
   render();
-  if (id === 'pause') await send(MSG.setPaused, { paused: true });
-  else if (id === 'resume') await send(MSG.setPaused, { paused: false });
+  if (id === 'pause' || id === 'resume') await setPaused(id === 'pause');
   else if (id === 'reconnect') await send(MSG.reconnect);
   busyAction = null;
   state = await loadState();

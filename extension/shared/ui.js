@@ -94,10 +94,10 @@ export function applyStatic(root, t) {
 }
 
 /**
- * draw(), put off while a mouse button is down: a click needs the thing that was pressed to be
- * under the pointer still when the button comes up, and an update can move it or take it away.
- * For a second at most, which is longer than a click: some releases are never reported (a context
- * menu, another window).
+ * draw(), put off while a mouse button or the space bar is down: a click needs the thing that was
+ * pressed to be there still, under the pointer or with the focus, when it is let go, and an update
+ * can move it or take it away. Some releases are never reported (a context menu, another window):
+ * then until the next sign that nothing is held, or for a few seconds.
  */
 export function afterPress(draw) {
   let press = null;
@@ -108,9 +108,14 @@ export function afterPress(draw) {
     if (due) setTimeout(draw); // after the click, which comes right behind the release
     due = false;
   };
-  addEventListener('pointerdown', () => { clearTimeout(press); press = setTimeout(release, 1000); }, true);
-  addEventListener('pointerup', release, true);
-  addEventListener('pointercancel', release, true);
+  const hold = () => { clearTimeout(press); press = setTimeout(release, 5000); };
+  const on = (types, fn) => { for (const t of types) addEventListener(t, fn, true); };
+  on(['pointerdown'], hold);
+  on(['pointerup', 'pointercancel', 'contextmenu'], release);
+  on(['pointermove'], (e) => { if (!e.buttons) release(); });
+  on(['keydown'], (e) => { if (e.key === ' ') hold(); });
+  on(['keyup'], (e) => { if (e.key === ' ') release(); });
+  addEventListener('blur', release); // (of the window only: not capturing)
   return () => { if (press === null) draw(); else due = true; };
 }
 
@@ -368,6 +373,15 @@ export async function send(type, params = {}) {
   } catch (e) {
     return { ok: false, error: 'no_reply', detail: String(e?.message ?? e) };
   }
+}
+
+/**
+ * Pause or resume. A pause must not get lost with a service worker that ends before it has stored
+ * it: then it is sent again, which starts the worker anew. (Pausing twice does no harm.)
+ */
+export async function setPaused(paused) {
+  const reply = await send(MSG.setPaused, { paused });
+  return reply.ok || !paused ? reply : send(MSG.setPaused, { paused });
 }
 
 /** Language helpers bound to current settings. */

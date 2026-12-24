@@ -162,12 +162,60 @@ test('a button that an update would move from under the pointer still gets its c
   assert.ok((await middle('.tab-card .btn')).y > at.y + 20, 'the note moves the button');
 });
 
+test('Pause counts also when the connection drops while it is pressed, with the mouse or the space bar, however long', async () => {
+  for (const url of [POPUP, OPTIONS]) {
+    for (const how of ['mouse', 'space bar']) {
+      await setState();
+      await open(url);
+      await page.session.send('Page.bringToFront');
+      await catchMessages('setPaused');
+      const at = await middle(PAUSE[url]);
+      const space = (type) => page.session.send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, ...(type === 'keyDown' && { text: ' ' }) });
+      if (how === 'mouse') await mouse('mousePressed', at);
+      else {
+        await page.evaluate(`document.querySelector(${js(PAUSE[url])}).focus()`);
+        await space('keyDown');
+      }
+      await write({ status: REJECTED }); // there is no Pause on an error
+      await sleep(1500);
+      if (how === 'mouse') await mouse('mouseReleased', at);
+      else await space('keyUp');
+      assert.deepEqual(await until(async () => { const s = await sent(); return s.length && s; }, `${url}, ${how}: the message`), [{ type: 'setPaused', paused: true }]);
+      await until(() => page.evaluate(`document.querySelector('.status-title, .conn-title').textContent.startsWith('This server')`), 'the update');
+    }
+  }
+});
+
 test('an update is shown although the release of the button is never reported', async () => {
-  await setState();
-  await open(POPUP);
-  await mouse('mousePressed', await middle('.section-head'));
-  await write({ status: { ...CONNECTED, attachedTabs: 1 } });
-  await until(() => page.evaluate(`!!document.querySelector('.status-note')`), 'the note', 2500);
+  for (const sign of ['the mouse moves with no button down', 'none']) {
+    await setState();
+    await open(POPUP);
+    const at = await middle('.section-head');
+    await mouse('mousePressed', at);
+    await write({ status: { ...CONNECTED, attachedTabs: 1 } });
+    if (sign !== 'none') await page.session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x + 5, y: at.y, button: 'none', buttons: 0 });
+    await until(() => page.evaluate(`!!document.querySelector('.status-note')`), `the note (${sign})`, sign === 'none' ? 8000 : 2000);
+  }
+});
+
+test('a pause that the service worker did not confirm is sent again', async () => {
+  for (const url of [POPUP, OPTIONS]) {
+    await setState();
+    await open(url);
+    await page.evaluate(`{
+      const real = chrome.runtime.sendMessage;
+      let lost = false;
+      chrome.runtime.sendMessage = (m) => {
+        if (m.type !== 'setPaused' || lost) return real.call(chrome.runtime, m);
+        lost = true;
+        return Promise.reject(new Error('The message port closed before a response was received.'));
+      };
+    }`);
+    await page.evaluate(`document.querySelector(${js(PAUSE[url])}).click()`);
+    await until(() => page.evaluate(`document.querySelector('.status-title, .conn-title').textContent === 'Paused'`), 'the pause');
+    assert.equal((await sw.evaluate(`chrome.storage.local.get('settings')`)).settings.paused, true);
+    await page.evaluate(`chrome.runtime.sendMessage({ type: 'setPaused', paused: false })`);
+  }
 });
 
 test('updates leave the focus, the selection and what is being typed alone', async () => {
