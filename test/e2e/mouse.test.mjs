@@ -216,6 +216,9 @@ test('an element that moves under the mouse is followed, and pressed as long as 
   await open('/lift');
   assert.equal(await ok('click', { text: 'Get started' }).then((t) => t.replace(/\d+/g, 'N')), 'Clicked button "Get started" at (N, N).', 'it rises by 4 px');
   assert.deepEqual(await got(), ['go']);
+  await ok('hover', { x: 900, y: 600 });
+  assert.match(await ok('drag', { from: { selector: '#go' }, to: { dx: 200, dy: 100 } }), /^Dragged button "Get started" from/);
+  await got();
   assert.match(await fails('click', { selector: '#run' }, 'no_element'), /^Did not click button "Catch me": it moved away each time when the mouse went over it\. Take a screenshot/);
   assert.deepEqual(await got(), []);
 });
