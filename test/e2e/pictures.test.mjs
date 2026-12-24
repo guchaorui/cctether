@@ -30,6 +30,12 @@ const html = (title, body) => `<!doctype html><meta charset="utf-8"><title>${tit
 /** Marks of 20×20 CSS px in an 80 px grid, each in a colour of its own that tells where it is. */
 const markColor = (col, row) => [40 + col * 10, 40 + row * 4, 200];
 const PAGES = {
+  // Boxes that are shown bigger or smaller than they are laid out. Red: what can be seen; blue: what is beside the box.
+  '/scaled': html('Scaled', `<style>body { margin: 0; height: 2000px; background: #00f } .box { width: 200px; height: 100px; background: #0f0 } .box > div { background: #f00 }</style>
+    <div style="position: absolute; top: 0; left: 0; transform: scale(1.5); transform-origin: 0 0"><div class="box" style="overflow: auto; scrollbar-width: none"><div id="big" style="width: 180px; height: 90px"></div><p style="height: 900px"></p></div></div>
+    <div style="position: absolute; top: 200px; left: 0; transform: scale(.5); transform-origin: 0 0"><div class="box" style="overflow: hidden"><div id="small" style="height: 300px"></div></div></div>
+    <div style="position: absolute; top: 300px; left: 0; zoom: 1.5"><div class="box" style="overflow: hidden"><div id="zoomed" style="width: 180px; height: 90px"></div></div></div>
+    <div style="position: absolute; top: 500px; left: 0; zoom: .5"><div class="box" style="overflow: hidden"><div id="unzoomed" style="height: 300px"></div></div></div>`),
   '/marks': html('Marks', `<style>body { margin: 0; background: #fff; height: 3200px; position: relative } i { position: absolute; width: 20px; height: 20px }
       #pane { position: absolute; left: 0; top: 160px; width: 240px; height: 240px; overflow: auto; background: #eee }</style><body>
     <script>
@@ -1048,5 +1054,18 @@ test('an element that a box around it cuts off: only what can be seen of it is i
   // Nothing of it can be seen.
   r = await shot('#next');
   assert.match(r.text, / It is not in the image: it lies outside div#slides\.box, which hides what sticks out of it\. The image shows what is in its place\.$/);
+  await closeTabs(tab);
+});
+
+test('an element in a box that is shown bigger or smaller than it is laid out: the image is what can be seen of it', async () => {
+  const tab = await newTab('/scaled');
+  for (const [selector, size] of [['#big', '540×270'], ['#small', '200×100'], ['#zoomed', '540×270'], ['#unzoomed', '200×100']]) {
+    const { text, image } = await ok('screenshot', { tab, selector, format: 'png' });
+    const [w, h] = pngSize(image.data);
+    assert.equal(`${w}×${h}`, size, `${selector}: ${text}`);
+    const px = await pixels(image.data, [[3, 3], [w - 4, 3], [3, h - 4], [w - 4, h - 4]]);
+    assert.ok(px.every((p) => like(p, [255, 0, 0])), `${selector}: ${js(px)}`);
+    assert.doesNotMatch(text, /Not all of it/, selector);
+  }
   await closeTabs(tab);
 });

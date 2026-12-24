@@ -474,14 +474,27 @@ export function cctetherPageLib() {
     return out;
   }
 
+  /**
+   * The box in el that its content is seen through, in the viewport of its document. Its own measures don't
+   * know how big it is shown: a page zoomed by its styles, or a dashboard scaled to fit the window, is
+   * bigger or smaller than it is laid out.
+   */
+  function innerBox(el) {
+    const r = el.getBoundingClientRect();
+    const scale = (shown, own) => (own > 0 && Math.abs(shown - own) > 1 ? shown / own : 1); // (own is rounded)
+    const [kx, ky] = [scale(r.width, el.offsetWidth), scale(r.height, el.offsetHeight)];
+    const left = r.left + el.clientLeft * kx;
+    const top = r.top + el.clientTop * ky;
+    return { left, top, right: left + el.clientWidth * kx, bottom: top + el.clientHeight * ky };
+  }
+
   /** The part of rect r that the scrolling ancestors leave visible (may be empty). */
   function clipBy(list, r) {
     let { left, top, right, bottom } = r;
     for (const { el, x, y } of list) {
-      const pr = el.getBoundingClientRect();
-      const scale = (seen, laid) => (laid && Math.abs(seen - laid) > 1 ? seen / laid : 1); // (transform: its other sizes are without it)
-      if (x) { const k = scale(pr.width, el.offsetWidth); left = Math.max(left, pr.left + el.clientLeft * k); right = Math.min(right, pr.left + (el.clientLeft + el.clientWidth) * k); }
-      if (y) { const k = scale(pr.height, el.offsetHeight); top = Math.max(top, pr.top + el.clientTop * k); bottom = Math.min(bottom, pr.top + (el.clientTop + el.clientHeight) * k); }
+      const b = innerBox(el);
+      if (x) { left = Math.max(left, b.left); right = Math.min(right, b.right); }
+      if (y) { top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
     }
     return { left, top, right, bottom };
   }
@@ -2310,10 +2323,12 @@ export function cctetherPageLib() {
   function intoPicture(el) {
     const r = el.getBoundingClientRect();
     const boxes = cutters(el).map((b) => ({ el: b.el, ...b.scrolls }));
-    const small = boxes.find((b) => (b.x && r.width > b.el.clientWidth + 1) || (b.y && r.height > b.el.clientHeight + 1));
+    const room = (b) => { const { left, top, right, bottom } = innerBox(b.el); return [right - left, bottom - top]; };
+    const small = boxes.find((b) => { const [w, h] = room(b); return (b.x && r.width > w + 1) || (b.y && r.height > h + 1); });
     if (small) {
       const c = clipBy([small], r);
-      const most = Math.min(r.width, small.el.clientWidth) * Math.min(r.height, small.el.clientHeight);
+      const [w, h] = room(small);
+      const most = Math.min(r.width, w) * Math.min(r.height, h);
       if (!visiblePart(c, r) || (c.right - c.left) * (c.bottom - c.top) < most / 2) scrollIntoViewCentered(el, 'start');
       intoPicture(small.el);
     } else if (!fullyVisible(el) || cutOff(clipBy(boxes, r), r)) {
