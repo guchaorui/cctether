@@ -60,7 +60,7 @@ function ensureDir(dir) {
   chmodSync(dir, 0o700);
 }
 
-function validate(raw) {
+function validate(raw, { anyKey = false } = {}) {
   const cfg = {
     key: Buffer.from(String(raw.key ?? ''), 'base64url'),
     port: raw.port ?? DEFAULT_PORT,
@@ -71,7 +71,7 @@ function validate(raw) {
   if (cfg.trustProxySetting !== null && typeof cfg.trustProxySetting !== 'boolean') {
     throw new ConfigError('config.json: "trustProxy" must be true, false or null.');
   }
-  if (cfg.key.length !== 32) throw new ConfigError('config.json: "key" must be 32 bytes (base64url). Run `cctether rotate` to make a new one.');
+  if (cfg.key.length !== 32 && !anyKey) throw new ConfigError('config.json: "key" must be 32 bytes (base64url). Run `cctether rotate` to make a new one.');
   if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) throw new ConfigError('config.json: "port" must be 1-65535.');
   if (cfg.publicUrl !== null && !isValidServerUrl(cfg.publicUrl)) {
     throw new ConfigError('config.json: "publicUrl" must be a wss:// URL (or ws:// to 127.0.0.1 / localhost).');
@@ -113,18 +113,35 @@ export function serverUrl(cfg) {
   return cfg.publicUrl ?? localUrl(cfg);
 }
 
-export function loadConfig(dir) {
+/** Where JSON.parse stopped, if its message ends with that. The rest of it can quote the file: the key. */
+function jsonErrorPlace(message) {
+  const m = /\(line (\d+) column (\d+)\)$/.exec(message);
+  return m ? ` (line ${m[1]}, column ${m[2]})` : '';
+}
+
+/**
+ * The settings, or null if there are none yet.
+ * @param {object} [o]
+ * @param {boolean} [o.anyKey]  accept a damaged key: for whoever is about to make a new one
+ */
+export function loadConfig(dir, { anyKey = false } = {}) {
   const p = paths(dir).config;
   if (!existsSync(p)) return null;
   const st = statSync(p);
   if (st.mode & 0o077) chmodSync(p, 0o600); // never leave the key readable by others
-  let raw;
+  let text;
   try {
-    raw = JSON.parse(readFileSync(p, 'utf8'));
+    text = readFileSync(p, 'utf8');
   } catch (e) {
     throw new ConfigError(`Can't read ${p}: ${e.message}`);
   }
-  return validate(raw);
+  let raw = null;
+  let place = '';
+  try { raw = JSON.parse(text); } catch (e) { place = jsonErrorPlace(e.message); }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ConfigError(`${p} is not valid JSON${place}. Correct it by hand, or delete it and run \`cctether setup\`: that makes a new key, so the browser has to be paired again.`);
+  }
+  return validate(raw, { anyKey });
 }
 
 export function saveConfig(dir, cfg) {

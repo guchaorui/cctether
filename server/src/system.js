@@ -4,6 +4,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { delimiter, dirname, join, sep } from 'node:path';
 
@@ -116,6 +117,33 @@ export function locateSelf({ cliPath, env = process.env, runFn = run }) {
 /** The command line MCP clients should run: [command, ...args]. */
 export function mcpCommand(self, nodePath = process.execPath) {
   return self.kind === 'installed' ? [self.binPath, 'mcp'] : [nodePath, self.cliPath, 'mcp'];
+}
+
+// --- the port ------------------------------------------------------------------------------
+
+/** Does anything on this computer accept connections on 127.0.0.1:port? */
+export function isListening(port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const s = createConnection({ host: '127.0.0.1', port });
+    const done = (yes) => { clearTimeout(timer); s.destroy(); resolve(yes); };
+    const timer = setTimeout(done, timeoutMs, false);
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+  });
+}
+
+/** The next port after `port` that is free now, to name in an advice. */
+export async function freePortAfter(port) {
+  for (let i = 1; i <= 50; i++) {
+    const p = port + i <= 65535 ? port + i : 1024 + i;
+    const free = await new Promise((resolve) => {
+      const s = createServer();
+      s.once('error', () => resolve(false));
+      s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+    });
+    if (free) return p;
+  }
+  return 27300; // as good as any: this is only a suggestion
 }
 
 // --- Claude Code ---------------------------------------------------------------------------
