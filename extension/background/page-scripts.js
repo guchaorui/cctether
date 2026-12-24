@@ -1838,7 +1838,7 @@ export function cctetherPageLib() {
       dpr: window.devicePixelRatio || 1,
       vw: vw(), vh: vh(),
       cw: se.clientWidth, // without the scrollbar
-      room: o && o.shot ? roomBesideBars() : null,
+      room: o && o.room ? roomBesideBars() : null,
       hidden: document.hidden,
       scrollX: window.scrollX, scrollY: window.scrollY,
       docW: Math.max(se.scrollWidth, document.documentElement.clientWidth),

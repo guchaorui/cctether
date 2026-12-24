@@ -665,11 +665,12 @@ async function pageShot(ctx, args) {
   let cut = '';
   let m;
   const measure = async () => {
-    m = await s.lib('metrics', [{ shot: true, page: !element && !!args.full_page }]);
     // For takePicture: the page this is about, and the room its scrollbars leave it. (A size set with
     // resize_viewport is often right at a breakpoint, and that can be one in a script: it stays.)
+    const room = !s.viewport && (element || !!args.full_page);
+    m = await s.lib('metrics', [{ shot: true, page: !element && !!args.full_page, room }]);
     ctx.docGen = s.docGen;
-    ctx.room = s.viewport ? null : m.room;
+    ctx.room = m.room;
   };
   if (element) {
     const r = await bringIn(s, tab.id, 'elementRect', { ref: args.ref, selector: args.selector });

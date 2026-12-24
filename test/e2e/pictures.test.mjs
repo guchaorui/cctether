@@ -524,7 +524,7 @@ test('a full-page picture leaves the page laid out as it was, scrollbars and all
       const { image } = await ok('screenshot', { tab, format: 'png', ...args });
       const [w, h] = pngSize(image.data);
       // As in the window: the element at the right edge is where it was measured.
-      const at = args.selector ? [[1, 5], [w - 2, 5]] : [[w - 2, Math.round((h * 1100) / 3001)]];
+      const at = args.selector ? [[1, 5], [w - 2, 5]] : [2, 25].map((right) => [w - Math.max(2, Math.round((h * right) / 3001)), Math.round((h * 1100) / 3001)]);
       assert.ok((await pixels(image.data, at)).every((p) => like(p, [255, 0, 255])), js([args, await pixels(image.data, at)]));
       // (With a size set by resize_viewport they are gone until the reset: that size counts, see below.)
       if (!viewport) assert.equal(await layout(), before, js(args));
