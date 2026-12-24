@@ -201,6 +201,19 @@ test('setup retries without the sandbox when systemd can’t set it up (status 2
   const unit = readFileSync(sb.unitPath, 'utf8');
   assert.doesNotMatch(unit, /ProtectSystem/);
   assert.match(unit, /NoNewPrivileges=yes/);
+
+  // Again: the service that runs is not stopped for another try. One that has to start gets one.
+  const starts = () => sb.calls.splice(0).filter((c) => / (start|restart) cctether$/.test(c)).length;
+  starts();
+  const again = await sb.setup({ yes: true });
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /Background service installed and running/);
+  assert.equal(starts(), 0);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), unit);
+  await adminRequest(sb.P.socket, { cmd: 'stop' });
+  assert.equal((await sb.setup({ yes: true })).code, 0);
+  assert.equal(starts(), 2);
+  assert.equal(readFileSync(sb.unitPath, 'utf8'), unit);
 });
 
 test('setup without systemd or claude: explains instead, and still works', async (t) => {

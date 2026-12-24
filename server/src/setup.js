@@ -437,7 +437,11 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
     return { ok: false, managed: false };
   }
   const existing = readText(unitPath);
-  const changed = existing !== content;
+  const st = await adminRequest(P.socket, { cmd: 'status' });
+  const runs = sys.serviceActive(runFn) && !!st?.ok && st.version === c.version && st.pid === sys.serviceMainPid(runFn);
+  // One without the sandbox was made below, where the system doesn't allow it. A service that runs
+  // isn't stopped to try that again; it is tried when it has to start anyway, after an update.
+  const changed = existing !== content && !(runs && existing === sys.renderUnit({ ...unitArgs, sandbox: false }));
   if (existing !== null && changed && !madeBySetup(existing, c.dir)) {
     const question = existing.startsWith(sys.UNIT_HEADER)
       ? t('service.otherDir', { path: unitPath, dir: sys.unitConfigDir(existing), current: c.dir }) : t('service.overwrite', { path: unitPath });
@@ -453,10 +457,7 @@ async function installService({ c, t, out, yn, runFn, env, P, self, unitPath, cf
   runFn('systemctl', ['--user', 'daemon-reload']);
   runFn('systemctl', ['--user', 'enable', sys.UNIT_NAME]);
 
-  const active = sys.serviceActive(runFn);
-  const st = await adminRequest(P.socket, { cmd: 'status' });
-  const needsStart = !active || changed || st?.version !== c.version || !st?.ok || st.pid !== sys.serviceMainPid(runFn);
-  if (needsStart) {
+  if (changed || !runs) {
     // If Claude Code started a copy of the service, the one systemd starts takes over from it.
     // A unit that was there may be trying to start over and over (its files were gone) or have given
     // up: `start` would leave the first as it is, and be refused for the second.
