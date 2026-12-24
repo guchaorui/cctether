@@ -5,7 +5,7 @@
 // always notice if it is left at that, so these tests look at what is drawn (drawn()).
 // Run: node --test test/e2e/pictures.test.mjs
 
-import { test, before, after, afterEach } from 'node:test';
+import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,8 @@ let ui; // a page of the extension, for what the user does
 let server;
 let port;
 let base;
+let kept; // a tab that stays open
+let withBar; // the height of the tab in front, with Chrome's "started debugging" bar above it
 
 const html = (title, body) => `<!doctype html><meta charset="utf-8"><title>${title}</title>${body}`;
 /** Marks of 20×20 CSS px in an 80 px grid, each in a colour of its own that tells where it is. */
@@ -93,8 +95,20 @@ before(async () => {
   ui = await browser.cdp.attach(targetId);
   await until(() => ui.evaluate('typeof chrome.tabs?.ungroup === "function"').catch(() => false), 'the extension page');
   await sw.evaluate(SPY);
-  // Chrome's "started debugging" bar comes with the first tab and stays: let it be there from the start.
-  await ok('find', { tab: await newTab('/blocks?kept'), selector: '#a' });
+  kept = await newTab('/blocks?kept');
+  const without = await shownHeight();
+  await ok('find', { tab: kept, selector: '#a' });
+  await until(async () => (await shownHeight()) < without, "Chrome's bar");
+  let last;
+  await until(async () => { const h = last; last = await shownHeight(); await sleep(150); return h === last; }, 'the bar to be all there');
+  withBar = last;
+});
+
+beforeEach(async () => {
+  // Chrome's "started debugging" bar takes room from the page, and is there while cctether is attached
+  // to any tab: to this one from the start, as a test before may have made it let go (a pause).
+  await ok('find', { tab: kept, selector: '#a' });
+  await until(async () => (await shownHeight()) === withBar, "Chrome's bar");
 });
 
 afterEach(async () => {
@@ -158,6 +172,7 @@ async function newTab(path, { active = true } = {}) {
   return id;
 }
 const closeTabs = (...tabs) => ui.evaluate(`Promise.allSettled(${js(tabs)}.map((id) => chrome.tabs.remove(id))).then(() => true)`);
+const shownHeight = () => ui.evaluate('chrome.tabs.query({ active: true }).then(([t]) => t.height)');
 const isActive = (tab) => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.active)`);
 /** Whether cctether is attached to a tab (not the test, see pageOf). */
 const attached = (tab) => spy(`attached.has(${tab})`);
@@ -522,6 +537,7 @@ test('a picture that Chrome never answers does not keep the next ones waiting fo
   await spy('lost = 1');
   await shorterWaits('(ms) => (ms > 20_000 && ms <= 23_000 ? 500 : ms === 30_000 ? 700 : ms)');
   assert.match(await fails('screenshot', { tab, selector: '#a' }, 'timeout'), /^The page did not answer/);
+  await shorterWaits('(ms) => (ms === 30_000 ? 700 : ms)');
   const { image } = await ok('screenshot', { tab, selector: '#b', format: 'png' });
   assert.deepEqual(pngSize(image.data), [640, 260]);
   await looksRight(tab, page, 'afterwards');
