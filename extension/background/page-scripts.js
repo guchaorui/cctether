@@ -765,7 +765,7 @@ export function cctetherPageLib() {
   }
   /** textOf, or for an element without innerText (SVG) all the text in it. */
   const textIn = (el) => textOf(el) || (el.innerText === undefined ? el.textContent || '' : '');
-  const SVG_TEXT = new Set(['text', 'tspan', 'textPath']);
+  const isSvgText = (el) => ['text', 'tspan', 'textPath'].includes(el.localName) && !isHtml(el);
   /**
    * The text an SVG element draws: its pieces joined as they are and, if that makes a difference,
    * with spaces (a label broken into lines). Not a <title>, which has no box, nor what is only
@@ -926,7 +926,7 @@ export function cctetherPageLib() {
   /** "button "Sign in"" etc. — used in tool results. */
   function label(el) {
     const kind = kindOf(el) || el.localName;
-    const name = clip((SVG_TEXT.has(el.localName) && drawnText(el)[0]) || accName(el), 60);
+    const name = clip((isSvgText(el) && drawnText(el)[0]) || accName(el), 60);
     return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${clip(el.id, 30)}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
@@ -1044,7 +1044,7 @@ export function cctetherPageLib() {
         if (!inner || (mixed && inner < 2)) {
           const tc = el.textContent || '';
           if (!isHtml(el)) {
-            if (SVG_TEXT.has(el.localName) && squash(tc).includes(sq) && rendered(el)) {
+            if (isSvgText(el) && squash(tc).includes(sq) && rendered(el)) {
               let box = el;
               while (box && !isHtml(box)) box = flatParent(box);
               if (box && !isRootEl(box) && !boxTexts.has(box)) boxTexts.set(box, norm(textOf(box)));
@@ -1079,7 +1079,8 @@ export function cctetherPageLib() {
         if (top) walk(top);
       }
     }
-    return [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el) })).sort((a, b) => a.tier - b.tier);
+    // The labels in a picture last: what else says the same is more likely what was meant.
+    return [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), svg: isSvgText(el) })).sort((a, b) => a.tier - b.tier || a.svg - b.svg);
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */

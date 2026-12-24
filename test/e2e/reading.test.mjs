@@ -224,7 +224,7 @@ test('an icon button gets its name from the label of what is in it, never from a
     <script>customElements.define('x-icon', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${icon('aria-label="Settings"')}'; } });</script>`));
   const list = content(await ok('read_page', { tab, mode: 'interactive' })).split('\n').filter((l) => /^\[/.test(l)).map((l) => l.replace(/^\[\d+\] /, ''));
   assert.deepEqual(list, [
-    'link "upvote" → /p1#vote'.replace('p1', `p${pages}`), 'button "search"', 'button "Filter rows"', `link "Verified Pro" → /p${pages}#both`, 'tab "Inner"',
+    `link "upvote" → /p${pages}#vote`, 'button "search"', 'button "Filter rows"', `link "Verified Pro" → /p${pages}#both`, 'tab "Inner"',
     'button "Settings"', 'button "Send"', 'summary "More options" collapsed', 'button "Close this window"', 'button "Save"',
     'treeitem', 'button "Expand"', `link "Open file" → /p${pages}#x`, 'button', 'combobox collapsed', 'focusable', 'button "Close"', 'clickable',
   ]);
@@ -605,8 +605,10 @@ test('text drawn in an SVG picture is found and can be clicked; titles, definiti
   // By selector and text: also a group.
   assert.match(await ok('click', { tab, selector: 'svg text', text: 'Series B' }), /^Clicked text "Series B"/);
   assert.match(await ok('find', { tab, selector: 'svg g', text: 'Series A' }), /\[\d+\] g/);
-  // A label and a heading with the same words: say so.
-  assert.match(await fails('click', { tab, text: 'Total' }, 'ambiguous'), /text "Total" at [\s\S]*h2 "Total" at /);
+  // A label and a heading with the same words: say so, what is no part of a picture first.
+  assert.match(await fails('click', { tab, text: 'Total' }, 'ambiguous'), /h2 "Total" at [\s\S]*text "Total" at /);
+  assert.match(await ok('wait_for', { tab, text: 'Total' }), /\[\d+\] h2 "Total" \(and 1 more place\)/);
+  assert.match(content(await ok('find', { tab, text: 'Total' })), /^\[\d+\] h2 [^\n]*\n\[\d+\] text /);
   for (const text of ['Sales chart', 'Click to hide', 'Made with care', 'fill: red', 'Unseen label', 'Gone label']) {
     assert.match(await ok('find', { tab, text }), /^No visible element/, text);
   }
