@@ -579,11 +579,12 @@ test('systemdBringsBack: asks only about a unit that serves this folder, and nev
   assert.equal(await systemdBringsBack(dir, env), false, 'no answer');
   assert.ok(performance.now() - t0 < 5000);
   assert.equal(await systemdBringsBack(dir, { ...env, PATH: join(root, 'empty') }), false, 'no systemctl');
-  // A unit that names no folder uses the default one.
+  // A unit that names no folder uses the default one, and systemd found it by the same XDG_CONFIG_HOME.
   writeFileSync(join(units, 'cctether.service'), '[Service]\nExecStart=/n /c daemon\n');
   systemctl('echo active');
   assert.equal(await systemdBringsBack(dir, env), false);
-  assert.equal(await systemdBringsBack(join(homedir(), '.config', 'cctether'), env), true);
+  assert.equal(await systemdBringsBack(join(root, 'xdg', 'cctether'), env), true);
+  assert.equal(await systemdBringsBack(join(homedir(), '.config', 'cctether'), env), false);
 });
 
 // ---- sockets ---------------------------------------------------------------------------------

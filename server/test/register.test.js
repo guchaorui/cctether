@@ -9,9 +9,9 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { until } from './helpers.js';
 import { sandbox, freePort, CLI, VERSION } from './sandbox.js';
-import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, serviceCommand, setupCommand, setupsOwn, unitCommand, UNIT_HEADER } from '../src/system.js';
+import { checkCommand, findPair, locateSelf, mcpCommand, renderUnit, serviceCommand, setupCommand, setupsOwn, unitCommand, unitConfigDir, UNIT_HEADER } from '../src/system.js';
 import { adminRequest } from '../src/control.js';
-import { paths } from '../src/config.js';
+import { initConfig, paths } from '../src/config.js';
 
 const PACKAGE = dirname(dirname(CLI));
 
@@ -558,8 +558,26 @@ test('check: a service unit that starts another copy, or nothing, gets the advic
   writeFileSync(edited, '[Service]\nNice=5\n');
   assert.doesNotMatch((await sb.check()).out, /background service starts/);
 
-  // The unit of other settings is none of its business.
+  // The unit of other settings is none of its business. A folder can be written in more ways than setup's.
+  const broke = (line) => writeFileSync(sb.unitPath, `[Service]\n${line}\nExecStart=/gone/cctether daemon\n`);
   writeFileSync(sb.unitPath, unit('/gone/cctether.js').replaceAll(sb.dir, '/other/settings'));
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
+  broke('Environment=CCTETHER_HOME=/other/settings');
+  assert.doesNotMatch((await sb.check()).out, /background service starts/);
+  broke(`Environment=CCTETHER_HOME=${sb.dir}`);
+  assert.match((await sb.check()).out, /background service starts/);
+});
+
+test('check knows a unit that names no folder, like the one in deploy/, for the default one', async (t) => {
+  const sb = await sandbox(t, { claude: false });
+  const dir = join(sb.env.XDG_CONFIG_HOME, 'cctether');
+  mkdirSync(dirname(sb.unitPath), { recursive: true });
+  writeFileSync(sb.unitPath, readFileSync(join(PACKAGE, '..', 'deploy', 'cctether.service'), 'utf8').replace(/^ExecStart=\S+/m, 'ExecStart=/gone/cctether'));
+  const o = { dir, env: { ...sb.env, CCTETHER_HOME: '' } };
+  initConfig(dir, { port: sb.port });
+  assert.match((await sb.check(o)).out, /isn’t running\.\n[^\n]*doesn’t exist any more: \/gone\/cctether\.[\s\S]*You wrote/);
+  // Settings in another folder have nothing to do with it.
+  assert.equal((await sb.setup({ yes: true, mode: 'ssh', service: false })).code, 0);
   assert.doesNotMatch((await sb.check()).out, /background service starts/);
 });
 
@@ -619,6 +637,11 @@ test('the command of a service unit is read as systemd reads it', () => {
   assert.deepEqual(of('ExecStart=/first\nExecStart=\nExecStart=/last daemon'), ['/last', 'daemon']);
   assert.deepEqual(of('ExecStart=${NODE} /a/%i/cctether "/a\\x20b"'), [null, null, null], 'what can’t be told isn’t guessed');
   assert.deepEqual(of('ExecStartPre=/bin/true'), []);
+  const home = (line) => unitConfigDir(`[Service]\n${line}\nExecStart=/n /c daemon\n`);
+  assert.equal(home('Environment=PATH=/usr/bin'), null);
+  assert.equal(home('Environment=CCTETHER_HOME=/x/$c'), '/x/$c');
+  assert.equal(home('Environment=A=1 "CCTETHER_HOME=/a \\"b\\" 5%%" B=2'), '/a "b" 5%');
+  assert.equal(home('Environment=CCTETHER_HOME=/first\nEnvironment = CCTETHER_HOME=%h/c'), join(homedir(), 'c'), 'the last one counts');
 });
 
 test('checkCommand, setupsOwn and setupCommand: when in doubt, nothing is said and nothing is replaced', (t) => {

@@ -409,13 +409,10 @@ export function sdQuote(s, { exec = false } = {}) {
 }
 
 /**
- * The words of a unit's ExecStart (the last one counts), as systemd would read them. null for a word
- * with something that isn't resolved here (a variable, an unusual specifier or escape).
+ * The words of a line in a unit, as systemd would read them. null for a word with something that isn't
+ * resolved here (a variable, which only Exec lines have, an unusual specifier or escape).
  */
-export function unitCommand(text, env = process.env) {
-  const lines = text.replace(/\\\n/g, ' ').match(/^ExecStart[ \t]*=.*$/gm);
-  if (!lines) return [];
-  const line = lines.at(-1).replace(/^ExecStart[ \t]*=[ \t]*[-@:+!|]*/, '');
+function unitWords(line, env, { exec = false } = {}) {
   const specifiers = { '%': '%', h: homedir(), E: env.XDG_CONFIG_HOME || join(homedir(), '.config') };
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+)/g)].map(([, a, b, c]) => {
     let known = true;
@@ -423,9 +420,15 @@ export function unitCommand(text, env = process.env) {
     const word = (a ?? b ?? c)
       .replace(/\\(.)/g, (_, ch) => ('\\"\''.includes(ch) ? ch : unknown()))
       .replace(/%(.?)/g, (_, ch) => specifiers[ch] ?? unknown())
-      .replace(/\$\$?/g, (m) => (m === '$$' ? '$' : unknown()));
+      .replace(/\$\$?/g, (m) => (!exec ? m : m === '$$' ? '$' : unknown()));
     return known ? word : null;
   });
+}
+
+/** The words of a unit's ExecStart; the last one counts. */
+export function unitCommand(text, env = process.env) {
+  const lines = text.replace(/\\\n/g, ' ').match(/^ExecStart[ \t]*=.*$/gm);
+  return lines ? unitWords(lines.at(-1).replace(/^ExecStart[ \t]*=[ \t]*[-@:+!|]*/, ''), env, { exec: true }) : [];
 }
 
 /**
@@ -437,7 +440,7 @@ export function readUnit(dir, env = process.env) {
   const path = unitFile(env);
   let text;
   try { text = readFileSync(path, 'utf8'); } catch { return null; }
-  if (resolve(unitConfigDir(text) ?? configDir({})) !== resolve(dir)) return null;
+  if (!unitServes(text, dir, env)) return null;
   const unit = { path, ours: text.startsWith(UNIT_HEADER), command: unitCommand(text, env) };
   // Changes made with `systemctl --user edit` are in files next to it, and the last ExecStart counts.
   try {
@@ -451,10 +454,19 @@ export function readUnit(dir, env = process.env) {
 }
 
 /** The config folder a unit file's service uses, if it says so (CCTETHER_HOME), else null. */
-export function unitConfigDir(content) {
-  const m = /^Environment="CCTETHER_HOME=((?:[^"\\]|\\.)*)"$/m.exec(content ?? '');
-  return m ? m[1].replace(/%%/g, '%').replace(/\\(.)/g, '$1') : null;
+export function unitConfigDir(text, env = process.env) {
+  const name = 'CCTETHER_HOME=';
+  const set = [...text.matchAll(/^Environment[ \t]*=(.*)$/gm)].flatMap(([, line]) => unitWords(line, env));
+  return set.findLast((w) => w?.startsWith(name))?.slice(name.length) ?? null;
 }
+
+/**
+ * Does the service of this unit file use the settings in `dir`? If it names no folder, it has the
+ * default one of its systemd. That reads the units in unitFile(env) only if it has the same
+ * XDG_CONFIG_HOME, and passes it on.
+ */
+export const unitServes = (text, dir, env = process.env) => (
+  resolve(unitConfigDir(text, env) ?? configDir({ XDG_CONFIG_HOME: env.XDG_CONFIG_HOME })) === resolve(dir));
 
 /**
  * The service unit. `sandbox` adds systemd's file-system protection: everything read-only except
