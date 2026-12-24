@@ -1766,15 +1766,14 @@ test('restricted pages: chrome:// in a shared tab', async () => {
   await new Promise((r) => setTimeout(r, 500));
   const w = await ok('navigate', { tab, url: `${base}/pages/delayed.html`, wait_for: { selector: '#late' } });
   assert.match(w.text, /delayed\.html.* Found an element matching "#late" after \d\.\d s\./);
-  // Taken out of the group while the page loads: cctether doesn't attach to wait.
+  // Taken out of the group while the page loads: the call ends, and cctether doesn't attach.
   await swEval(`chrome.tabs.update(${tab}, { url: 'chrome://version' })`);
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(await debuggerAttached(tab), false);
-  const pending = ok('navigate', { tab, url: `${base}/slow?ms=1500`, wait_for: { selector: '#late' } });
+  const pending = fails('navigate', { tab, url: `${base}/slow?ms=1500`, wait_for: { selector: '#late' } }, 'not_shared');
   await new Promise((r) => setTimeout(r, 400));
   await swEval(`chrome.tabs.ungroup(${tab})`);
-  const un = await pending;
-  assert.match(un.text, /The tab is no longer shared with cctether .*, so it did not wait for anything\.$/);
+  assert.match((await pending).message, /^The user took tab \d+ out of the cctether group while this call was running, which stopped it\./);
   assert.equal(await debuggerAttached(tab), false, 'not attached to a tab outside the group');
   await rejoin(tab);
 });
