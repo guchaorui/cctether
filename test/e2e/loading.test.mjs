@@ -586,6 +586,14 @@ test('evaluate while the tab waits for another page', async () => {
   assert.equal(await read(tab, 'name'), '', 'not in the new page');
   assert.ok(r.ok || r.code === 'navigated', r.text);
   assert.ok(await read(tab, 'performance.timeOrigin') !== first);
+  // Not in time: why, and that it is of no use to give it more.
+  await go(tab, `${base}/late?ms=2500`);
+  await sleep(100);
+  const text = await fails('evaluate', { tab, expression: MARK, timeout_ms: 600 }, 'timeout');
+  assert.equal(text, 'The expression did not finish within 600 ms. The tab is waiting for another page ("/late?ms=2500"), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.');
+  await until(async () => (await tabUrl(tab)).endsWith('ms=2500'), 'the new page');
+  await loaded(tab);
+  assert.equal(await read(tab, 'name'), '', 'not in the new page');
 });
 
 test('evaluate writes out what it returns', async () => {

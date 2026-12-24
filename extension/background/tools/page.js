@@ -1129,19 +1129,24 @@ export async function evaluate(ctx, args) {
     timeout: timeoutMs,
     objectGroup: group,
   };
-  const timeoutError = () => new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
+  const timeoutError = async () => {
+    const next = await chrome.tabs.get(tab.id).then((t) => t.pendingUrl, () => null);
+    // Chrome may hold everything for the page back then (see scriptContext).
+    if (next) return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page (${q(next, 300)}), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
+    return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
+  };
   let r;
   const t0 = Date.now();
   try {
     r = await s.raceDialog(s.send('Runtime.evaluate', params, { timeoutMs: timeoutMs + 500 }));
   } catch (e) {
-    if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
+    if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
     // Refused before anything ran. (A script cut off by a navigation gets "Inspected target
     // navigated or closed" instead.)
     if (e instanceof CdpError && /Cannot find context|uniqueContextId not found/i.test(e.cdpMessage)) throw await documentGone(tab.id);
     if (isContextGone(e)) throw navigatedError();
     // A script stopped by Runtime.evaluate's own `timeout` ends with a bare "Internal error".
-    if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw timeoutError();
+    if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw await timeoutError();
     throw e;
   }
   const dialogResult = (d) => ({
@@ -1155,12 +1160,12 @@ export async function evaluate(ctx, args) {
     // expression (an async function's result) comes back as is. Wait for it within the same time.
     if (!res.exceptionDetails && res.result?.subtype === 'promise' && res.result.objectId) {
       const left = timeoutMs - (Date.now() - t0);
-      if (left <= 0) throw timeoutError();
+      if (left <= 0) throw await timeoutError();
       let ar;
       try {
         ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: true }, { timeoutMs: left }));
       } catch (e) {
-        if (e instanceof ToolError && e.code === 'timeout') throw timeoutError();
+        if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
         if (isContextGone(e)) throw navigatedError();
         throw e;
       }
@@ -1170,7 +1175,7 @@ export async function evaluate(ctx, args) {
     }
     if (res.exceptionDetails) {
       const msg = exceptionToText(res.exceptionDetails);
-      if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw timeoutError();
+      if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw await timeoutError();
       throw new ToolError('js_error', `The expression threw an error.\n${untrusted(msg)}`);
     }
     const o = res.result;
