@@ -30,8 +30,14 @@ const RECONNECTING = [
   'The connection dropped, or the service started, only seconds ago, and the extension reconnects by itself: wait a few seconds and try again.',
 ].join(' ');
 
-/** With an extension older than 0.11.0: for how long another session's call makes "the current tab" doubtful. */
+/**
+ * With an extension older than 0.11.0: for how long another session's call makes "the current tab"
+ * doubtful. So does a start of the service: of the calls before that it knows nothing.
+ */
 const OTHER_SESSION_MS = 30 * 60_000;
+
+/** The longest line the service reads. */
+export const MAX_LINE = 4 * 1024 * 1024;
 
 /** A session id as `cctether mcp` sends it (SPEC §4.5). */
 export const isSessionId = (v) => typeof v === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(v);
@@ -48,11 +54,12 @@ export const isSessionId = (v) => typeof v === 'string' && /^[A-Za-z0-9-]{8,64}$
  * @param {{ busy: boolean }} [opts.uploads]  shared by all sessions of a service: one upload at a time
  * @param {string} [opts.sessionId]  goes to the extension with every call; never logged
  * @param {Map<string, number>} [opts.lastCalls]  shared by all sessions of a service: when each last called the browser
+ * @param {number} [opts.startedAt]  when the service started, and `lastCalls` with it
  * @param {() => number} [opts.now]
  */
 export function createMcpSession({
   write, browser, version, log = () => {}, unavailable = null, scriptsDir = null, uploadsDir = null, uploads = { busy: false },
-  sessionId, lastCalls = new Map(), now = Date.now,
+  sessionId, lastCalls = new Map(), startedAt = -Infinity, now = Date.now,
 }) {
   const reply = (id, result) => write(JSON.stringify({ jsonrpc: '2.0', id, result }));
   const replyError = (id, code, message) => write(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, error: { code, message } }));
@@ -83,13 +90,18 @@ export function createMcpSession({
       + 'Ask the user to update the extension; until then, use the arguments the error says it accepts.)';
   }
 
-  // An extension older than 0.11.0 ends its own timeouts with "try again", also after a click.
-  function withRetryAdvice(message, name, args) {
+  // An extension older than 0.11.0 ends its own timeouts with "try again", also after a click. And
+  // when it loses a tab, which can be after a text was typed and before Enter was pressed.
+  function withRetryAdvice({ code, message }, name, args) {
     const ext = browser?.status?.()?.info?.extension;
     const advice = retryAdvice(name, args);
     if (advice === TRY_AGAIN || (typeof ext === 'string' && compareVersions(ext, '0.11.0') >= 0)) return message;
-    return `${message} ${advice}`;
+    if (code === 'timeout') return `${message} ${advice}`;
+    return message.startsWith('cctether lost its connection to tab ') ? message.replace('Call list_tabs and try again.', () => advice) : message;
   }
+
+  /** This session was the last to name a tab, or to open one, as far as this service knows. */
+  let choseTab = false;
 
   /**
    * An extension older than 0.11.0 has one current tab for all sessions: while another session uses
@@ -101,21 +113,26 @@ export function createMcpSession({
     const st = browser?.status?.();
     const ext = st?.info?.extension;
     if (!st?.connected || (typeof ext === 'string' && compareVersions(ext, '0.11.0') >= 0)) return null;
-    if (![...lastCalls].some(([id, at]) => id !== sessionId && now() - at <= OTHER_SESSION_MS)) return null;
+    const recent = (at) => now() - at <= OTHER_SESSION_MS;
+    const others = [...lastCalls].some(([id, at]) => id !== sessionId && recent(at));
+    if (!others && (choseTab || !recent(startedAt))) return null;
     // Right after connecting it hasn't said its version yet.
     const why = ext ? `the connected extension (version ${ext}) keeps one current tab for all sessions` : 'the connected extension, whose version is not known yet, may keep one current tab for all sessions';
-    return `Nothing was done: another cctether session has used the browser in the last 30 minutes, and ${why}, so this could have acted on the other session's tab. `
+    return `Nothing was done: ${others ? 'another cctether session has used the browser in the last 30 minutes'
+      : 'the cctether service started less than 30 minutes ago and can\'t tell whether another session used the browser before that'}, and ${why}, so this could have acted on ${others ? 'the other' : 'another'} session's tab. `
       + 'Pass `tab` (ids from list_tabs). Element numbers (`ref`) belong to the tab they were read from.';
   }
 
   /** Send a call to the browser, as this session. */
-  function toBrowser(name, args, opts) {
+  async function toBrowser(name, args, opts) {
     if (browser.status?.()?.connected) {
       // Sessions come and go while the service runs for months.
       for (const [id, at] of lastCalls) if (now() - at > OTHER_SESSION_MS) lastCalls.delete(id);
       lastCalls.set(sessionId, now());
     }
-    return browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
+    const r = await browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
+    if (r.ok) choseTab = name !== 'close_tab' && (choseTab || name === 'open_tab' || args.tab !== undefined);
+    return r;
   }
 
   /** Uploads in progress in this session, by JSON-RPC request id: the client may cancel them. */
@@ -209,8 +226,7 @@ export function createMcpSession({
       const r = await toBrowser(name, args, pinned !== undefined ? { connection: pinned } : undefined);
       if (!r.ok && isUnknownToolAnswer(r.error)) return { result: errorResult(outdatedExtension(name)) };
       if (!r.ok && r.error?.code === 'bad_args') return { result: errorResult(withVersionNote(r.error.message)) };
-      if (!r.ok && r.error?.code === 'timeout') return { result: errorResult(withRetryAdvice(r.error.message, name, args)) };
-      if (!r.ok) return { result: errorResult(r.error.message) };
+      if (!r.ok) return { result: errorResult(withRetryAdvice(r.error, name, args)) };
       return { result: { content: sanitizeContent(r.data?.content) } };
     } catch (e) {
       if (e.code === 'no_browser') return { result: notConnected() };
@@ -343,23 +359,25 @@ export function sanitizeContent(content) {
  * Split a byte stream into lines, with a cap on line length. A longer line is dropped whole (up
  * to its newline), not passed on in pieces.
  */
-export function lineSplitter(onLine, { maxLine = 4 * 1024 * 1024, onOverflow } = {}) {
+export function lineSplitter(onLine, { maxLine = MAX_LINE, onOverflow } = {}) {
   let buf = '';
   let skipping = false;
   return (chunk) => {
-    buf += chunk;
-    let i;
-    while ((i = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, i);
-      buf = buf.slice(i + 1);
+    // Only the new part is searched: a long line comes in many.
+    let from = 0;
+    for (let i; (i = chunk.indexOf('\n', from)) >= 0; from = i + 1) {
+      const line = buf + chunk.slice(from, i);
+      buf = '';
       if (skipping) skipping = false;
       else if (line.length > maxLine) onOverflow?.();
       else onLine(line);
     }
+    if (skipping) return;
+    buf += chunk.slice(from);
     if (buf.length > maxLine) {
       buf = '';
-      if (!skipping) onOverflow?.();
       skipping = true;
+      onOverflow?.();
     }
   };
 }

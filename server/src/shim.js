@@ -26,7 +26,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { configDir, paths } from './config.js';
 import { connectSocket } from './control.js';
-import { createMcpSession, lineSplitter } from './mcp.js';
+import { createMcpSession, lineSplitter, MAX_LINE } from './mcp.js';
 import { createListWatch, completeList, NOTE_GRACE_MS } from './listwatch.js';
 import { MAX_FROM_EXTENSION } from './protocol.js';
 import { retryAdvice } from './retry.js';
@@ -38,6 +38,8 @@ const SYSTEMD_TIMEOUT_MS = 1000;
 // A tool result can be as large as what the extension may send (MAX_FROM_EXTENSION, e.g. a PNG
 // screenshot of a busy page): lines from the service are allowed well over that.
 const SERVICE_LINE_MAX = 2 * MAX_FROM_EXTENSION;
+/** A message of the client that is too long for the service is still read here, up to this: it needs an answer. */
+const CLIENT_LINE_MAX = 8 * MAX_LINE;
 const LIST_CHANGED = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
 
 const TIMES = {
@@ -142,13 +144,15 @@ export function runShim({
     let m;
     try { m = JSON.parse(line); } catch { return onMessage(null, line); } // whoever answers says so
     if (!Array.isArray(m)) return onMessage(m, line);
-    // One by one, so that each has its own place and can be cancelled.
+    // One by one, so that each has its own place and can be cancelled. An array among them is no
+    // message, but alone on a line it would be the next batch: it stays inside of one.
     let lines;
-    try { lines = m.map((x) => JSON.stringify(x)); } catch { return onMessage(null, line); } // nested too deep
+    try { lines = m.map((x) => JSON.stringify(Array.isArray(x) ? [x] : x)); } catch { return onMessage(null, line); } // nested too deep
     m.forEach((x, i) => onMessage(x, lines[i]));
   }
 
   function onMessage(m, line) {
+    if (line.length > MAX_LINE) return tooLong(m);
     const params = m?.params && typeof m.params === 'object' ? m.params : {};
     let req = null;
     if (typeof m?.method === 'string' && isId(m.id)) {
@@ -167,6 +171,14 @@ export function runShim({
     }
     watch.fromClient(m);
     checkTools(); // it may have waited for the end of the client's handshake
+  }
+
+  /** Answers a message that the service would hang up on. Without `m` it was too long even for here. */
+  function tooLong(m) {
+    const text = `Nothing was done: this is more than ${MAX_LINE / 1024 / 1024} MB, and the browser takes at most 1 MB. Send less (e.g. a shorter script).`;
+    const id = isId(m?.id) ? m.id : null;
+    if (id !== null && m.method === 'tools/call') writeOut(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } }));
+    else writeOut(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: text } }));
   }
 
   function give({ line, req }, to) {
@@ -275,12 +287,22 @@ export function runShim({
     try { startService(P, cliPath); } catch {}
   }
 
-  async function start() {
-    if (await look() || closing) return;
-    // Just updated, or crashed: no second service beside the one that systemd is starting again.
+  /**
+   * Start a service, unless one is there or comes by itself (just updated, or crashed: systemd
+   * starts it again). True if it did, and waiting for that service is still up to the caller.
+   */
+  async function startIfNone() {
+    const me = down;
+    const over = () => closing || sock || down !== me; // the last: it was there for a moment, and reconnect() is at it
+    if (await look() || over()) return false;
     const coming = await systemd(dir).catch(() => false);
-    if (closing || (coming && await lookFor(T.systemdStartMs))) return;
+    if (over() || (coming && await lookFor(T.systemdStartMs)) || over()) return false;
     tryStart();
+    return true;
+  }
+
+  async function start() {
+    if (!await startIfNone()) return;
     if (!await lookFor(T.startMs)) stayDown();
   }
 
@@ -306,19 +328,17 @@ export function runShim({
       await sleep(Math.max(0, Math.min(lookAt, startAt) - performance.now()));
       if (closing || down !== me) return;
       if (performance.now() >= startAt) {
-        tryStart();
+        if (!await startIfNone()) return;
         starts = Math.min(starts + 1, T.downStartsMs.length - 1);
         startAt = performance.now() + T.downStartsMs[starts];
-      }
-      if (performance.now() >= lookAt) {
-        if (await look()) return;
-        lookAt = performance.now() + T.downLookMs;
-      }
+      } else if (performance.now() < lookAt) continue; // a timer can be a little early
+      else if (await look()) return;
+      lookAt = performance.now() + T.downLookMs;
     }
   }
 
   stdin.setEncoding('utf8');
-  stdin.on('data', lineSplitter(onLine));
+  stdin.on('data', lineSplitter(onLine, { maxLine: CLIENT_LINE_MAX, onOverflow: () => tooLong(null) }));
   stdin.on('end', () => {
     closing = true;
     sock?.end();

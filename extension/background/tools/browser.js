@@ -205,8 +205,10 @@ function loadNote(st, loaded, waited, url, dialog) {
  */
 const closing = new Map();
 const CLOSING_KEY = 'closingTabs'; // chrome.storage.session
-const closingLoaded = chrome.storage.session.get(CLOSING_KEY)
-  .then((s) => { for (const id of s[CLOSING_KEY] ?? []) closing.set(id, { running: false, gone: null }); }, () => {});
+const closingLoaded = (async () => {
+  const s = await chrome.storage.session.get(CLOSING_KEY);
+  for (const id of s[CLOSING_KEY] ?? []) closing.set(id, { running: false, gone: null });
+})().catch(() => {});
 function setClosing(tabId, mark) {
   if (mark) closing.set(tabId, mark);
   else closing.delete(tabId);

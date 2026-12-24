@@ -283,8 +283,7 @@ test('oversized frames before authentication are refused', async (t) => {
   const c2 = rawClient(g.url);
   await c2.opened;
   c2.send(Buffer.alloc(2 * 1024 * 1024));
-  const code = await c2.closed;
-  assert.ok(code === 1009 || code === 1006, `closed with ${code}`);
+  assert.equal(await c2.closed, 4400);
 });
 
 test('too many unauthenticated connections at once are refused', async (t) => {

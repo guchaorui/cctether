@@ -122,6 +122,30 @@ test('what a client sends after it was turned away is not kept in memory', async
   assert.ok(kept2 < M * 25_000, `${Math.round(kept2 / M / 1000)} KB are kept for each`);
 });
 
+test('a client that sends more than a handshake takes is turned away, and not read to the end', async (t) => {
+  const gc = runInNewContext('gc');
+  const g = await startGateway({ handshakeTimeoutMs: 20_000, refusedLingerMs: 60_000 });
+  finallyClose(t, g);
+  const memory = async () => { await sleep(300); gc(); await sleep(50); gc(); return process.memoryUsage().arrayBuffers; };
+  const N = 16;
+  const clients = Array.from({ length: N }, () => tcpClient(g.port));
+  t.after(() => clients.forEach((c) => c.socket.destroy()));
+  await until(() => clients.every((c) => c.status === 101));
+  const before = await memory();
+  // A frame of a megabyte that never ends: until then it is no message anybody could refuse.
+  for (const c of clients) { c.socket.write(wsFrame(Buffer.alloc(0), { length: 1_000_000 })); c.socket.write(Buffer.alloc(999_000)); }
+  await allRefused(clients);
+  assert.equal(await clients[0].closeCode(), 4400);
+  assert.equal(g.logs.filter((l) => /^handshake failed .*: too much data$/.test(l)).length, N);
+  const kept = (await memory()) - before;
+  assert.ok(kept < N * 300_000, `${Math.round(kept / N / 1000)} KB are kept for each`);
+  // And their places are free: the next one isn't told 503.
+  const next = tcpClient(g.port);
+  t.after(() => next.socket.destroy());
+  await until(() => next.status);
+  assert.equal(next.status, 101);
+});
+
 test('refused connections take none of the 16 places: the user\'s own browser still gets in', async (t) => {
   const g = await startGateway({ refusedLingerMs: 60_000 });
   finallyClose(t, g);

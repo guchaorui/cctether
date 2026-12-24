@@ -60,7 +60,7 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
         const write = (line) => { if (!socket.destroyed) socket.write(line + '\n'); };
         ensureScriptsDir(scripts); // again here: it may have been deleted meanwhile
         ensureUploadsDir(uploadDir);
-        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads, sessionId, lastCalls });
+        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads, sessionId, lastCalls, startedAt });
         const feed = lineSplitter((line) => {
           // Not after hanging up on an over-long line: requests that came in the same chunk
           // would run (a click, say) with nobody to get the result, and be retried.

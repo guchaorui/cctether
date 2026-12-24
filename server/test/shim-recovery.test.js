@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { runShim, spawnDaemon, systemdBringsBack } from '../src/shim.js';
 import { adminRequest, connectSocket, startControl } from '../src/control.js';
 import { initConfig, paths, saveConfig } from '../src/config.js';
-import { lineSplitter } from '../src/mcp.js';
+import { createMcpSession, lineSplitter } from '../src/mcp.js';
 import { mcpToolList } from '../src/tools.js';
 import { renderUnit } from '../src/system.js';
 import { retryAdvice } from '../src/retry.js';
@@ -60,9 +60,9 @@ function shim(t, dir, { times, ...o } = {}) {
     async answer(id, ms = 5000) {
       return until(() => c.answers(id)[0], ms, `no answer to ${id}; got ${JSON.stringify(c.lines).slice(0, 1000)}`);
     },
-    async initialize() {
+    async initialize(ms) {
       c.send({ id: 'init', method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
-      return c.answer('init');
+      return c.answer('init', ms);
     },
     initialized: () => c.send({ method: 'notifications/initialized' }),
     listChanged: () => c.lines.filter((m) => m.method === 'notifications/tools/list_changed').length,
@@ -148,7 +148,7 @@ test('no service can be started: the client is answered here, and the session re
   const init = await c.initialize();
   assert.ok(init.at - t0 >= FAST.startMs, `it waited only ${init.at - t0} ms for the service it started`);
   assert.equal(c.starts.length, 1, 'one start, at once');
-  assert.ok(c.starts[0] - t0 < 200);
+  assert.ok(c.starts[0] - c.asked[0] < 200, 'systemd has none to wait for');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: true } }, 'the client hears later that the tools changed');
   c.initialized();
   c.send({ id: 'list', method: 'tools/list' });
@@ -372,15 +372,15 @@ test('after a lost connection it only looks for a while, so that several session
 
 test('systemd is bringing the service back: it gets more time before one is started here', async (t) => {
   const { svc, c } = await connected(t, { systemd: async () => true });
-  await goesAway(svc, c);
   const t0 = performance.now();
+  await goesAway(svc, c);
   c.call(1, 'read_page');
   await until(() => c.starts.length === 1);
   const took = c.starts[0] - t0;
-  assert.ok(took >= FAST.systemdMs - 50 && took < FAST.systemdMs + 400, `started one after ${took} ms`);
+  assert.ok(took >= FAST.systemdMs - 5 && took < FAST.systemdMs + 500, `started one after ${took} ms`);
   const r = await c.answer(1);
   assert.match(textOf(r), DOWN);
-  assert.ok(r.at - t0 < FAST.reconnectMs + 400, `the whole recovery took ${r.at - t0} ms`);
+  assert.ok(r.at - t0 < FAST.reconnectMs + 600, `the whole recovery took ${r.at - t0} ms`);
 
   // And if it does come back in that time, none is started.
   const b = await connected(t, { systemd: async () => true, times: { systemdMs: 5000 } });
@@ -461,8 +461,66 @@ test('down, back for a moment, and down again: it doesn\'t look and start twice 
   await sleep(100); // down again, and the first loop has not woken up yet
   const [looks, starts] = [c.looks, c.starts.length];
   await sleep(1300);
-  assert.ok(c.looks - looks <= 4, `${c.looks - looks} looks in 1.3 s, one each 0.4 s`);
+  assert.ok(c.looks - looks <= 5, `${c.looks - looks} looks in 1.3 s, one each 0.4 s and one before each start`);
   assert.ok(c.starts.length - starts <= 2, `${c.starts.length - starts} starts in 1.3 s, one each 0.6 s`);
+});
+
+test('down: before each start it looks whether the service is back, and gives systemd its time', async (t) => {
+  let there = null;
+  let coming = false;
+  const asked = [];
+  // It hardly ever looks except before a start.
+  const c = shim(t, tempDir(), {
+    times: { startMs: 20, systemdStartMs: 300, downLookMs: 60_000, downStartsMs: [200, 200] },
+    connect: async () => there,
+    systemd: async () => { asked.push(performance.now()); return coming; },
+  });
+  await c.initialize();
+  assert.equal(c.starts.length, 1);
+  coming = true;
+  await until(() => c.starts.length === 2);
+  const waited = c.starts[1] - asked[1];
+  assert.ok(waited >= 285, `systemd got ${waited} ms`); // but not forever: it may be starting something broken
+  await until(() => asked.length === 3);
+  there = fakeSocket();
+  c.call(1, 'find', { text: 'x' });
+  await until(() => there.ids().includes(1));
+  await sleep(500);
+  assert.equal(c.starts.length, 2, 'started one beside it');
+
+  // Back between two looks, with nobody asking.
+  there = null;
+  coming = false;
+  const d = shim(t, tempDir(), { times: { startMs: 20, downLookMs: 60_000, downStartsMs: [300] }, connect: async () => there });
+  await d.initialize();
+  there = fakeSocket();
+  const [looks] = [d.looks];
+  await until(() => d.looks > looks);
+  await sleep(400);
+  assert.deepEqual([d.starts.length, d.looks], [1, looks + 1]);
+});
+
+test('down, and back for a moment while systemd is asked: only one of the two that look for it starts one', async (t) => {
+  let there = null;
+  const answers = [];
+  const c = shim(t, tempDir(), {
+    times: { startMs: 20, quietMs: 20, downLookMs: 60_000, downStartsMs: [50] },
+    connect: async () => there,
+    systemd: () => (answers.length ? new Promise((done) => { answers.push(done); }) : (answers.push(null), Promise.resolve(false))),
+  });
+  await c.initialize();
+  await until(() => answers.length === 2); // stayDown() asks
+  const s = there = fakeSocket();
+  c.call(1, 'find', { text: 'x' });
+  await until(() => s.ids().includes(1));
+  there = null;
+  s.emit('close');
+  await until(() => answers.length === 3); // reconnect() asks
+  answers[1](false);
+  await sleep(50);
+  assert.equal(c.starts.length, 1);
+  answers[2](false);
+  await until(() => c.starts.length === 2);
 });
 
 test('systemdBringsBack: asks only about a unit that serves this folder, and never waits long', async (t) => {
@@ -664,8 +722,67 @@ test('messages in one JSON array are taken apart: each is held, cancelled and an
   assert.equal(textOf(await c.answer(5)), 'hover:ok');
   assert.deepEqual(next.ids(), [4, 5]);
   // What is no message is passed on too: the service says what is wrong with it.
-  assert.deepEqual(next.garbage, ['{nonsense', '7', 'null', JSON.stringify([call(6, 'drag')])]);
+  assert.deepEqual(next.garbage, ['{nonsense', '7', 'null', JSON.stringify([[call(6, 'drag')]])]);
   for (const [id, n] of [[1, 1], [2, 1], [3, 0], [4, 1], [5, 1]]) assert.equal(c.answers(id).length, n, `answers to ${id}`);
+});
+
+test('an array inside such an array is no message: the service says so, and nothing in it runs', async (t) => {
+  const { dir, svc, c } = await connected(t, { times: { quietMs: 3000 } });
+  const ran = [];
+  const browser = {
+    status: () => ({ connected: true, info: { extension: '9.9.9' } }),
+    call: async (tool) => { ran.push(tool); return { ok: true, data: { content: [{ type: 'text', text: `${tool}:ok` }] } }; },
+  };
+  const call = (id, name) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { ref: 1, ...(name === 'find' && { ref: undefined, text: 'x' }) } } });
+  await goesAway(svc, c);
+  c.raw(JSON.stringify([[call(1, 'click')], call(2, 'hover'), [[call(3, 'click')]], []]));
+  c.cancel(1);
+  // The real thing, not a stand-in: it takes an array on a line for a batch.
+  const ctl = await startControl({
+    socketPath: paths(dir).socket,
+    onAdmin: async () => ({ ok: true }),
+    onMcp(socket, rest) {
+      const s = createMcpSession({ write: (l) => socket.write(`${l}\n`), browser, version: '9.9.9' });
+      const feed = lineSplitter((l) => s.handleLine(l));
+      socket.on('data', feed);
+      if (rest) feed(rest);
+    },
+  });
+  t.after(() => ctl.close());
+  assert.equal(textOf(await c.answer(2)), 'hover:ok');
+  c.raw(JSON.stringify([[call(4, 'click')], call(5, 'find')]));
+  assert.equal(textOf(await c.answer(5)), 'find:ok');
+  assert.deepEqual(ran, ['hover', 'find']);
+  assert.equal(c.lines.filter((m) => m.id === null && m.error?.message === 'Invalid request').length, 4);
+});
+
+test('what is too long for the service is answered here, whether that is there or not', async (t) => {
+  const { svc, c } = await connected(t);
+  const long = 'x'.repeat(4.5 * 1024 * 1024);
+  const NOTHING = /^Nothing was done: this is more than 4 MB, and the browser takes at most 1 MB\. Send less/;
+  c.call(1, 'evaluate', { expression: long });
+  assert.match(textOf(await c.answer(1)), NOTHING);
+  // One in a batch, and a batch that is long only as a whole.
+  const half = 'x'.repeat(2.5 * 1024 * 1024);
+  const call = (id, text) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'type', arguments: { text } } });
+  c.raw(JSON.stringify([call(2, long), call(3, half), call(4, half)]));
+  assert.match(textOf(await c.answer(2)), NOTHING);
+  assert.equal(textOf(await c.answer(3)), 'type:ok');
+  assert.equal(textOf(await c.answer(4)), 'type:ok');
+  c.send({ id: 5, method: 'tools/list', params: { long } });
+  const r = await c.answer(5);
+  assert.equal(r.error.code, -32600);
+  assert.match(r.error.message, NOTHING);
+  // So long that nobody reads it: whose it was is not known.
+  c.raw('x'.repeat(33 * 1024 * 1024));
+  assert.match((await until(() => c.lines.find((m) => m.id === null), 10_000)).error.message, NOTHING);
+  c.call(6, 'find', { text: 'x' });
+  assert.equal(textOf(await c.answer(6)), 'find:ok');
+  assert.equal(svc.connections, 1, 'the service hung up');
+  assert.deepEqual(svc.ids().slice(-3), [3, 4, 6]);
+  await goesAway(svc, c);
+  c.call(7, 'evaluate', { expression: long });
+  assert.match(textOf(await c.answer(7)), NOTHING);
 });
 
 // ---- the end ---------------------------------------------------------------------------------
@@ -757,7 +874,7 @@ test('the real service, while another program has its port: answered in time, an
   const env = { ...process.env, CCTETHER_HOME: dir, XDG_CONFIG_HOME: join(dir, 'xdg') };
   const pids = [];
   const c = shim(t, dir, {
-    times: { startMs: 5000, quietMs: 100, reconnectMs: 1500, downLookMs: 200, downStartsMs: [1000] },
+    times: { startMs: 20_000, quietMs: 100, reconnectMs: 1500, downLookMs: 200, downStartsMs: [1000] },
     startService: (P) => pids.push(spawnDaemon(P, CLI, env)),
   });
   t.after(async () => {
@@ -767,7 +884,7 @@ test('the real service, while another program has its port: answered in time, an
     for (const pid of pids) if (alive(pid)) process.kill(pid);
     await until(() => !pids.some(alive));
   });
-  await c.initialize();
+  await c.initialize(20_000); // a new Node process, on a computer that may be busy
   c.initialized();
   c.call(1, 'list_tabs');
   assert.match(textOf(await c.answer(1)), /^No browser is connected/, 'the real service answers');

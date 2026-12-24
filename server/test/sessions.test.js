@@ -15,17 +15,19 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const roots = [];
 after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
-/** The service itself, with a browser made by hand. */
-async function service(t, info) {
-  const root = mkdtempSync(join(tmpdir(), 'cct-sess-'));
-  roots.push(root);
-  const dir = join(root, 'h');
+/** The service itself, with a browser made by hand. `dir`: that of an earlier one, which this one replaces. */
+async function service(t, info, { dir, onCall } = {}) {
+  if (!dir) {
+    const root = mkdtempSync(join(tmpdir(), 'cct-sess-'));
+    roots.push(root);
+    dir = join(root, 'h');
+  }
   const logs = [];
   const d = await runDaemon({ dir, version: '0.11.0', log: (m) => logs.push(m), port: 0, exitOnSignal: false });
   t.after(() => d.shutdown('test over'));
-  const browser = await rawBrowser(d.port, loadConfig(dir).key, { info });
+  const browser = await rawBrowser(d.port, loadConfig(dir).key, { info, onCall });
   await until(() => d.gateway.status().info);
-  return { dir, logs, browser };
+  return { dir, logs, browser, stop: () => d.shutdown('restart') };
 }
 
 /** A client on the control socket, as `cctether mcp` is one; `preamble`: what it says first. */
@@ -86,8 +88,8 @@ test('two sessions and an extension that has one current tab for all: what acts 
   const s = await service(t, { extension: '0.10.2' });
   const a = await client(t, s.dir, { session: 'session-a' });
   const b = await client(t, s.dir, { session: 'session-b' });
-  // Alone: nothing changes.
-  assert.equal((await a('read_page')).isError, false);
+  // Alone: nothing changes once it has named its tab.
+  assert.equal((await a('read_page', { tab: 4 })).isError, false);
   assert.equal((await a('click', { ref: 1 })).isError, false);
   // b comes: its click could land on the page a is reading.
   const r = await b('click', { ref: 1 });
@@ -156,6 +158,75 @@ test('the guard: only for older extensions, and only for half an hour after the 
   time += 31 * 60_000;
   assert.equal(await b('read_page', {}), 'sent');
   status = { connected: true, info: { extension: '0.10.2' } };
+  assert.equal(await a('click', { ref: 1 }), 'sent');
+});
+
+test('the service restarts, and such an extension still has another session\'s tab as the current one: nothing acts there', async (t) => {
+  // Like 0.10.2: one current tab for all, and it outlives the service.
+  let current = null;
+  const ran = [];
+  const onCall = ({ tool, args }) => {
+    if (args.tab) current = args.tab;
+    ran.push(`${tool} ${current}`);
+    return { content: [{ type: 'text', text: 'ok' }] };
+  };
+  const info = { extension: '0.10.2' };
+  let s = await service(t, info, { onCall });
+  let a = await client(t, s.dir, { session: 'session-a' });
+  let b = await client(t, s.dir, { session: 'session-b' });
+  await a('click', { ref: 1, tab: 1 });
+  await b('click', { ref: 1, tab: 2 });
+  await s.stop();
+  s = await service(t, info, { onCall, dir: s.dir });
+  a = await client(t, s.dir, { session: 'session-a' });
+  b = await client(t, s.dir, { session: 'session-b' });
+  const refused = /^Nothing was done: the cctether service started less than 30 minutes ago and can't tell whether another session used the browser before that, and the connected extension \(version 0\.10\.2\) keeps one current tab for all sessions, so this could have acted on another session's tab\. Pass `tab` /;
+  assert.match((await a('click', { ref: 1 })).text, refused);
+  // To look is always possible, but what it sees may be the other one's tab.
+  assert.equal((await a('read_page')).isError, false);
+  assert.match((await a('type', { ref: 1, text: 'x' })).text, refused);
+  assert.deepEqual(ran.splice(0), ['click 1', 'click 2', 'read_page 2']);
+  // Once it has named its tab, it goes on as always.
+  await a('click', { ref: 1, tab: 1 });
+  await a('click', { ref: 1 });
+  assert.match((await b('click', { ref: 1 })).text, /^Nothing was done: another cctether session has used the browser/);
+  assert.deepEqual(ran, ['click 1', 'click 1']);
+});
+
+test('after a start of the service: how long, and what makes the current tab a session\'s own', async () => {
+  let time = 1_000_000;
+  let extension = '0.10.2';
+  let answer = { ok: true, data: { content: [] } };
+  const mk = () => {
+    const out = [];
+    const browser = { status: () => ({ connected: true, info: { extension } }), call: async () => answer };
+    const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.11.0', sessionId: 'session-a', startedAt: 1_000_000, now: () => time });
+    return async (name, args = {}) => {
+      await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }));
+      return /^Nothing was done: the cctether service started/.test(out.at(-1).result.content[0].text) ? 'refused' : 'sent';
+    };
+  };
+  let a = mk();
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  // A tab it opened is its own, until it closes it.
+  await a('open_tab');
+  assert.equal(await a('click', { ref: 1 }), 'sent');
+  await a('close_tab', { tab: 3 });
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  // It named a tab that isn't there: the current one is still any.
+  answer = { ok: false, error: { code: 'no_tab', message: 'There is no tab with id 9.' } };
+  await a('click', { ref: 1, tab: 9 });
+  answer = { ok: true, data: { content: [] } };
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  // Half an hour later no session from before is at it any more.
+  time += 30 * 60_000;
+  assert.equal(await a('click', { ref: 1 }), 'refused');
+  time += 1;
+  assert.equal(await a('click', { ref: 1 }), 'sent');
+  // An extension with a current tab for each session: nothing of this.
+  time = 1_000_000;
+  extension = '0.11.0';
+  a = mk();
   assert.equal(await a('click', { ref: 1 }), 'sent');
 });
 

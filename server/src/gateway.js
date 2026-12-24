@@ -17,6 +17,8 @@ import { hideAndLimit } from './logins.js';
 /** Max size of one WebSocket frame in either direction. Bigger messages arrive as fragments. */
 export const MAX_FRAME = 1024 * 1024;
 const MAX_HANDSHAKE_MESSAGE = 2048;
+/** All that a client has to send before it is let in are two such messages: whoever sends more is not read on. */
+const MAX_HANDSHAKE_BYTES = 8 * 1024;
 const MAX_PENDING_HANDSHAKES = 16;
 /** A connection that was turned away is cut off after this, if it hasn't closed by then. */
 const REFUSED_LINGER_MS = 1000;
@@ -248,6 +250,7 @@ export class Gateway extends EventEmitter {
     let state = 'hello';
     let cn;
     let sn;
+    let bytes = 0;
 
     const finish = () => {
       if (done) return;
@@ -255,6 +258,7 @@ export class Gateway extends EventEmitter {
       this.#pendingHandshakes--;
       clearTimeout(timer);
       ws.off('message', onMessage);
+      socket.off('data', onBytes);
     };
     const fail = (why, { count = true, code = CLOSE.protocolError, error } = {}) => {
       if (done) return;
@@ -308,7 +312,14 @@ export class Gateway extends EventEmitter {
       }));
     };
 
+    // A frame is kept in memory until all of it is here, and it may say that it has a megabyte.
+    const onBytes = (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_HANDSHAKE_BYTES) fail('too much data');
+    };
+
     ws.on('message', onMessage);
+    socket.on('data', onBytes);
     // A client that hangs up after reading our challenge is usually the extension refusing a
     // server whose proof didn't match its key — not an attack, so it is not counted.
     ws.on('close', () => finish());

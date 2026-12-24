@@ -127,6 +127,18 @@ test('an older extension says "try again" after a click that timed out: the advi
   }
   // From 0.11.0 on the extension says it itself.
   assert.equal(await session(timedOut, '0.11.0')('click', { ref: 1 }), words);
+  // It lost the tab, maybe between the text and Enter: also "try again". (Its notes are kept.)
+  const lost = 'cctether lost its connection to tab 5 (the tab was closed, crashed or navigated to a page extensions can\'t control).';
+  const note = '\nNote: the dark color scheme set with set_color_scheme ended.';
+  const gone = { ok: false, error: { code: 'no_tab', message: `${lost} Call list_tabs and try again.${note}` } };
+  for (const [tool, args] of [['type', { text: 'x', submit: true }], ['click', { ref: 1 }], ['navigate', { url: 'https://example.com' }]]) {
+    assert.equal(await session(gone, '0.10.2')(tool, args), `${lost} ${retryAdvice(tool, args)}${note}`);
+  }
+  for (const [ext, tool] of [['0.10.2', 'read_page'], ['0.10.2', 'mute_tab'], ['0.11.0', 'press_key']]) {
+    assert.equal(await session(gone, ext)(tool, tool === 'press_key' ? { key: 'a' } : {}), gone.error.message, `${ext} ${tool}`);
+  }
+  const none = { ok: false, error: { code: 'no_tab', message: '3 tabs are shared and none of them is the current tab. Call list_tabs and pass `tab`.' } };
+  assert.equal(await session(none, '0.10.2')('click', { ref: 1 }), none.error.message);
   // Other errors are passed on as they are.
   const other = { ok: false, error: { code: 'not_found', message: 'No element.' } };
   assert.equal(await session(other, '0.10.2')('click', { ref: 1 }), 'No element.');

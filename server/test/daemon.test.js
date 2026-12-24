@@ -169,7 +169,7 @@ test('after hanging up on an over-long line, the service runs nothing else that 
   await sleep(300);
   assert.deepEqual(calls, []);
   // Others are not affected.
-  const r = await mcp.request('tools/call', { name: 'click', arguments: { selector: 'a' } });
+  const r = await mcp.request('tools/call', { name: 'click', arguments: { selector: 'a', tab: 1 } });
   assert.equal(r.result.content[0].text, 'done');
   assert.deepEqual(calls, ['click']);
 });

@@ -454,7 +454,7 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
     else {
       if (how === 'leave' || how === 'back') {
         assert.equal(r.code, 'not_shared', `${where}: ${r.text}`);
-        assert.match(r.text, how === 'back' ? /It is shared again now\./ : /ask the user to share it|left the cctether group/, where);
+        assert.match(r.text, how === 'back' ? /It is shared again now\./ : /[Aa]sk the user to share it|left the cctether group/, where);
       } else {
         assert.equal(r.code, 'paused', `${where}: ${r.text}`);
         // (Not kept waiting by what is held, a call can end between the pause and the resuming.)
@@ -912,7 +912,8 @@ test('input on one tab: one call after the other, in time or not at all', async 
   assert.ok((await two).ok);
   assert.deepEqual(await inPage(tab, '[a.value, b.value]'), ['first', 'second']);
 
-  // A dialog opens while calls wait: it can be answered at once, and they go on.
+  // A dialog opens while calls wait: one that waits for its turn is told so (its caller may be the
+  // one to answer it), which can be done at once; the one whose turn it is goes on.
   await hold('tabs\\.get', 2); // 1: whose tab, 2: its address before the click
   const click = call('click', { tab, selector: '#go' }, S(10));
   await held();
@@ -920,9 +921,11 @@ test('input on one tab: one call after the other, in time or not at all', async 
   await waits(2);
   await inPage(tab, 'setTimeout(() => alert("Hello")), 1');
   await until(() => sw.evaluate(`!!self.cctether.existingSession(${tab}).dialog`), 'the dialog');
+  const told = await waiting;
+  assert.equal(told.code, 'dialog_open', told.text);
   assert.match(await ok('handle_dialog', { tab, accept: true }, S(11)), /^Accepted the alert dialog "Hello"/);
   await letGo();
-  for (const r of [await click, await waiting]) assert.ok(r.ok, r.text);
+  assert.match((await click).text, /^Clicked button "Go"/);
 });
 
 test('a dialog in the middle of a click or a key press: the rest of it comes when the dialog is closed, before anything else', async () => {

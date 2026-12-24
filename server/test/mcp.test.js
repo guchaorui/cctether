@@ -233,9 +233,17 @@ test('lineSplitter handles split chunks and overflow', () => {
   feed('fghijk\nyes\n');
   assert.equal(overflow, 3);
   assert.deepEqual(lines, ['abc', 'de', 'ok', 'fine', 'yes']);
-  // Exactly at the limit is fine.
+  // Exactly at the limit is fine, also in many pieces.
   feed('0123456789\n');
   assert.deepEqual(lines.at(-1), '0123456789');
+  for (const c of 'abcdefghij\n\nz') feed(c);
+  assert.deepEqual(lines.slice(-2), ['abcdefghij', '']);
+  // Several lines in a chunk that begins in the middle of a too long one.
+  feed('y'.repeat(20));
+  feed('y\nw\nv\nu');
+  feed('\n');
+  assert.equal(overflow, 4);
+  assert.deepEqual(lines.slice(-3), ['w', 'v', 'u']);
 });
 
 test('evaluate file: the service reads the script and sends it as expression', async (t) => {
