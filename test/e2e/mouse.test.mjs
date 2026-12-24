@@ -577,8 +577,10 @@ test('an id or class that reads like words of the answer is quoted', async () =>
 
 test('an entry of something that is sliding in is pressed once it has arrived', async () => {
   await open('/slide');
-  for (const wait of [0, 40, 80, 120]) {
-    await inPage(`setTimeout(go, ${wait}), 1`);
+  // It begins before cctether looks where the entry is, or right after. (Not between the last look and the
+  // press: nobody could follow that, and with a time to wait it was a matter of luck.)
+  for (const begins of [() => inPage('setTimeout(go), 1'), () => meanwhile('clickPoint', 'go()')]) {
+    await begins();
     assert.match(await ok('click', { selector: '#m5' }), /^Clicked link "Entry 5" at \(\d+, \d+\)\./);
     assert.deepEqual(await got(), ['m5']);
   }
