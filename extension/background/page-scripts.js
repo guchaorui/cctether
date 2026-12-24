@@ -1634,21 +1634,30 @@ export function cctetherPageLib() {
     return false;
   }
 
+  /** Scroll el in, also when a scrolling box around it cuts it off (an option far down a list) while the viewport doesn't. */
+  function scrollIn(el) {
+    const r0 = el.getBoundingClientRect();
+    if (!fullyVisible(el) || cutOff(clipBy(scrollers(el), r0), r0)) scrollIntoViewCentered(el);
+  }
+
   /** Scroll the element into view and pick the point a user would click. late: see isLate. */
   function point(o) {
     const el = resolve(o);
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
     const late = isLate(el);
-    // Also scroll it in when a scrolling box around it cuts it off (an option far down a list),
-    // even if that part of the box is inside the viewport.
-    const r0 = el.getBoundingClientRect();
-    if (!fullyVisible(el) || cutOff(clipBy(scrollers(el), r0), r0)) scrollIntoViewCentered(el);
+    scrollIn(el);
     return { ...pointOf(el), late };
   }
 
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
+    const { hit, box, ...p } = measure(el);
+    return p;
+  }
+
+  /** pointOf(), with what is on top there (hit) and the part of el that can be seen (box). */
+  function measure(el) {
     const rects = [...el.getClientRects()].filter((x) => x.width > 0 && x.height > 0);
     if (!rects.length || !rendered(el)) {
       return ERR('no_element', `${labelIn(el)} is not visible (hidden or zero size). Check it with find, or wait_for it to appear.`);
@@ -1678,12 +1687,13 @@ export function cctetherPageLib() {
       const viaLabel = el.labels && [...el.labels].some((l) => composedContains(l, hit));
       if (!viaLabel) covered = shortDesc(hit) + inFrame(hit);
     } else if (!hit && framed) covered = 'nothing that cctether can see';
-    return { x, y, desc: labelIn(el), covered, ref: ref(el), doc: docToken, framed };
+    return { x, y, desc: labelIn(el), covered, ref: ref(el), doc: docToken, framed, hit, box };
   }
 
   /**
    * Right before pressing at (x, y), with no scrolling: is o.ref's element still the one on top
-   * at that very point, unchanged and where it was? { why: null } if so, else why not.
+   * at that very point, and unchanged? (It may have moved a little under the mouse.)
+   * { why: null } if so, else why not.
    */
   function pressCheck(o) {
     const el = resolve({ ref: o.ref, doc: o.doc });
@@ -1691,11 +1701,10 @@ export function cctetherPageLib() {
     const p = pointOf(el);
     if (p.__error) return { why: 'it is no longer visible' };
     if (p.desc !== o.desc) return { why: `it changed (now ${p.desc})` };
-    if (Math.abs(p.x - o.x) > 2 || Math.abs(p.y - o.y) > 2) return { why: 'it moved' };
     const hit = deepElementFromPoint(o.x, o.y);
-    const onIt = !!hit && (landsIn(el, hit, o.x, o.y) || (!!el.labels && [...el.labels].some((l) => composedContains(l, hit))));
-    if (!onIt) return { why: `${hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see'} came on top of it` };
-    return { why: null };
+    if (hit && (landsIn(el, hit, o.x, o.y) || (!!el.labels && [...el.labels].some((l) => composedContains(l, hit))))) return { why: null };
+    if (Math.abs(p.x - o.x) > 2 || Math.abs(p.y - o.y) > 2) return { why: 'it moved' };
+    return { why: `${hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see'} came on top of it` };
   }
 
   /** Like point(), without scrolling: where the element is now (drag measures its end with it). */
@@ -1704,6 +1713,273 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
     return pointOf(el);
+  }
+
+  // ---- clicks on an element (SPEC §5.2) --------------------------------------------------------
+  // A press belongs to the first control from what is on top at the point outwards. That one must be
+  // the one that is meant, and not a link in a label, a button in the middle of a card, something
+  // that shows up over a row under the mouse, or a bar that stays while the page scrolls.
+
+  /** Kinds that kindOf only guesses, or that are no control to press. */
+  const NO_CONTROL = new Set(['clickable', 'focusable', 'iframe', 'video', 'audio']);
+  /** Is el certainly a control of its own? (A link in a text that can be edited is a part of the text.) */
+  function isControl(el) {
+    const kind = kindOf(el);
+    return !!kind && !NO_CONTROL.has(kind) && !(el.isContentEditable && el.parentElement?.isContentEditable);
+  }
+
+  /** The node around n as things are shown: what is in a slot is in the component. */
+  const outward = (n) => n.assignedSlot || upNode(n);
+  /** The control that el is, or that it is the label of. */
+  const controlBy = (el) => (isControl(el) ? el : el.localName === 'label' ? labelled(el) : null);
+
+  /** The control a press on hit goes to, or null. */
+  function controlAt(hit) {
+    for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) {
+      const c = n.nodeType === 1 && controlBy(n);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  /**
+   * What a press at (x, y), where `hit` is on top, goes through on its way to el or to a label of
+   * it: these elements, innermost first. null: it doesn't come to el.
+   */
+  function wayTo(el, hit, x, y) {
+    const from = (to) => {
+      const way = [];
+      for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) {
+        if (n === to) return way;
+        if (n.nodeType === 1) way.push(n);
+      }
+      return null;
+    };
+    if (landsIn(el, hit, x, y)) return from(el) ?? [];
+    for (const l of (hit && el.labels) || []) {
+      const way = from(l);
+      if (way) return way;
+    }
+    return null;
+  }
+
+  /** The other control in el (or in its label) that would take a press which goes this way, or null. */
+  function takenBy(el, way) {
+    for (const n of way) {
+      const c = controlBy(n);
+      if (c) return c === el || c === labelled(el) ? null : c;
+    }
+    return null;
+  }
+
+  const TO_FILL = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'select']);
+  const TO_TICK = new Set(['checkbox', 'radio', 'switch', 'option', 'menuitemcheckbox', 'menuitemradio']);
+  const BIG_PICTURE = 48;
+
+  /** Is there another control in el than c (and what is in it, or around it)? */
+  function hasOthers(el, c) {
+    let n = 0;
+    const inner = c.ownerDocument === el.ownerDocument ? [] : [c.ownerDocument.documentElement];
+    for (const root of [el, ...inner]) {
+      for (const d of allInside(root)) {
+        if (++n > 5000) return true;
+        if (isControl(d) && !composedContains(c, d) && !composedContains(d, c) && rendered(d)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Are el and the control c in it one thing to whoever clicks: a box and the field in it, or a
+   * wrapper (a menu entry, a component) around the one control that says all that it says?
+   */
+  function oneThing(el, c) {
+    const kinds = [kindOf(el), kindOf(c)];
+    if ([TO_FILL, TO_TICK].some((set) => kinds.every((k) => set.has(k)))) return true;
+    if (el.localName === 'label' && labelled(el)) return false;
+    const name = accName(c);
+    const given = textOfIds(el, el.getAttribute('aria-labelledby') || '') || norm(el.getAttribute('aria-label'));
+    if (given && given !== name) return false;
+    const text = norm(textOf(el));
+    if (text && text !== name && !shows(c, text)) return false;
+    const picture = (x) => { const r = x.getBoundingClientRect(); return r.width >= BIG_PICTURE && r.height >= BIG_PICTURE && !composedContains(c, x); };
+    return ![...el.querySelectorAll('img,svg,canvas,video')].some(picture) && !hasOthers(el, c);
+  }
+
+  /**
+   * Where else in the part of el that can be seen a press goes to el itself, not to a control in it
+   * like c, which has its middle: { x, y }, or { all }: whether c is everywhere that el is.
+   */
+  function freeSpot(el, box, c) {
+    const [w, h] = [box.right - box.left, box.bottom - box.top];
+    const at = (fx, fy) => [
+      Math.max(box.left + Math.min(8, w / 4), Math.min(box.right - Math.min(8, w / 4), box.left + w * fx)),
+      Math.max(box.top + Math.min(8, h / 4), Math.min(box.bottom - Math.min(8, h / 4), box.top + h * fy)),
+    ];
+    const spots = [[0, 0.5], [1, 0.5], [0.5, 0], [0.5, 1], [0, 0], [1, 0], [0, 1], [1, 1], [0.25, 0.5], [0.75, 0.5]];
+    // An entry of a tree holds the entries under it: the part that is its own is at the top.
+    if (kindOf(c) === kindOf(el)) spots.unshift([0.5, 0], [0.25, 0]);
+    let maybe = null; // free, but on something that may be a control (a star with a script)
+    let all = true;
+    for (const [fx, fy] of spots) {
+      const [x, y] = at(fx, fy);
+      const way = wayTo(el, deepElementFromPoint(x, y), x, y);
+      if (!way) continue;
+      const taken = takenBy(el, way);
+      if (taken !== c) all = false;
+      if (taken) continue;
+      if (!way.some(kindOf)) return { x, y };
+      maybe ??= { x, y };
+    }
+    return maybe ?? { all };
+  }
+
+  /**
+   * What lies over el at `hit` and doesn't scroll with the page: a fixed or sticky bar, a dialog,
+   * something in the browser's top layer. { bar, mayClear }: whether scrolling can bring el out from
+   * under it. null: something else.
+   */
+  function barOver(el, hit, x) {
+    let bar = null;
+    let mayClear = true;
+    for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) {
+      if (n.nodeType !== 1) continue;
+      if (composedContains(n, el)) break;
+      const onTop = n.matches(':modal, :popover-open, :fullscreen');
+      if (onTop || n.getAttribute('aria-modal') === 'true') mayClear = false;
+      if (onTop || isDialog(n) || /fixed|sticky/.test(getComputedStyle(n).position)) bar = n;
+    }
+    if (!bar) return null;
+    for (let p = el; p && mayClear; p = parentX(p)) if (getComputedStyle(p).position === 'fixed') mayClear = false;
+    if (mayClear) { // Is it also where el would come to?
+      const c = meet(viewport(), shift(clipBy(scrollers(el), INF), docOffset(el.ownerDocument)));
+      const there = deepElementFromPoint(x, (c.top + c.bottom) / 2);
+      if (there && composedContains(bar, there)) mayClear = false;
+    }
+    return { bar, mayClear };
+  }
+
+  /**
+   * Is the link c only a preview of what the link `from` leads to: it lies over all of `box`, leads
+   * to the same web page, and says nothing that el doesn't? Sites lay one over a thumbnail under
+   * the mouse. (The address alone doesn't tell: "Delete" may have the one of the entry.)
+   */
+  function previews(c, from, el, box, hit) {
+    if (c.localName !== 'a' || from?.localName !== 'a' || c.href !== from.href || !/^https?:/.test(c.href)) return false;
+    const page = (url) => url.split('#')[0];
+    if (page(c.href) === page(c.ownerDocument.URL)) return false;
+    const says = (n) => [norm(textOf(n)), accName(n)];
+    const known = [...says(el), ...says(from)].join(' ').toLowerCase();
+    if (!says(c).every((t) => known.includes(t.toLowerCase()))) return false;
+    return [c, hit].some((n) => {
+      const r = topRect(n);
+      return r.left <= box.left + 2 && r.top <= box.top + 2 && r.right >= box.right - 2 && r.bottom >= box.bottom - 2;
+    });
+  }
+
+  /** The link el is in or is, or null. */
+  function linkAround(el) {
+    let n = el;
+    while (n && !(n.localName === 'a' && n.hasAttribute('href'))) n = parentOf(n);
+    return n;
+  }
+
+  /** How a message names a control that Claude may want instead. */
+  const named = (c) => `${labelIn(c)} (ref ${ref(c)})`;
+  const IF_MEANT = 'If you mean that one, click it by its ref.';
+
+  /**
+   * Where to click el: like point(), and so that el itself gets the click. A bar that lies over it
+   * is avoided by scrolling once more; if another control has its middle, another spot of it is
+   * taken. Further fields of the answer:
+   * - refuse: why there is no such place (then nothing may be pressed);
+   * - ctl: the control a press there goes to (its number), and rival: its name if it lies over el;
+   * - cx, cy: el's middle, to tell whether it has moved;
+   * - note: what the result has to add.
+   */
+  function clickPoint(o) {
+    const el = resolve(o);
+    if (el.__error) return el;
+    if (!plainDoc(el.ownerDocument)) return transformedError(el);
+    const late = isLate(el);
+    scrollIn(el);
+    let m = measure(el);
+    if (m.__error) return m;
+    let over = m.covered ? barOver(el, m.hit, m.x) : null;
+    const scrolled = !!over?.mayClear;
+    if (scrolled) {
+      scrollIntoViewCentered(el);
+      m = measure(el);
+      if (m.__error) return m;
+      over = m.covered ? barOver(el, m.hit, m.x) : null;
+    }
+    const { hit, box, ...p } = m;
+    const ctl = controlAt(hit);
+    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, cx: p.x, cy: p.y, refuse: null, note: '' };
+    if (p.covered) {
+      if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
+        const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
+        out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it and does not scroll with the page${scrolled ? ' (scrolling did not bring it out)' : ''}, ${what}. `
+          + `Close or move what covers it first (look at a screenshot).${isFrameEl(hit) ? '' : ` ${IF_MEANT}`}`;
+      } else if (ctl && !composedContains(ctl, el) && !previews(ctl, linkAround(el), el, box, hit)) out.rival = named(ctl);
+      return out;
+    }
+    const taken = takenBy(el, wayTo(el, hit, p.x, p.y) ?? []);
+    if (!taken || oneThing(el, taken)) return out;
+    const field = labelled(el);
+    if (field || (kindOf(el) && !isFrameEl(el)) || getComputedStyle(el).cursor === 'pointer') { // something to click itself
+      const spot = freeSpot(el, box, taken);
+      if (spot.x != null) {
+        const at = controlAt(deepElementFromPoint(spot.x, spot.y));
+        return { ...out, x: spot.x, y: spot.y, ctl: at && ref(at), note: `Not in its middle, as ${labelIn(taken)} is there.` };
+      }
+      // A link stretched over all of a card is what any click on the card gets.
+      if (field || !spot.all || kindOf(taken) !== 'link') {
+        out.refuse = `Did not click ${p.desc}: ${named(taken)} in it would get the click, and there is no free spot next to that. ${IF_MEANT}`;
+        return out;
+      }
+    } else if (kindOf(taken) !== 'link' && hasOthers(el, taken)) {
+      out.refuse = `Did not click ${p.desc}: it holds several controls, and ${named(taken)} in its middle would get the click. ${IF_MEANT} Else pass the ref of the right one (read_page with mode "interactive" and this selector lists them).`;
+      return out;
+    }
+    out.note = `${labelIn(taken)} in it got the click.`;
+    return out;
+  }
+
+  const isOff = (el) => disabled(el) || el.getAttribute('aria-disabled') === 'true';
+
+  /**
+   * After the mouse went to o.x, o.y and right before the press, with no scrolling: does the click
+   * still go where clickPoint (whose answer o is) said? { why } if not. { moved: true }: the element
+   * isn't there any more, measure again. Else covered (what gets the click if something is over it)
+   * and off (it is disabled). o.strict: nothing may be over it.
+   */
+  function clickCheck(o) {
+    const el = resolve({ ref: o.ref, doc: o.doc });
+    if (el.__error && o.doc !== docToken) return el;
+    const hit = deepElementFromPoint(o.x, o.y);
+    const ctl = controlAt(hit);
+    const same = !!ctl && ref(ctl) === o.ctl;
+    const what = hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see';
+    if (el.__error || !rendered(el)) { // e.g. one text of a button takes the place of another
+      return same && !o.strict ? { covered: what, off: isOff(ctl) } : { why: `it went away (${what} is there now)` };
+    }
+    const m = measure(el);
+    const way = wayTo(el, hit, o.x, o.y);
+    const from = refEl(o.ctl) ?? linkAround(el);
+    const newOne = (c) => ref(c) !== o.ctl && !(m.box && previews(c, from, el, m.box, hit));
+    const would = (c, how) => ({ why: `${named(c)} ${how}`, meant: IF_MEANT });
+    if (way) {
+      const taken = takenBy(el, way);
+      if (taken && newOne(taken)) return would(taken, 'showed up in it');
+      const desc = labelIn(el);
+      if (o.strict && desc !== o.desc) return { why: `it changed (now ${desc})` };
+      return { covered: null, off: isOff(el) || (!!ctl && isOff(ctl)) };
+    }
+    if (m.__error || Math.abs(m.x - o.cx) > 2 || Math.abs(m.y - o.cy) > 2) return { moved: true };
+    if (o.strict) return { why: `${what} came on top of it` };
+    if (ctl && !composedContains(ctl, el) && newOne(ctl)) return would(ctl, 'came on top of it');
+    return { covered: what, off: false };
   }
 
   // ---- drag ------------------------------------------------------------------------------------
@@ -1751,7 +2027,8 @@ export function cctetherPageLib() {
       return ERR('bad_args', `(${o.x}, ${o.y}) is outside the viewport, which is ${W}×${H} CSS pixels. Scroll first, or use ref/selector.`);
     }
     const hit = deepElementFromPoint(o.x, o.y);
-    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H };
+    const ctl = controlAt(hit);
+    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl) };
   }
 
   function elementRect(o) {
@@ -3033,7 +3310,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickCheck, at, elementRect, metrics, shotCheck, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
     focus, focusedOn, active, pinnedKind, checkFocus, checkReady, valueOf, selectOption,
