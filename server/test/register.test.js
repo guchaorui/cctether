@@ -18,7 +18,13 @@ const PACKAGE = dirname(dirname(CLI));
 /** Files of an imitated computer, under a temporary root. */
 function layout(t) {
   const root = mkdtempSync(join(tmpdir(), 'cct-reg-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(async () => {
+    // A service that a test started in c/ is asked to stop through its socket, so before that goes.
+    const { socket } = paths(join(root, 'c'), {});
+    await adminRequest(socket, { cmd: 'stop' });
+    await until(async () => !(await adminRequest(socket, { cmd: 'status' }))?.ok, 10_000);
+    rmSync(root, { recursive: true, force: true });
+  });
   const at = (p) => join(root, p);
   const link = (p, target) => { mkdirSync(dirname(at(p)), { recursive: true }); symlinkSync(target, at(p)); return at(p); };
   const script = (p, text) => { mkdirSync(dirname(at(p)), { recursive: true }); writeFileSync(at(p), text, { mode: 0o755 }); return at(p); };
@@ -171,7 +177,6 @@ test('the registered command serves an MCP client that has no PATH but /usr/bin:
   const { cmd } = l.registers({ node, path: ['.nvm/versions/node/v24.1.0/bin'] });
   const env = { HOME: l.root, CCTETHER_HOME: l.at('c') };
   assert.equal(bare([...cmd.slice(0, -1), 'init', '--port', String(await freePort())], env).status, 0);
-  t.after(() => adminRequest(paths(l.at('c'), {}).socket, { cmd: 'stop' }));
   const c = spawn(cmd[0], cmd.slice(1), { env: { PATH: '/usr/bin:/bin', ...env } });
   let said = '';
   c.stdout.on('data', (d) => { said += d; });
