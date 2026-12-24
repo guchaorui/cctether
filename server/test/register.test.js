@@ -168,7 +168,7 @@ test('the registered command serves an MCP client that has no PATH but /usr/bin:
   const l = layout(t);
   const node = l.node('.nvm/versions/node/v24.1.0/bin/node');
   l.npmInstall('.nvm/versions/node/v24.1.0');
-  const { cmd } = l.registers({ node });
+  const { cmd } = l.registers({ node, path: ['.nvm/versions/node/v24.1.0/bin'] });
   const env = { HOME: l.root, CCTETHER_HOME: l.at('c') };
   assert.equal(bare([...cmd.slice(0, -1), 'init', '--port', String(await freePort())], env).status, 0);
   t.after(() => adminRequest(paths(l.at('c'), {}).socket, { cmd: 'stop' }));
@@ -234,6 +234,7 @@ test('setup leaves every other entry alone with --yes, and asks without', async 
     'more arguments': { type: 'stdio', command: there, args: ['mcp', '--x'], env: w.own },
     'another field': { type: 'stdio', command: there, args: ['mcp'], env: w.own, timeout: 5000 },
     'another copy that is there': { type: 'stdio', command: process.execPath, args: [copy, 'mcp'], env: w.own },
+    'an argument that is no file yet': { type: 'stdio', command: process.execPath, args: ['/no/such/output.log', 'mcp'], env: w.own },
     npx: { type: 'stdio', command: 'npx', args: ['cctether', 'mcp'], env: w.own },
   };
   for (const [name, entry] of Object.entries(kept)) {

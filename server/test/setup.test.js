@@ -296,6 +296,17 @@ test('setup from npx installs cctether first (or explains why it can’t)', asyn
   assert.match(out, /isn’t on your PATH/);
   assert.match(out, new RegExp(`claude mcp add -s user cctether -e CCTETHER_HOME=\\S+ -- ${join(prefix, 'bin', 'cctether').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} mcp`));
 
+  // With a node next to it (nvm, for example) both are named, and it isn't installed again.
+  symlinkSync(process.execPath, join(prefix, 'bin', 'node'));
+  calls.length = 0;
+  const lines1 = [];
+  assert.equal(await runSetup({
+    dir: sb.dir, version: VERSION, cliPath: npx.cliPath, self: npx, opts: { yes: true, mode: 'local' }, env,
+    platform: 'linux', runFn, write: (l) => lines1.push(l), interactive: false, ask: async () => '',
+  }), 0);
+  assert.ok(lines1.join('\n').includes(` -- ${join(prefix, 'bin', 'node')} ${join(prefix, 'bin', 'cctether')} mcp\n`));
+  assert.ok(!calls.some((c) => c.startsWith('npm install')));
+
   // Declining the install stops setup before anything else happens (an empty npm folder this time)
   const emptyPrefix = join(sb.root, 'npm-empty');
   mkdirSync(emptyPrefix);

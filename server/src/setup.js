@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, constants as fsc } from 'node:fs';
 import { open, statfs } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -503,13 +503,13 @@ async function registerWithClaude({ t, out, yn, runFn, env, self, cmd, dir, cust
   const old = current.command === undefined ? String(current.raw.url ?? '?') : shellJoin(words);
   // The files of an entry that setup itself made, and nobody changed since.
   const own = sys.setupsOwn(current.raw, wantEnv);
-  const gone = words.slice(0, 2).find((w) => w && isAbsolute(w) && sys.isGone(w));
+  const gone = sys.checkCommand([current.command ?? null, ...current.args], { cliPath: self.cliPath, version: null })?.gone;
   // The same cctether, only without its node: what setup registered before 0.11.0.
   const oldForm = own && !own.node && self.pair && sys.sameFile(own.cctether, self.cliPath);
   if (!oldForm && !(yes && own && gone)) {
     // Someone set this up differently on purpose, maybe: --yes doesn't replace it.
     if (yes) {
-      out.line(gone ? t('claude.keptGone', { old, path: gone, new: shellJoin(cmd) }) : t('claude.keptYes', { old, new: shellJoin(cmd) }));
+      out.line(gone ? t('claude.keptGone', { old, path: gone }) : t('claude.keptYes', { old, new: shellJoin(cmd) }));
       return !gone;
     }
     if (gone) out.line(t('claude.isGone', { path: gone }));
