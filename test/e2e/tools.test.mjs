@@ -2843,6 +2843,12 @@ test('drag: HTML drag and drop, mouse and pointer drags, a frame, and the refusa
   e = await fails('click', { tab, selector: '#zone' }, 'busy');
   assert.match(e.message, /A drag is in progress on tab \d+/);
   assert.ok((await held).ok);
+  // Nor does it wait for another call.
+  const other = call('evaluate', { tab, expression: 'new Promise((r) => setTimeout(r, 1000))' });
+  await new Promise((res) => setTimeout(res, 300));
+  e = await fails('drag', { tab, from: { selector: '#box' }, to: { dx: 10, dy: 0 } }, 'busy');
+  assert.equal(e.message, `Not done: another call is still running on tab ${tab}, and drag needs the tab to itself. Try again in a moment.`);
+  assert.ok((await other).ok);
   await ok('close_tab', { tab });
 });
 

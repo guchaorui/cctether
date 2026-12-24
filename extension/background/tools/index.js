@@ -314,7 +314,7 @@ async function runPageTool(def, args, ctx) {
       // A drag holds the mouse button down: it runs alone on its tab (a dialog it opened can be
       // handled). Checked right before the call starts, with nothing awaited in between.
       if (s.gesture && !def.dialogOk) throw new ToolError('busy', `A drag is in progress on tab ${tab.id}. Try again in a moment.`);
-      if (def.gesture && s.busy > 0) throw new ToolError('busy', `Another call is still running on tab ${tab.id}; drag waits for it to finish. Try again in a moment.`);
+      if (def.gesture && s.busy > 0) throw new ToolError('busy', `Not done: another call is still running on tab ${tab.id}, and drag needs the tab to itself. Try again in a moment.`);
       s.busy++; // also while it waits for its turn
       if (def.gesture) s.gesture = true;
     }
