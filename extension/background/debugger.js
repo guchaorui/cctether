@@ -175,6 +175,8 @@ export function isContextGone(e) {
 
 /** How long a navigation that seems to have come to nothing may still turn out otherwise (navWatch). */
 const CALLED_OFF_MS = 500;
+/** How long Chrome may take to name the new document after the scripts of the old one have ended. */
+const FRAME_CHECK_MS = 50;
 
 /**
  * Whether a navigation (the st of navWatch) has come to an end: the document has loaded, stayed (only
@@ -193,6 +195,7 @@ class TabSession {
     /** Why it ended: 'paused', 'left_group', 'tab_closed', 'idle' or 'chrome'; null while it lives. */
     this.endReason = null;
     this.mainFrameId = null;
+    this.frameCheck = null;
     /** Main-frame navigations that committed since cctether attached, and when the last one did. */
     this.docGen = 0;
     this.docSince = 0;
@@ -530,9 +533,26 @@ class TabSession {
     return found;
   }
 
+  /**
+   * Ask which frame is the main one. A tab keeps it from page to page, except when Chrome shows a
+   * page it had made ready in advance (prerendering, which sites ask for with speculation rules):
+   * that one has a frame of its own, and nothing but the other frame tells that it is there. For
+   * everybody who follows the tab it is a navigation like any other, so it is passed on as one.
+   */
   async refreshFrame() {
-    const r = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
-    this.mainFrameId = r.frameTree.frame.id;
+    const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
+    if (this.closed || !this.mainFrameId || this.mainFrameId === frame.id) {
+      this.mainFrameId = frame.id;
+      return;
+    }
+    this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });
+    // It may have loaded long ago, and then doesn't say so again.
+    const gen = this.docGen;
+    this.send('Runtime.evaluate', { expression: 'document.readyState' }).then(({ result }) => {
+      if (this.closed || this.docGen !== gen) return;
+      if (result.value === 'complete') this.handleEvent('Page.loadEventFired', {});
+      else if (result.value === 'interactive') this.handleEvent('Page.domContentEventFired', {});
+    }).catch(() => {});
   }
 
   /** Execution context id of the 'cctether' isolated world in the main frame (created on demand). */
@@ -620,6 +640,9 @@ class TabSession {
       case 'Runtime.executionContextsCleared':
         this.contexts.clear();
         this.worldCtx = null;
+        // Another document is there. Chrome says so in a moment, or never (refreshFrame).
+        clearTimeout(this.frameCheck);
+        this.frameCheck = setTimeout(() => { this.refreshFrame().catch(() => {}); }, FRAME_CHECK_MS);
         break;
       case 'Runtime.consoleAPICalled': {
         const entry = { t: p.timestamp, level: consoleLevel(p.type), source: this.sourceLabel(p.executionContextId), text: consoleText(p.type, p.args), where: location('', null, p.stackTrace) };
@@ -652,6 +675,7 @@ class TabSession {
         break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
+          clearTimeout(this.frameCheck);
           this.mainFrameId = p.frame.id;
           this.docGen++;
           this.docSince = Date.now();

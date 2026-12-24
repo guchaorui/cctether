@@ -1072,7 +1072,12 @@ async function scriptContext({ tab, s, startedAt }, world) {
     const now = await chrome.tabs.get(tab.id).catch(() => null);
     if (now?.url !== tab.url || cameToPageAt(tab.id) >= startedAt) throw await documentGone(tab.id);
   }
-  if (!s.mainContext()) await s.waitFor(() => s.docGen !== gen || s.mainContext(), CONTEXT_MS);
+  if (!s.mainContext()) {
+    // Which frame is the page's may not be known: a page that is busy while cctether attaches can't say.
+    const until = Date.now() + CONTEXT_MS;
+    await Promise.race([s.refreshFrame().catch(() => {}), s.sleep(CONTEXT_MS)]);
+    if (s.docGen === gen && !s.mainContext()) await s.waitFor(() => s.docGen !== gen || s.mainContext(), until - Date.now());
+  }
   const main = s.mainContext();
   if (s.closed) throw detachedError(tab.id, s.endReason);
   if (s.docGen !== gen) throw await documentGone(tab.id);

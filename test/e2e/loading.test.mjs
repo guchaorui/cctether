@@ -23,6 +23,7 @@ let server;
 let base;
 let port;
 let closed; // a port nothing listens on
+let ahead = 0; // pages asked for before they are needed
 
 // ---- the server ----------------------------------------------------------------------------------
 
@@ -64,6 +65,9 @@ const PAGES = {
   '/frames': html('Frames', `<p id="p">waits</p><script>let n = 0; const f = () => {
     p.style.opacity = 0.5 + (++n % 2) / 4;
     if (n === 25) document.body.append('painted text'); else requestAnimationFrame(f); }; requestAnimationFrame(f);</script>`),
+  // Chrome loads the next page in advance, and shows it at once when the link is clicked.
+  '/ahead': html('Ahead', `<p><a href="/plain?ahead">on</a></p>
+    <script type="speculationrules">{ "prerender": [{ "source": "list", "urls": ["/plain?ahead"], "eagerness": "immediate" }] }</script>`),
   '/links': html('Links', ['/plain', '/204', '/doc.pdf', '/alert', '/404', '/meta', '/jsload', '/embed']
     .map((p) => `<p><a href="${p}">to ${p}</a></p>`).join('') + '<p><a href="/nowhere">to nowhere</a></p>'),
 };
@@ -71,6 +75,7 @@ const PAGES = {
 before(async () => {
   server = http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://x');
+    if (/prerender/.test(req.headers['sec-purpose'])) ahead++;
     const ms = Number(searchParams.get('ms') ?? 0);
     const send = (body, status = 200, type = 'text/html; charset=utf-8') => { res.writeHead(status, { 'content-type': type, 'content-length': Buffer.byteLength(body) }); res.end(body); };
     switch (pathname) {
@@ -379,6 +384,20 @@ test('a page that sends the browser on, when Chrome knows it before the debugger
   }
 });
 
+test('a page that Chrome had loaded in advance is a new page like any other', async (t) => {
+  const tab = await newTab('/ahead', { active: true });
+  if (!await until(() => ahead, 'the page to be loaded in advance').catch(() => false)) { t.skip('Chrome loads nothing in advance here'); return; }
+  await sleep(500);
+  const r = await call('click', { tab, text: 'on' });
+  assert.match(r.text, /^Clicked link "on" at \(\d+, \d+\)\. The page navigated to \/plain\?ahead: "Plain"\.$/);
+  assert.ok(r.ms < 5000, `${r.ms} ms`);
+  assert.equal(await read(tab, 'performance.getEntriesByType("navigation")[0].activationStart > 0'), true, 'it was loaded in advance');
+  // Its scripts run there, although it came with a frame of its own.
+  assert.match(await ok('evaluate', { tab, expression: 'location.search' }), /"\?ahead"/);
+  assert.match(await ok('evaluate', { tab, expression: 'location.search', world: 'isolated' }), /"\?ahead"/);
+  assert.equal(await ok('navigate', { tab, url: `${base}/other` }), 'Loaded /other (HTTP 200): "Other"');
+});
+
 test('a click that changes the address before the page: the content may still be the old one', async () => {
   const tab = await newTab('/app', { active: true });
   const click = async (selector) => (await ok('click', { tab, selector })).replace(/^Clicked link "[^"]*" at \(\d+, \d+\)\.? ?/, '');
@@ -512,6 +531,19 @@ for (const [name, attached, world, move] of [
     assert.ok(steps >= 2 && refused >= 1, `${steps} steps, ${refused} refused`);
   });
 }
+
+test('evaluate after cctether attached to a page that was too busy to say anything', async () => {
+  const tab = await newTab('/plain');
+  await sw.evaluate(`{
+    const real = chrome.debugger.sendCommand;
+    chrome.debugger.sendCommand = function (target, method, ...rest) {
+      if (method !== 'Page.getFrameTree') return real.call(this, target, method, ...rest);
+      chrome.debugger.sendCommand = real;
+      return Promise.reject(new Error('no answer'));
+    };
+  } true`);
+  assert.match(await ok('evaluate', { tab, expression: 'document.title' }), /"Plain"/);
+});
 
 test('evaluate while the tab waits for another page', async () => {
   const tab = await newTab('/plain?old');
