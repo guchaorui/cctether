@@ -4,8 +4,8 @@
 import { ToolError } from './errors.js';
 import { q, untrusted, sleep } from './util.js';
 import { isShared } from '../tabs.js';
-import { dialogError, describeDialog, dialogHint } from '../debugger.js';
-import { tabSummary, isMac } from './browser.js';
+import { dialogError, describeDialog, dialogHint, endedWhy } from '../debugger.js';
+import { tabSummary, waitTabComplete, isMac } from './browser.js';
 import { shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
@@ -116,10 +116,22 @@ async function openedTabs(w, newTabs) {
 export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 10000, newTabs = null, quiet = null } = {}) {
   const started = await w.until((st) => st.requested || st.sameDoc || st.committed, startMs);
   let loading = false;
-  if (started && !w.st.sameDoc) loading = !(await w.until((st) => st.loaded || st.stopped || st.sameDoc, loadMs));
+  if (started && !w.st.sameDoc) {
+    const until = Date.now() + loadMs;
+    loading = !(await w.until((st) => st.loaded || st.stopped || st.sameDoc, loadMs));
+    // Chrome let go of the tab (it does for a PDF): the tab still tells when it has loaded.
+    if (loading && s.endReason === 'chrome') loading = !(await waitTabComplete(tabId, until - Date.now(), () => s.released));
+  }
   if (w.st.committed) s.resetWorld();
   const notes = [];
   const t = await tabSummary(tabId);
+  // cctether no longer has the tab: say only that, nothing about where it is now. (A tab that went
+  // to a page extensions can't control lost its session too, but is still in the group.)
+  if (!t.shared || s.released || (s.closed && s.endReason !== 'chrome')) {
+    newTabs?.stop();
+    if (s.endReason === 'tab_closed') return 'The tab was closed.';
+    return `What the page did next is not known: cctether no longer has the tab${s.closed ? ` (${endedWhy(s)})` : ''}.`;
+  }
   if (t.url !== beforeUrl || w.st.committed) {
     const status = w.st.status ? ` (HTTP ${w.st.status})` : '';
     let where = t.url;
@@ -243,7 +255,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
   const scopeSettled = async () => { while (s.scopeCheck) await s.scopeCheck; };
   /** Why no more input may be sent now (null: it may). Call right after scopeSettled(). */
   const blockedNow = () => {
-    if (s.closed) return 'cctether no longer has the tab (it left the cctether group, or was paused or closed)';
+    if (s.closed) return `cctether no longer has the tab (${endedWhy(s)})`;
     if (dialog) return `${describeDialog(dialog)} opened`;
     if (w.st.committed) return 'the page navigated';
     return null;
@@ -392,7 +404,8 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
           .then(() => true, () => false);
         note = ok ? `any HTML drag was cancelled and the mouse button released at (${r0(at.x)}, ${r0(at.y)})` : 'releasing the mouse button failed or was not answered: it may still be held';
       }
-      e.message = `${e.message} (The drag stopped after ${done} of ${steps} steps; ${note}. Check the page.)`;
+      e.account = `The drag stopped after ${done} of ${steps} steps; ${note}. Check the page.`; // kept if tools/index.js words the rest anew
+      e.message = `${e.message} (${e.account})`;
     }
     throw e;
   } finally {

@@ -237,7 +237,7 @@ after(async () => {
 // ---- tests that need no browser --------------------------------------------------------------
 
 test('tool names and arguments match the server definitions', async () => {
-  const { TOOLS } = await import(join(ROOT, 'server', 'src', 'tools.js'));
+  const { TOOLS, toolTimeoutMs } = await import(join(ROOT, 'server', 'src', 'tools.js'));
   // The extension modules touch chrome.* at load time: give them an inert stub.
   const inert = new Proxy(function () {}, { get: (_t, k) => (k === 'then' ? undefined : inert), apply: () => inert });
   const saved = globalThis.chrome;
@@ -249,6 +249,12 @@ test('tool names and arguments match the server definitions', async () => {
       // serverOnly arguments are handled by the service and never reach the extension.
       const props = Object.keys(t.inputSchema.properties).filter((k) => !(t.serverOnly ?? []).includes(k));
       assert.deepEqual([...ext.TOOL_ARGS[t.name]].sort(), props.sort(), `arguments of ${t.name}`);
+      // How long the service waits for an answer: the extension's deadlines count on it.
+      const file = (chars) => ({ files: [{ data: 'A'.repeat(chars) }, { data: 'AAAA' }] });
+      for (const more of [{}, { timeout_ms: 1234, hold_ms: 700 }, { full_page: true }, { full_page: true, ref: 'e1' }, { full_page: true, selector: 'p' }, { selector: 'p' }, file(3_000_000), file(40_000_000)]) {
+        const args = { ...file(4), ...more };
+        assert.equal(ext.toolWaitMs(t.name, args), toolTimeoutMs(t.name, args), `time limit of ${t.name}`);
+      }
     }
     // Every tool has a name in the popup's activity log, in both languages.
     const { STRINGS } = await import(join(EXT, 'shared', 'strings.js'));
@@ -537,17 +543,27 @@ test('alert / confirm / prompt and the dialog_open error', async () => {
   await ok('close_tab', { tab });
 });
 
+// Chrome tells a debugger nothing about a dialog that was open before it attached, and the page
+// behind it doesn't answer: the user has to close it, so the messages must bring that up.
 test('a dialog that was already open before cctether attached', { skip: !HEADED && 'headless Chrome auto-dismisses unhandled dialogs (run with CCTETHER_HEADED=1)' }, async () => {
-  await browser.cdp.send('Target.createTarget', { url: `${base}/pages/alert-on-load.html`, background: true });
-  await new Promise((r) => setTimeout(r, 800));
-  const id = await tabIdFor('alert-on-load.html');
+  const open = async () => {
+    // In front: an alert in a background tab doesn't stop the page.
+    const id = await swEval(`chrome.tabs.create({ url: ${JSON.stringify(`${base}/pages/alert-on-load.html`)}, active: true }).then((t) => t.id)`);
+    await new Promise((r) => setTimeout(r, 1000));
+    const { targetInfos } = await browser.cdp.send('Target.getTargets');
+    const page = await browser.cdp.attach(targetInfos.find((t) => t.type === 'page' && t.url.endsWith('/alert-on-load.html')).targetId);
+    const answers = await Promise.race([page.evaluate('true'), new Promise((r) => setTimeout(r, 500, false))]);
+    await page.detach();
+    if (!answers) return id;
+    await swEval(`chrome.tabs.remove(${id})`); // it lost the focus, which closes an alert
+    return null;
+  };
+  let id = null;
+  for (let i = 0; id === null && i < 4; i++) id = await open();
+  assert.notEqual(id, null, 'an alert that stays open');
   await swEval(`chrome.tabs.group({ tabIds: [${id}] }).then((g) => chrome.tabGroups.update(g, { title: 'cctether' }))`);
-  const t0 = Date.now();
-  const e = await fails('read_page', { tab: id }, 'dialog_open');
-  assert.ok(Date.now() - t0 < 3000, 'fails fast instead of hanging');
-  assert.match(e.message, /alert dialog saying "Early alert"/);
-  await ok('handle_dialog', { tab: id, accept: true });
-  assert.match((await ok('read_page', { tab: id })).text, /shows an alert/);
+  assert.match((await fails('read_page', { tab: id }, 'timeout')).message, /It may be busy or frozen, or show a dialog cctether can't see \(the user can close that\)/);
+  assert.match((await fails('handle_dialog', { tab: id, accept: true }, 'not_found')).message, /one may have opened while cctether was not attached to the tab: the user can close it in Chrome/);
   await ok('close_tab', { tab: id });
 });
 
@@ -1056,6 +1072,9 @@ async function leaveAndRejoin(tab) {
   await rejoin(tab);
 }
 
+/** What a call says whose tab left the group under it. */
+const takenOut = (tab) => new RegExp(`^The user took tab ${tab} out of the cctether group while this call was running, which stopped it\\.`);
+
 /** Put a tab back into the cctether group of its window (or a new one). */
 async function rejoin(tab) {
   await swEval(`(async () => {
@@ -1327,8 +1346,8 @@ test('resize_viewport: a detach while the command is on its way does not lose th
 
     // Chrome applies the override, then the session ends before cctether hears back.
     await injectOnce(tab, 'Emulation.setDeviceMetricsOverride', 'detach-after');
-    const e = await fails('resize_viewport', { tab, width: 390, height: 844 }, 'no_tab');
-    assert.match(e.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const e = await fails('resize_viewport', { tab, width: 390, height: 844 }, 'not_shared');
+    assert.match(e.message, takenOut(tab));
     await until(async () => (await storedVp(tab))?.width === 390, 'the override to be stored');
     assert.deepEqual(await storedFor(tab), { viewport: { width: 390, height: 844 } });
     await rejoin(tab);
@@ -1348,7 +1367,7 @@ test('resize_viewport: a detach while the command is on its way does not lose th
     // Reset, and the session ends before the clear reaches Chrome: the override was not cleared
     // by cctether, it ended with the session, so it is reported.
     await injectOnce(tab, 'Emulation.clearDeviceMetricsOverride', 'detach-before');
-    await fails('resize_viewport', { tab, reset: true }, 'no_tab');
+    await fails('resize_viewport', { tab, reset: true }, 'not_shared');
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, lostNoteRe(500, 700));
 
@@ -1356,8 +1375,8 @@ test('resize_viewport: a detach while the command is on its way does not lose th
     // dropSession() recorded stands (the override ended with the session; reported once).
     await ok('resize_viewport', { tab, width: 390, height: 844 });
     await injectOnce(tab, 'Emulation.clearDeviceMetricsOverride', 'detach-after');
-    const late = await fails('resize_viewport', { tab, reset: true }, 'no_tab');
-    assert.match(late.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const late = await fails('resize_viewport', { tab, reset: true }, 'not_shared');
+    assert.match(late.message, takenOut(tab));
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, lostNoteRe(390, 844));
     await until(async () => (await storedFor(tab)) === null, 'the entry to go once reported');
@@ -1428,8 +1447,8 @@ test('resize_viewport: a reset that returns after its session ended leaves a new
     await ok('resize_viewport', { tab, width: 500, height: 700 });
     await release();
     const old = await resetting;
-    assert.ok(!old.ok && old.code === 'no_tab', JSON.stringify(old));
-    assert.match(old.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    assert.ok(!old.ok && old.code === 'not_shared', JSON.stringify(old));
+    assert.match(old.message, takenOut(tab));
     await until(async () => { const v = await storedVp(tab); return v?.width === 500 && v?.height === 700; }, '500×700 to stay stored', 2000);
     assert.deepEqual(await storedFor(tab), { viewport: { width: 500, height: 700 } });
     assert.match((await ok('list_tabs')).text, new RegExp(`tab ${tab}: .*viewport override 500×700`));
@@ -1660,8 +1679,8 @@ test('set_color_scheme / resize_viewport: detaches in flight or during the check
   try {
     // Chrome applies the scheme, then the session ends before cctether hears back.
     await injectOnce(tab, 'Emulation.setEmulatedMedia', 'detach-after');
-    const e1 = await fails('set_color_scheme', { tab, scheme: 'dark' }, 'no_tab');
-    assert.match(e1.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+    const e1 = await fails('set_color_scheme', { tab, scheme: 'dark' }, 'not_shared');
+    assert.match(e1.message, takenOut(tab));
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, schemeNoteRe('dark'));
     await atScheme(tab, false);
@@ -1677,15 +1696,15 @@ test('set_color_scheme / resize_viewport: detaches in flight or during the check
 
     // "system", and the session ends before it reaches Chrome: the override ended with the session.
     await injectOnce(tab, 'Emulation.setEmulatedMedia', 'detach-before');
-    await fails('set_color_scheme', { tab, scheme: 'system' }, 'no_tab');
+    await fails('set_color_scheme', { tab, scheme: 'system' }, 'not_shared');
     await rejoin(tab);
     assert.match((await ok('read_page', { tab })).text, schemeNoteRe('light'));
 
     // The session ends during the check after the command (the page reads that follow it).
     const duringCheck = async (args, after, note) => {
       await injectOnce(tab, 'Runtime.callFunctionOn', 'detach-after', { after });
-      const e = await fails(args.scheme ? 'set_color_scheme' : 'resize_viewport', { tab, ...args }, 'no_tab');
-      assert.match(e.message, new RegExp(`^cctether lost its connection to tab ${tab} `));
+      const e = await fails(args.scheme ? 'set_color_scheme' : 'resize_viewport', { tab, ...args }, 'not_shared');
+      assert.match(e.message, takenOut(tab));
       await rejoin(tab);
       const rp = (await ok('read_page', { tab })).text;
       if (note) assert.match(rp, note);
@@ -2803,9 +2822,11 @@ test('drag: HTML drag and drop, mouse and pointer drags, a frame, and the refusa
 test('drag stops sending input when a dialog opens, the page navigates, or the tab leaves the group', async () => {
   const tab = await openShared('/pages/drag.html');
   const box = { selector: '#box' };
+  // Counted from the press, however long the call takes to get there.
+  const oncePressed = (what) => pageEval(tab, `addEventListener('mousedown', () => setTimeout(() => { ${what}; }, 300), { once: true }), true`);
   // A dialog while the button is held: no more input, and the result says so (even though the
   // dialog is already handled by the time it comes back).
-  await pageEval(tab, 'setTimeout(() => alert("Stop"), 300), true');
+  await oncePressed('alert("Stop")');
   const held = call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
   await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
   let r = await held;
@@ -2819,7 +2840,7 @@ test('drag stops sending input when a dialog opens, the page navigates, or the t
   await pageEval(tab, 'window.events.splice(0)');
 
   // The page navigates while the button is held.
-  await pageEval(tab, 'setTimeout(() => { location.href = "/pages/nav-a.html"; }, 300), true');
+  await oncePressed('location.href = "/pages/nav-a.html"');
   r = await call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
   assert.ok(r.ok, JSON.stringify(r));
   t = r.r.content[0].text;
@@ -2828,8 +2849,9 @@ test('drag stops sending input when a dialog opens, the page navigates, or the t
 
   // The tab leaves the cctether group while the button is held.
   await ok('navigate', { tab, url: `${base}/pages/drag.html` });
+  await pageEval(tab, `addEventListener('mousedown', () => { document.title = 'pressed'; }, { once: true }), true`);
   const leaving = call('drag', { tab, from: box, to: { dx: 50, dy: 0 }, hold_ms: 1500 });
-  await new Promise((res) => setTimeout(res, 400));
+  await until(() => swEval(`chrome.tabs.get(${tab}).then((t) => t.title === 'pressed')`), 'the press');
   await swEval(`chrome.tabs.ungroup(${tab})`);
   r = await leaving;
   const msg = r.ok ? r.r.content[0].text : r.message;
@@ -2963,11 +2985,11 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
     assert.deepEqual(await pageEval(tab, 'window.log.splice(0)'), [], 'nothing reached the page');
     assert.equal(await pageEval(tab, 'document.getElementById("plain").files.length'), 0);
   };
-  // It works when left alone (and is fast enough on this computer to need the steps below).
-  const t0 = Date.now();
+  /** Step in while the files are on their way. (Not by the clock: a busy computer takes long to begin.) */
+  const underWay = () => until(() => swEval(`(self.cctether.existingSession(${tab})?.busy ?? 0) > 0`), 'the upload to start');
+  // It works when left alone.
   let r = await swEval(big());
   assert.ok(r.ok, JSON.stringify(r));
-  const took = Date.now() - t0;
   assert.match(r.text, /^Gave the file "big\.bin" \(15\.0 MB, application\/octet-stream\)/);
   assert.equal((await pageEval(tab, 'window.log.splice(0)')).at(-1).files[0].size, 15_000_000);
   await ok('navigate', { tab, url: `${base}/pages/upload.html` });
@@ -2975,17 +2997,18 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
   // Paused in the middle.
   await swEval('self.__paused = false');
   let p = swEval(big(', { paused: () => self.__paused }'));
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval('self.__paused = true');
   r = await p;
   assert.equal(r.ok, false);
   assert.match(r.message, /^Not done: cctether was paused, so nothing was given to the page\./);
   await nothing();
+  await swEval('self.__paused = false');
 
   // Cancelled by the client in the middle.
   await swEval('self.__cancel = false');
   p = swEval(big(', { cancelled: () => self.__cancel }'));
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval('self.__cancel = true');
   r = await p;
   assert.equal(r.ok, false);
@@ -2995,7 +3018,7 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
 
   // The tab leaves the group in the middle.
   p = swEval(big());
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval(`chrome.tabs.ungroup(${tab})`);
   r = await p;
   assert.equal(r.ok, false);
@@ -3005,7 +3028,7 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
 
   // The page reloads in the middle.
   p = swEval(big());
-  await new Promise((res) => setTimeout(res, Math.min(150, took / 4)));
+  await underWay();
   await swEval(`chrome.tabs.reload(${tab})`);
   r = await p;
   assert.equal(r.ok, false);
@@ -3013,20 +3036,13 @@ test('upload_file stops before giving the files: pause, leaving the group, navig
   await until(async () => (await call('evaluate', { tab, expression: 'document.readyState' })).ok, 'the page to load');
   await nothing();
 
-  // A dialog opens in the middle (and is handled before the end). On a busy computer it can open
-  // before the upload starts, which is refused differently (a dialog is open): then again.
-  for (let attempt = 1; ; attempt++) {
-    await pageEval(tab, 'setTimeout(() => alert("Wait"), 100), true');
-    p = swEval(big());
-    await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
-    r = await p;
-    assert.equal(r.ok, false);
-    if (attempt < 4 && /^A JavaScript alert dialog saying "Wait" is open/.test(r.message)) {
-      await nothing();
-      continue;
-    }
-    break;
-  }
+  // A dialog opens in the middle (and is handled before the end).
+  p = swEval(big());
+  await underWay();
+  await call('evaluate', { tab, expression: 'setTimeout(() => alert("Wait")), true' }); // (it may answer that a dialog opened)
+  await until(async () => (await call('handle_dialog', { tab, accept: true })).ok, 'the alert to be handled');
+  r = await p;
+  assert.equal(r.ok, false);
   assert.match(r.message, /^Not done: a JavaScript alert dialog opened, so nothing was given to the page\./);
   assert.doesNotMatch(r.message, /Wait/);
   await nothing();
@@ -3215,7 +3231,8 @@ test('mute_tab decides from a read taken right before writing: leaving the group
   } finally {
     await openGate();
     await swEval('self.__paused = false');
-    await ok('close_tab', { tab });
+    // Not with close_tab: it refuses a tab outside the group, which would hide why the test failed.
+    await swEval(`chrome.tabs.remove(${tab})`);
   }
 });
 

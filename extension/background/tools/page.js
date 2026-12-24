@@ -5,13 +5,13 @@
 import { ToolError } from './errors.js';
 import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout } from './util.js';
 import { exceptionToText } from './format.js';
-import { isRestrictedUrl, restrictedMessage, isShared } from '../tabs.js';
+import { isRestrictedUrl, restrictedMessage } from '../tabs.js';
 import {
   dialogError, CdpError, isContextGone, detachedError, session,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, waitTabComplete } from './browser.js';
+import { tabSummary, waitTabComplete, stillAllowed } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -26,11 +26,13 @@ function loadedText(t, st, ok, timeoutMs) {
 }
 
 /** navigate when the current page is restricted (no debugger): plain chrome.tabs calls. */
-async function navigateWithoutDebugger(tab, args, timeoutMs) {
+async function navigateWithoutDebugger(ctx, args, timeoutMs) {
+  const { tab, paused } = ctx;
   const started = Date.now();
-  if (args.url != null) {
-    const url = normalizeUrl(args.url);
-    if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+  const url = args.url != null ? normalizeUrl(args.url) : null;
+  if (url != null && await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+  await stillAllowed(ctx, tab.id);
+  if (url != null) {
     await chrome.tabs.update(tab.id, { url });
   } else if (args.action === 'back') {
     await chrome.tabs.goBack(tab.id);
@@ -40,7 +42,8 @@ async function navigateWithoutDebugger(tab, args, timeoutMs) {
     await chrome.tabs.reload(tab.id);
   }
   await sleep(100);
-  const ok = await waitTabComplete(tab.id, timeoutMs);
+  const ok = await waitTabComplete(tab.id, timeoutMs, paused);
+  if (paused()) throw detachedError(tab.id, 'paused');
   const loadedAt = Date.now();
   // From the moment it loaded: the tab starting to load again means another page (or perhaps a
   // hash change; then "navigated again" is said wrongly, which is the harmless direction).
@@ -48,26 +51,28 @@ async function navigateWithoutDebugger(tab, args, timeoutMs) {
   const onUpdated = (id, info) => { if (id === tab.id && info.status === 'loading') reloading = true; };
   if (args.wait_for) chrome.tabs.onUpdated.addListener(onUpdated);
   try {
-    return await afterRestrictedLoad(tab, args, timeoutMs, started, ok, loadedAt, () => reloading);
+    return await afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, () => reloading);
   } finally {
     chrome.tabs.onUpdated.removeListener(onUpdated);
   }
 }
 
-async function afterRestrictedLoad(tab, args, timeoutMs, started, ok, loadedAt, reloading) {
+/** After a load that ended without the debugger. st: what the debugger had seen of it before it was gone. */
+async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading, st = null) {
+  const { tab } = ctx;
   const t = await tabSummary(tab.id);
-  let msg = loadedText(t, null, ok, timeoutMs);
+  if (!t.shared) {
+    // The user may have taken the tab out of the group while it loaded: where it is now is not
+    // for Claude to see, and cctether doesn't attach.
+    return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
+  }
+  let msg = loadedText(t, st, ok, timeoutMs);
   if (args.wait_for) {
     // The new page may be one cctether can work on: attach to wait for the condition there.
-    let now = null;
-    try { now = await chrome.tabs.get(tab.id); } catch { /* closed */ }
     if (await isRestrictedUrl(t.url)) {
       msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
-    } else if (!now || !(await isShared(now))) {
-      // The user may have taken the tab out of the group while it loaded: don't attach then.
-      msg += ' The tab is no longer shared with cctether (closed, or taken out of the cctether group), so it did not wait for anything.';
     } else {
-      const s = await session(tab.id);
+      const s = await session(tab.id, ctx);
       s.busy++;
       try {
         msg += ` ${await afterLoad(s, args.wait_for, started + timeoutMs, reloading, loadedAt)}`;
@@ -81,7 +86,7 @@ async function afterRestrictedLoad(tab, args, timeoutMs, started, ok, loadedAt, 
 }
 
 export async function navigate(ctx, args) {
-  const { tab, s } = ctx;
+  const { tab, s, paused } = ctx;
   if ((args.url == null) === (args.action == null)) {
     throw new ToolError('bad_args', 'Pass either `url`, or `action` ("back", "forward" or "reload").');
   }
@@ -89,7 +94,7 @@ export async function navigate(ctx, args) {
     throw new ToolError('bad_args', '`wait_for` needs `text`, `selector`, or both.');
   }
   const timeoutMs = args.timeout_ms ?? 30000;
-  if (!s) return navigateWithoutDebugger(tab, args, timeoutMs);
+  if (!s) return navigateWithoutDebugger(ctx, args, timeoutMs);
   const started = Date.now();
   const left = () => Math.max(0, timeoutMs - (Date.now() - started));
   const w = s.navWatch();
@@ -124,12 +129,21 @@ export async function navigate(ctx, args) {
       const t = await tabSummary(tab.id);
       return { content: [text(`${dialogError(tab.id, r.dialog).message} The navigation waits for it.`)], tab: t };
     }
-    const ok = await w.until((st) => st.loaded || st.sameDoc || st.stopped, left());
+    let ok = await w.until((st) => st.loaded || st.sameDoc || st.stopped, left());
+    if (s.closed) {
+      if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
+      // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
+      // tab still tells when it has loaded.
+      ok = await waitTabComplete(tab.id, left(), paused);
+      if (paused()) throw detachedError(tab.id, 'paused');
+      return await afterRestrictedLoad(ctx, args, timeoutMs, started, ok, Date.now(), () => false, w.st);
+    }
     // Taken right away. A navigation that finished (or stayed in the document) commits no more;
     // one still loading after the timeout commits once more. Any other commit is another page.
     const expected = ok ? w.st.commits : Math.max(1, w.st.commits);
     s.resetWorld();
     const t = await tabSummary(tab.id);
+    if (!t.shared) throw detachedError(tab.id, s.endReason ?? 'left_group');
     let msg = loadedText(t, w.st, ok, timeoutMs);
     if (args.wait_for) msg += ` ${await afterLoad(s, args.wait_for, started + timeoutMs, () => w.st.commits > expected)}`;
     return { content: [text(msg)], tab: t };
@@ -335,7 +349,8 @@ async function isHiddenTab(tabId) {
   }
 }
 
-async function capture(s, tabId, params, hidden) {
+async function capture(ctx, params, hidden) {
+  const { s, tab } = ctx;
   // A hidden (background) tab only paints a fresh frame when something asks for frames; without
   // this a capture after the page changed can stall for seconds. A tiny screencast keeps it
   // painting while we capture, without bringing the tab to the front.
@@ -350,7 +365,8 @@ async function capture(s, tabId, params, hidden) {
   } catch (e) {
     if (!(e instanceof ToolError) || e.code !== 'timeout') throw e;
     // Still nothing: bring the tab to the front and try once more.
-    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    await stillAllowed(ctx, tab.id);
+    await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
     await sleep(300);
     return s.guardDialog(s.send('Page.captureScreenshot', params, { timeoutMs: 15000 }));
   } finally {
@@ -390,8 +406,9 @@ function scaleNote(cssPerPx, smaller) {
   return `rendered at ${z}× for detail${z < ELEMENT_MAX_SCALE - 0.01 ? ` (not ${ELEMENT_MAX_SCALE}×, ${why})` : ''}: 1 image px = ${r} CSS px.`;
 }
 
-export async function screenshot({ tab, s }, args) {
-  if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot({ tab, s }, args);
+export async function screenshot(ctx, args) {
+  const { tab, s } = ctx;
+  if (args.full_page && (args.ref != null || args.selector != null)) return scrollerShot(ctx, args);
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
   let clip;
@@ -437,7 +454,7 @@ export async function screenshot({ tab, s }, args) {
   if (format === 'jpeg') params.quality = quality;
   const hidden = await isHiddenTab(tab.id);
   const want = { width: Math.round(clip.width * fit), height: Math.round(clip.height * fit) };
-  let r = await capture(s, tab.id, params, hidden);
+  let r = await capture(ctx, params, hidden);
   let size = imageSize(r.data) ?? want;
   // Measured on the longer side: on a side a few px long, a wrong scale is hardly a difference.
   const L = want.width >= want.height ? 'width' : 'height';
@@ -451,7 +468,7 @@ export async function screenshot({ tab, s }, args) {
     let best = null;
     for (let i = 0; i < 3 && off(size) !== 0; i++) {
       params.clip.scale *= want[L] / size[L];
-      r = await capture(s, tab.id, params, hidden);
+      r = await capture(ctx, params, hidden);
       size = imageSize(r.data) ?? want;
       if (!best || better(size, best.size)) best = { r, size, scale: params.clip.scale };
     }
@@ -475,7 +492,7 @@ export async function screenshot({ tab, s }, args) {
       smaller = true;
     }
     params.clip.scale *= k;
-    r = await capture(s, tab.id, params, hidden);
+    r = await capture(ctx, params, hidden);
     size = imageSize(r.data) ?? want;
   }
   // Each axis on its own: the image size is rounded per axis.
@@ -533,7 +550,8 @@ async function blobToB64(blob) {
   return btoa(bin);
 }
 
-async function scrollerShot({ tab, s }, args) {
+async function scrollerShot(ctx, args) {
+  const { tab, s } = ctx;
   const format = args.format ?? 'jpeg';
   const quality = args.quality ?? 75;
   const info = await s.lib('scrollerInfo', [{ ref: args.ref, selector: args.selector }]);
@@ -601,7 +619,7 @@ async function scrollerShot({ tab, s }, args) {
       if (to > from) {
         const clip = { x: st.scrollX + box.left, y: st.scrollY + box.top + (from - t), width: box.width, height: to - from };
         const shoot = async () => {
-          const part = await capture(s, tab.id, { format: 'png', clip: { ...clip, scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
+          const part = await capture(ctx, { format: 'png', clip: { ...clip, scale: (fit / dpr) * corr }, captureBeyondViewport: false, fromSurface: true }, false);
           return createImageBitmap(b64ToBlob(part.data, 'image/png'));
         };
         let bmp = await shoot();
@@ -751,7 +769,7 @@ async function setViewport({ tab, s }, args) {
   const zoom = await pageZoom(tab.id);
   // Record the override before sending it: if the session ends while the command is on its way,
   // dropSession() must see it (Chrome may have applied it, and drops it with the session).
-  if (s.closed) throw detachedError(tab.id); // ended before anything was sent: nothing to record
+  if (s.closed) throw detachedError(tab.id, s.endReason); // ended before anything was sent: nothing to record
   const prev = s.viewport;
   s.viewport = { width, height };
   saveEmulations();
@@ -770,12 +788,12 @@ async function setViewport({ tab, s }, args) {
   }
   // The session ended while the command was on its way, taking the override with it: keep the
   // lost record dropSession() made, so the next call reports it.
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   clearLostEmulation(tab.id, 'viewport');
   const near = (m) => Math.abs(m.vw - width) <= 1 && Math.abs(m.vh - height) <= 1;
   const now = await pollMetrics(s, near, SET_SETTLE_MS);
   // Ended during the wait: say so rather than "remains active"; dropSession() recorded it.
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   let msg;
   if (!now) {
     msg = `Viewport override set to ${width}×${height} CSS px for tab ${tab.id}, but the page did not report its size in time (it may be loading or busy). Check with screenshot.`;
@@ -799,7 +817,7 @@ async function resetViewport({ tab, s }) {
   await s.send('Emulation.clearDeviceMetricsOverride');
   // The session ended while the command was on its way: what dropSession() recorded stands, and
   // a newer session on this tab is not this call's business.
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   s.viewport = null;
   clearLostEmulation(tab.id, 'viewport');
   // Right after the clear, a background tab can report an earlier override's size for up to about
@@ -812,7 +830,7 @@ async function resetViewport({ tab, s }) {
     ? (m) => Math.abs(m.vw - real.vw) <= 1 && Math.abs(m.vh - real.vh) <= 1
     : had ? (m) => m.vw !== before.vw || m.vh !== before.vh : () => true;
   const now = await whilePainting(s, tab.id, () => pollMetrics(s, back, RESET_SETTLE_MS));
-  if (s.closed) throw detachedError(tab.id); // ended during the wait: no "back at" report
+  if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "back at" report
   let msg;
   if (!had) {
     if (now && back(now)) {
@@ -892,7 +910,7 @@ export async function setColorScheme(ctx, args) {
 async function applyColorScheme({ tab, s }, scheme) {
   const before = await s.lib('metrics');
   // Record first, then send, as setViewport does.
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   const prev = s.colorScheme;
   s.colorScheme = scheme;
   saveEmulations();
@@ -905,10 +923,10 @@ async function applyColorScheme({ tab, s }, scheme) {
     }
     throw e;
   }
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   clearLostEmulation(tab.id, 'scheme');
   const now = await pollMetrics(s, (m) => schemeOf(m) === scheme, SCHEME_SETTLE_MS);
-  if (s.closed) throw detachedError(tab.id); // ended during the wait: no "remains active" report
+  if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "remains active" report
   let msg;
   if (!now) {
     msg = `Color scheme override set to ${scheme} for tab ${tab.id}, but the page did not answer in time (it may be loading or busy). Check with screenshot.`;
@@ -927,13 +945,13 @@ async function removeColorScheme({ tab, s }) {
   const had = s.colorScheme;
   // Sent even without a known override (harmless; clears one an earlier worker instance left).
   await sendMedia(s, { ...mediaConfig(s), colorScheme: null });
-  if (s.closed) throw detachedError(tab.id); // what dropSession() recorded stands
+  if (s.closed) throw detachedError(tab.id, s.endReason); // what dropSession() recorded stands
   s.colorScheme = null;
   clearLostEmulation(tab.id, 'scheme');
   // Read once, without waiting for a change: when the override equaled the browser's own scheme,
   // nothing changes. (Retried only while the read itself fails, e.g. during a navigation.)
   const now = await pollMetrics(s, () => true, READ_MS);
-  if (s.closed) throw detachedError(tab.id);
+  if (s.closed) throw detachedError(tab.id, s.endReason);
   const what = had
     ? `Removed the ${had} color scheme override from tab ${tab.id}`
     : `Tab ${tab.id} has no color scheme override from cctether`;
@@ -1072,7 +1090,7 @@ async function waitUntil(s, c, deadline) {
   let first = true;
   let blind = 0; // frames that could not be searched, at the last check
   for (;;) {
-    if (s.closed) throw new ToolError('no_tab', 'The tab was closed or the debugger was detached while waiting.');
+    if (s.closed) throw detachedError(s.tabId, s.endReason);
     if (s.dialog) throw dialogError(s.tabId, s.dialog);
     let r = null;
     try {
@@ -1093,7 +1111,7 @@ async function waitUntil(s, c, deadline) {
     if (r) first = false;
     if (Date.now() >= deadline) return { met: false, first, ms: Date.now() - started, desc: '', blind };
     // Often at first, then once a second for long waits.
-    await sleep(Math.min(Date.now() - started < 10000 ? 200 : 1000, Math.max(0, deadline - Date.now())));
+    await s.sleep(Math.min(Date.now() - started < 10000 ? 200 : 1000, Math.max(0, deadline - Date.now())));
   }
 }
 
