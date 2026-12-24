@@ -64,7 +64,7 @@ async function targetPoint(s, tabId, args, where = 'point') {
   if (hasXY) {
     const p = await pointArg(s, tabId, args);
     const { desc, off, foreign, was } = await s.lib('at', [{ x: p.x, y: p.y }]);
-    return { x: p.x, y: p.y, desc, point: true, covered: null, from: p.from, off, foreign, was };
+    return { x: p.x, y: p.y, desc, point: true, covered: null, from: p.from, off, foreign, was, shot: s.shots.get(args.screenshot)?.key };
   }
   if (!hasEl) throw bad('Pass `ref`, `selector` or `text` (or `x` and `y`) to say where.');
   return bringIn(s, tabId, where, { ref: args.ref, selector: args.selector, text: args.text });
@@ -265,16 +265,20 @@ async function moveOnto(ctx, p, { strict, modifiers }) {
 /**
  * The same for a point: move the mouse there and see whether a press is still for what was there. Returns
  * the point with what is there now, or { dialog }. Throws if a control has only come up there with the mouse:
- * then also when the call is repeated, until a screenshot has shown it (and shot, if the point is on one, is
- * no older than that).
+ * then also when the call is repeated, until a screenshot has shown it (and a point on one from before that
+ * doesn't count).
  */
 async function moveToPoint(ctx, p, { modifiers, shot }) {
   const { s, deadline } = ctx;
   const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
   const { doc, shown, ref, desc } = s.cameUp ?? {};
-  const not = doc === p.was.doc && !(shown && (shot == null || shot >= shown)) ? { ref, desc } : null;
-  const c = await lastLook(ctx, 'atCheck', { x: p.x, y: p.y, was: p.was, not });
+  const last = doc === p.was.doc ? { ref, desc } : null;
+  const c = await lastLook(ctx, 'atCheck', {
+    x: p.x, y: p.y, was: p.was, shot: p.shot,
+    not: last && !(shown && (shot == null || shot >= shown)) ? last : null,
+    meant: last && shown && shot == null ? last : null, // (of a point on a picture that one says it: shot)
+  });
   if (c.why) {
     s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y };
     const on = p.was.seen === false ? '' : `, on ${p.desc}`; // (that is what lies there transparent, not what can be seen)

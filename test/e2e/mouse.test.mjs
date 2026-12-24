@@ -42,6 +42,12 @@ const PAGES = {
   // This one stays a moment after the mouse has gone, as many menus do.
   '/hover-stays': page('Mail', `${row('')}<script>let gone; row.addEventListener('mouseenter', () => { clearTimeout(gone); if (!row.querySelector('.acts')) row.insertAdjacentHTML('beforeend', '<div class="acts"><button id="del">Delete</button></div>'); });
     row.addEventListener('mouseleave', () => { gone = setTimeout(() => row.querySelector('.acts')?.remove(), 300); });</script>`, ROW),
+  // The buttons of a player: there while the mouse moves, transparent a moment later.
+  '/player': page('Film', `<div id="film"><div id="bar"><button id="full">Full screen</button> <button id="mute">Mute</button></div></div><script>let gone;
+      film.addEventListener('mousemove', () => { bar.style.opacity = 1; clearTimeout(gone); gone = setTimeout(() => { bar.style.opacity = 0; }, 700); });</script>`,
+  '#film { position: relative; width: 400px; height: 200px; background: #222 } #bar { position: absolute; bottom: 0; opacity: 0; transition: opacity .1s }'),
+  '/cover': page('Album', '<div id="tile"><button id="del">Delete</button><img alt="A cover" id="cover" width="200" height="110"></div>',
+    '#tile { position: relative; width: 200px; height: 110px; margin: 20px } #del, #cover { position: absolute; inset: 0; width: 100% } #cover { background: #369 } #tile:hover #cover { display: none }'),
   // Buttons in the middle of a tile: there only under the mouse, or transparent until then.
   '/tiles': page('Shop', ['added', 'faded'].map((c) => `<a id="${c}" class="tile" href="#${c}">Shirt <button id="quick-${c}" type="button">Quick view</button></a>`).join(''),
     '.tile { display: block; position: relative; width: 200px; height: 200px; margin: 20px } .tile button { position: absolute; inset: 0; width: 100% } #added:not(:hover) button { display: none } #faded button { opacity: 0; transition: opacity .15s } #faded:hover button { opacity: 1 }'),
@@ -402,6 +408,47 @@ test('the second click of a double click, or the key of a combination, does not 
   await inPage('document.body.tabIndex = 0, document.body.focus(), 1');
   await never("p.type === 'rawKeyDown'");
   assert.match(await fails('press_key', { key: 'Control+Enter' }, 'navigated'), /^The page went to another one before all of it was sent, and the rest was not sent\./);
+  assert.deepEqual(await got(), []);
+});
+
+test('a point of a picture that shows a control is meant for it, also when that has hidden itself since', async () => {
+  await open('/player');
+  const at = await middle('#full');
+  const picture = async () => Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
+  const hidden = async () => { while (await inPage('getComputedStyle(bar).opacity') !== '0') await sleep(50); };
+  const before = await picture();
+  await ok('hover', at);
+  await sleep(200);
+  const shows = await picture();
+  await hidden();
+  assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), /button "Full screen" \(ref \d+\) came up there with the mouse/);
+  await hidden();
+  assert.match(await fails('click', at, 'no_element'), /button "Full screen" \(ref \d+\) came up there with the mouse/);
+  assert.deepEqual(await got(), []);
+  await hidden();
+  assert.match(await ok('click', { ...at, screenshot: shows }), /^Clicked at \(\d+, \d+\) \(point .* of screenshot \d+\), on button "Full screen"\.$/);
+  assert.deepEqual(await got(), ['full']);
+  // Refused, looked again, and repeated without the number of the picture. (Other controls than that one still are refused.)
+  await hidden();
+  await fails('click', at, 'no_element');
+  await sleep(200); // (what is only just being faded in doesn't count as shown)
+  await picture();
+  await hidden();
+  assert.match(await ok('click', at), /^Clicked at \(\d+, \d+\), on button "Full screen"\.$/);
+  assert.deepEqual(await got(), ['full']);
+  await hidden();
+  assert.match(await fails('click', await middle('#mute'), 'no_element'), /button "Mute" \(ref \d+\) came up there with the mouse/);
+  // It was elsewhere then.
+  await hidden();
+  await inPage('bar.style.left = "160px", 1');
+  assert.match(await fails('click', { ...(await middle('#full')), screenshot: shows }, 'no_element'), /came up there with the mouse/);
+});
+
+test('a control that lies under a cover which goes away with the mouse is not one that the picture has shown', async () => {
+  await open('/cover');
+  const at = await middle('#del');
+  const shot = Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
+  assert.match(await fails('click', { ...at, screenshot: shot }, 'no_element'), /button "Delete" \(ref \d+\) came up there with the mouse/);
   assert.deepEqual(await got(), []);
 });
 

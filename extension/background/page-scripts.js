@@ -2236,9 +2236,11 @@ export function cctetherPageLib() {
   /**
    * After the mouse went to the point o.x, o.y and right before a press there: is that still for what
    * at() found (o.was)? { why, new } if a control has come up there with the mouse, as a row's "Delete" does:
-   * nobody can have meant that one. o.not: { ref, desc } of one that this was said of before; the page may
-   * have made it anew since. Else what is there now, as from at(), and note: which control has given way to
-   * something that is none.
+   * nobody can have meant that one, unless a picture has shown it. That is: the point is one of a picture
+   * that shows it there (o.shot, its record: the buttons of a player hide again after a moment), or this
+   * was said of it before, and a picture since then shows it (o.meant, { ref, desc }; the page may have
+   * made it anew). o.not: the same for one that no picture has shown since. Else what is there now, as from
+   * at(), and note: which control has given way to something that is none.
    */
   async function atCheck(o) {
     await nextFrame();
@@ -2250,8 +2252,12 @@ export function cctetherPageLib() {
     const ctl = controlAt(hit);
     if (!ctl) return { ...now, note: was.ctl ? `Before the mouse arrived, ${was.desc} was there.` : '' };
     const old = refEl(was.ctl);
+    const pictured = shotMarks.get(o.shot)?.shown.get(ctl);
+    const is = (c) => !!c && (ref(ctl) === c.ref || (!refEl(c.ref) && labelIn(ctl) === c.desc));
     const same = () => {
-      if (o.not && (ref(ctl) === o.not.ref || (!refEl(o.not.ref) && labelIn(ctl) === o.not.desc))) return false;
+      if (pictured && shownNow(ctl) && sameRect(pageRect(ctl), pictured)) return true;
+      if (is(o.not)) return false;
+      if (is(o.meant)) return true;
       if (ctl === old) return was.seen || !shownNow(ctl);
       if (!old || !rendered(old)) return madeAnew(was, hit) === ctl;
       const m = measure(old);
@@ -2635,21 +2641,37 @@ export function cctetherPageLib() {
     return {};
   }
 
+  /** What isControl() may be true of. */
+  const MAYBE_CONTROL = 'a[href],area[href],button,input,select,textarea,summary,[role],[contenteditable]';
+
   function shotState(page) {
     const fixed = [];
     const marks = new WeakMap();
+    // The controls that a picture taken now shows, each with its place (for atCheck). Looked at one by one,
+    // so only those in the window: is it on top there, too? (What hides it may go away under the mouse.)
+    const shown = new WeakMap();
+    const fading = new Set(allDocs().flatMap((d) => d.getAnimations()).filter((a) => a.transitionProperty === 'opacity').map((a) => a.effect?.target));
+    let looks = 0;
+    const isShown = (el) => {
+      const c = meet(topRect(el), viewport());
+      if (!(c.right > c.left && c.bottom > c.top) || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      if (++looks > 2000 || controlAt(deepElementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2)) !== el) return false;
+      for (let n = fading.size ? el : null; n; n = parentX(n)) if (fading.has(n)) return false;
+      return true;
+    };
     let n = 0;
     const scan = (root) => {
       for (const el of root.querySelectorAll('*')) {
         if (++n > 60000) return;
         if (el.scrollTop || el.scrollLeft) marks.set(el, [el.scrollTop, el.scrollLeft]);
+        if (el.matches(MAYBE_CONTROL) && isShown(el)) shown.set(el, pageRect(el));
         if (page && el.ownerDocument === document && !isRootEl(el) && stays(el)) fixed.push(el);
         if (el.shadowRoot) scan(el.shadowRoot);
       }
     };
     for (const d of allDocs()) scan(d);
     const key = nextMark++;
-    shotMarks.set(key, { marks, bars: page ? barsShown(fixed) : null });
+    shotMarks.set(key, { marks, shown, bars: page ? barsShown(fixed) : null });
     while (shotMarks.size > 25) shotMarks.delete(shotMarks.keys().next().value);
     return { key, frames: frames().map((f) => ({ ...frameRecord(f), top: onTop(f.el) })) };
   }
