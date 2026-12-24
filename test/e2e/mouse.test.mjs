@@ -127,7 +127,7 @@ const MAP = `<div id="map" style="width:600px;height:200px;background:#cde">zoom
 PAGES['/map'] = page('Map', MAP);
 PAGES['/map-long'] = page('Map', MAP + LONG);
 PAGES['/canvas'] = page('Chart', '<canvas id="c" width="600" height="200"></canvas>');
-PAGES['/inner'] = page('Inner', `${LONG}<script>onscroll = () => parent.postMessage(scrollY, '*'); onclick = () => parent.postMessage('click', '*');</script>`);
+PAGES['/inner'] = page('Inner', `${LONG}<script>onscroll = () => parent.postMessage(scrollY, '*'); for (const what of ['click', 'mousemove', 'mouseup']) addEventListener(what, () => parent.postMessage(what, '*'));</script>`);
 PAGES['/late'] = page('Late', `<button id="plan" role="combobox" aria-haspopup="listbox" aria-expanded="true" aria-controls="list" aria-label="Plan">Basic</button>
   <div id="list" role="listbox" style="height:200px;width:300px;overflow:auto;overflow-anchor:none">${Array.from({ length: 300 }, (_, i) => `<div class="part"><div role="option" id="o${i}" class="opt">Plan ${i}</div></div>`).join('')}</div>
   <script>list.addEventListener('click', (e) => { plan.textContent = e.target.textContent; plan.setAttribute('aria-expanded', 'false'); });</script>`,
@@ -148,7 +148,7 @@ before(async () => {
     // A frame from another site: the page is opened as 127.0.0.1.
     if (pathname.startsWith('/frame')) {
       res.end(page('Frame', `<iframe id="f" title="Map" style="width:600px;height:200px;border:0" src="http://localhost:${server.address().port}/inner"></iframe>${pathname === '/frame-long' ? LONG : ''}
-        <script>window.inner = 0; onmessage = (e) => { inner = e.data; };</script>`));
+        <script>window.inner = 0; window.seen = []; onmessage = (e) => { if (typeof e.data === 'number') inner = e.data; else seen.push(e.data); };</script>`));
     } else res.end(PAGES[pathname] ?? page(`Page ${pathname}`, `<h1>${pathname}</h1>`));
   });
   await new Promise((r) => { server.listen(0, r); });
@@ -489,13 +489,18 @@ test('scrolling over a map, a canvas, another site\'s frame or a PDF: no "alread
   assert.equal(await ok('scroll', at), "Turned the mouse wheel down by 150 px over the PDF. cctether can't see how far it has scrolled: take a screenshot.");
 });
 
-test('a click on another site\'s frame in a tab in the background gets there', async () => {
+test('what the mouse does on another site\'s frame in a tab in the background gets there', async () => {
   // (In a browser with a window, a tab that is not drawn yet loses it: see CCTETHER_HEADED.)
-  for (const args of [{ x: 300, y: 120 }, { selector: '#f' }, { x: 300, y: 120 }, { selector: '#f' }]) {
+  const by = [{ x: 300, y: 120 }, { selector: '#f' }];
+  for (const [tool, args, tells, what] of [
+    ...[...by, ...by].map((args) => ['click', args, /frame "Map"/, 'click']),
+    ...[...by, ...by].map((args) => ['hover', args, /^Moved the mouse .*frame "Map"/, 'mousemove']),
+    ...by.map((from) => ['drag', { from, to: { dx: 40, dy: 0 } }, /^Dragged iframe "Map" /, 'mouseup']),
+  ]) {
     await open('/frame');
-    assert.match(await ok('click', args), /frame "Map"/);
-    for (let i = 0; i < 40 && await inPage('window.inner') !== 'click'; i++) await sleep(50);
-    assert.equal(await inPage('window.inner'), 'click', js(args));
+    assert.match(await ok(tool, args), tells);
+    for (let i = 0; i < 40 && !(await inPage('seen')).includes(what); i++) await sleep(50);
+    assert.ok((await inPage('seen')).includes(what), `${tool} ${js(args)}`);
     await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
   }
 });

@@ -322,8 +322,13 @@ async function clickNow(ctx, args) {
   }
 }
 
-export async function hover({ tab, s, deadline }, args) {
-  const p = await targetPoint(s, tab.id, args);
+export async function hover(ctx, args) {
+  return whilePainting(ctx.s, ctx.tab.id, () => hoverNow(ctx, args));
+}
+
+async function hoverNow({ tab, s, deadline }, args) {
+  let p = await targetPoint(s, tab.id, args);
+  if (await foreignDrawn(s, p.foreign)) p = await targetPoint(s, tab.id, args);
   const r = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
   const lines = [p.point ? `Moved the mouse to (${r0(p.x)}, ${r0(p.y)})${p.from}, over ${p.desc}.` : `Moved the mouse over ${p.desc} at (${r0(p.x)}, ${r0(p.y)}).`];
   if (p.covered) lines.push(`Note: ${p.covered} is on top of it at that point.`);
@@ -347,7 +352,7 @@ const elTarget = (o) => ({ ref: o.ref, selector: o.selector, text: o.text });
 async function dragPoint(s, tabId, o, screenshot) {
   const p = await pointArg(s, tabId, { x: o.x, y: o.y, screenshot });
   const r = await s.lib('at', [{ x: p.x, y: p.y }]);
-  return { x: p.x, y: p.y, desc: r.desc, from: p.from };
+  return { x: p.x, y: p.y, desc: r.desc, from: p.from, foreign: r.foreign };
 }
 
 export async function drag({ tab, s, startedAt = Date.now() }, args) {
@@ -413,7 +418,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
         const x = a.x + to.dx;
         const y = a.y + to.dy;
         const r = await s.lib('at', [{ x, y }]);
-        return { x, y, desc: r.desc, from: '' };
+        return { x, y, desc: r.desc, from: '', foreign: r.foreign };
       }
       return dragPoint(s, tab.id, to, args.screenshot);
     };
@@ -421,6 +426,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
     if (Math.hypot(b.x - a.x, b.y - a.y) < 2) throw bad('`from` and `to` are the same point: nothing to drag.');
 
     return await whilePainting(s, tab.id, async () => {
+      await foreignDrawn(s, a.foreign || b.foreign);
       await s.lib('dragWatch');
       let why = await halt();
       if (!why) {

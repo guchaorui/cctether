@@ -1654,7 +1654,7 @@ export function cctetherPageLib() {
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
   function pointOf(el) {
     const { hit, box, ...p } = measure(el);
-    return p;
+    return { ...p, foreign: isFrameEl(hit) };
   }
 
   /** pointOf(), with what is on top there (hit) and the part of el that can be seen (box). */
@@ -2242,7 +2242,6 @@ export function cctetherPageLib() {
       vw: vw(), vh: vh(),
       cw: se.clientWidth, // without the scrollbar
       room: o && o.room ? roomBesideBars() : null,
-      hidden: document.hidden,
       scrollX: window.scrollX, scrollY: window.scrollY,
       docW: Math.max(se.scrollWidth, document.documentElement.clientWidth),
       docH: Math.max(se.scrollHeight, document.documentElement.clientHeight),

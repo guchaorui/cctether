@@ -437,7 +437,10 @@ export async function shotPoint(s, tabId, id, x, y) {
   return { x: px - sx, y: py - sy, note };
 }
 
-/** Background tab, or its window is minimized (the page itself may still claim to be visible). */
+/**
+ * Background tab, or its window is minimized. (The page can't tell: while cctether is attached, it
+ * is told that it can be seen, and gets its frames, see setFocusEmulationEnabled.)
+ */
 async function isHiddenTab(tabId) {
   try {
     const t = await chrome.tabs.get(tabId);
@@ -731,8 +734,7 @@ async function pageShot(ctx, args) {
     fromSurface: true,
   };
   if (format === 'jpeg') params.quality = quality;
-  // (On a Mac, a tab whose window is covered by others counts as hidden for Chrome too.)
-  const hidden = m.hidden || await isHiddenTab(tab.id);
+  const hidden = await isHiddenTab(tab.id);
   const want = { width: Math.round(clip.width * fit), height: Math.round(clip.height * fit) };
   let r = await capture(ctx, params, hidden);
   // Without room (see measure) the scrollbars are gone now, and the page is wider than it was measured.
