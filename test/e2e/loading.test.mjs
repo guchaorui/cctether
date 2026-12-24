@@ -969,6 +969,12 @@ test('a PDF: read_page, find and wait_for say that its text cannot be read', asy
   assert.ok(r.ms < 4000, `${r.ms} ms`);
 });
 
+test('a full_page screenshot of a PDF says that it shows only the part in view', async () => {
+  const tab = await newTab('/doc.pdf');
+  assert.match(await ok('screenshot', { tab, full_page: true }), /, full page, .* It is a PDF: the image shows only the part that is in view\. Scroll to see more\.$/);
+  assert.doesNotMatch(await ok('screenshot', { tab }), /PDF/);
+});
+
 test('a PDF that is loaded again, or gone back to, has loaded', async () => {
   // (Chrome lets go of the tab each time. The address is the one from before.)
   const tab = await newTab('/plain');

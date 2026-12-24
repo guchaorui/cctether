@@ -868,7 +868,8 @@ async function pageShot(ctx, args) {
   if (mode === 'full page' && (clip.height <= m.vh + 1 || m.locked)) {
     // An app shell: the page doesn't scroll, a pane inside it does. Say how to get all of it.
     const pane = await s.lib('mainScroller').catch(() => null);
-    if (pane?.frame) {
+    if (await s.lib('isPdf').catch(() => false)) desc += ' It is a PDF: the image shows only the part that is in view. Scroll to see more.';
+    else if (pane?.frame) {
       desc += ` The page itself does not scroll: its content scrolls inside [${pane.ref}] ${pane.desc} (${pane.height} CSS px tall), which is a frame or in one. Capturing all of a frame's content in one image isn't supported yet: scroll it with scroll (ref: ${pane.ref}, direction "down") and take more screenshots.`;
     } else if (pane) {
       desc += ` The page itself does not scroll: its content scrolls inside [${pane.ref}] ${pane.desc} (${pane.height} CSS px tall). To capture all of that, call screenshot with ref: ${pane.ref} and full_page: true.`;
