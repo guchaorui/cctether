@@ -57,6 +57,11 @@ const PAGES = {
     <div id="c" style="top: 240px; width: 100px; height: 100px; background: #0f0"></div>
     <div id="flat" style="top: 400px; width: 760px; height: 10px; background: #0ff"></div>
     <div style="top: 3000px; height: 1px">end</div>`),
+  // Notes how narrow its rows get, and has places of scrolling to lose.
+  '/long': html('Long', `<style>body { margin: 0; font: 14px sans-serif } #pane { height: 100px; overflow: auto } #pane p { height: 900px; width: 3000px }</style>
+    <input id="i"><div id="pane"><p>pane</p></div><ol>${'<li>A row with enough words in it to be extremely tall in a page one px wide</li>'.repeat(600)}</ol>
+    <script>const own = new CSSStyleSheet(); own.replaceSync('li { color: #123 }'); document.adoptedStyleSheets = [own]; let least = Infinity;
+      new ResizeObserver((es) => { least = Math.min(least, es[0].contentRect.width); }).observe(document.querySelector('li'));</script>`),
   // Things that stay in the window while the page scrolls, and things that don't.
   '/bars': html('Bars', `<style>body { margin: 0; height: 4000px } #back { position: fixed; inset: 0; background: #eef } button { position: absolute; left: 20px; width: 200px; height: 30px }
       #top, #bottom { position: fixed; left: 0; right: 0; height: 40px; background: #d33; z-index: 5 } #top { top: 0 } #bottom { bottom: 0 }
@@ -504,6 +509,56 @@ test('no size is set while Chrome is still at a picture that nobody waits for an
   await closeTabs(tab);
 });
 
+test('a picture whose page goes before its turn has come is never begun', async () => {
+  const tab = await newTab('/blocks');
+  await ok('screenshot', { tab });
+  // One that nobody waits for any more, and Chrome is still at it.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); let over;
+    s.picture = new Promise((r) => { over = r; }).then(() => { s.picture = null; }); s.pictureAt = Date.now(); self.pictureOver = over; return true; })()`);
+  await sw.evaluate('Object.assign(self.spy, { calls: [], pictures: [] }), true');
+  const running = call('screenshot', { tab, selector: '#b' });
+  await sleep(500);
+  await ui.evaluate(`chrome.tabs.update(${tab}, { url: '${base}/blocks?next' }).then(() => 1)`);
+  assert.equal((await running).code, 'navigated');
+  await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).lanes.size`), 'the tab to be free');
+  await sw.evaluate('self.pictureOver(), true');
+  await sleep(500);
+  assert.deepEqual((await spy('calls')).filter((c) => /captureScreenshot|DeviceMetrics/.test(c)), []);
+  await looksRight(tab, await pageOf(tab), 'the next page');
+  await closeTabs(tab);
+});
+
+test('a size that Chrome refused to put right is put right with the next picture', async () => {
+  const tab = await newTab('/blocks');
+  await ok('screenshot', { tab });
+  // (The picture that does it has a quality of 1.)
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); s.unsettled = true; const real = chrome.debugger.sendCommand; self.refusals = 0;
+    chrome.debugger.sendCommand = (t, m, p) => (m === 'Page.captureScreenshot' && p.quality === 1 && self.refusals < 5 ? (self.refusals++, Promise.reject(new Error('{"code":-32000,"message":"Unable to capture screenshot"}'))) : real.call(chrome.debugger, t, m, p));
+    return true; })()`);
+  await ok('screenshot', { tab });
+  assert.equal(await sw.evaluate('self.refusals'), 5);
+  assert.equal(await sw.evaluate(`self.cctether.existingSession(${tab}).unsettled`), true);
+  await ok('screenshot', { tab });
+  assert.equal(await sw.evaluate(`self.cctether.existingSession(${tab}).unsettled`), false);
+  await looksRight(tab, await pageOf(tab), 'after the second');
+  await closeTabs(tab);
+});
+
+test('resize_viewport behind a set_color_scheme that takes long comes back in time, and changes nothing afterwards', async () => {
+  const tab = await newTab('/blocks');
+  await ok('find', { tab, selector: '#a' });
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); s.emulationQueue = new Promise((r) => { self.go = r; }); return true; })()`);
+  const t0 = Date.now();
+  const r = await sw.evaluate(`self.cctether.runTool('resize_viewport', ${js({ tab, width: 500, height: 400 })}, { startedAt: Date.now() - 27_000 }).then(() => 'done', (e) => e.code + ': ' + e.message)`);
+  assert.match(r, /^timeout: Not done: /);
+  assert.ok(Date.now() - t0 < 2500, `${Date.now() - t0} ms, 1000 were left`);
+  await sw.evaluate('self.go(), true');
+  await sleep(300);
+  assert.equal(await sw.evaluate(`self.cctether.existingSession(${tab}).viewport`), null);
+  await looksRight(tab, await pageOf(tab), 'afterwards');
+  await closeTabs(tab);
+});
+
 test('a viewport call on a page that does not answer comes back in time', async () => {
   const tab = await newTab('/blocks');
   await ok('resize_viewport', { tab, width: 440, height: 600 });
@@ -603,6 +658,32 @@ test('a full-page picture leaves the page laid out as it was, scrollbars and all
   assert.equal(await layout(), own);
   await page.evaluate('scrollTo(0, 0)');
   await looksRight(tab, page, 'afterwards');
+  await closeTabs(tab);
+});
+
+test('for a picture of more than the window the page is never laid out as narrow as Chrome makes it for a moment, and nothing in it scrolls', async () => {
+  // (That takes long, and articles of Wikipedia never came to an end, with ever more memory in use.)
+  const tab = await newTab('/long');
+  const page = await pageOf(tab);
+  const state = () => page.evaluate('[scrollX, scrollY, pane.scrollLeft, pane.scrollTop, document.activeElement.id, document.adoptedStyleSheets.length, document.adoptedStyleSheets[0] === own].join()');
+  for (const [what, css] of [['plain', ''], ['max-height', 'body { max-height: 100vh }'], ['hidden across', 'body { overflow-x: hidden }'],
+    ['wide', 'ol { width: 4000px }'], ['right to left', 'html { direction: rtl } ol { width: 4000px }'], ['100vw', 'ol { width: 4000px } li { width: 100vw }'],
+    ['the body scrolls', 'html { height: 100%; overflow: hidden } body { height: 100%; overflow: auto }']]) {
+    await page.evaluate(`{ let st = document.querySelector('#extra'); if (!st) { st = document.createElement('style'); st.id = 'extra'; document.head.append(st); } st.textContent = ${js(css)};
+      i.focus({ preventScroll: true }); scrollTo(${what === 'right to left' ? -700 : 700}, 5000); document.body.scrollTop = 5000; pane.scrollTo(300, 200); 1 }`);
+    await sleep(200);
+    await page.evaluate('least = Infinity, 1');
+    const before = await state();
+    const place = await page.evaluate('document.body.scrollTop');
+    await ok('screenshot', { tab, full_page: true });
+    await sleep(100);
+    assert.equal(await state(), before, what);
+    assert.equal(await page.evaluate('document.body.scrollTop'), place, what);
+    if (what === '100vw') continue; // (these rows do get narrow, but the page no taller)
+    assert.ok(await page.evaluate('least > 300'), `${what}: a row was ${await page.evaluate('least')} px wide`);
+  }
+  await ok('screenshot', { tab, selector: 'ol' });
+  assert.ok(await page.evaluate('least > 300'), `the list: a row was ${await page.evaluate('least')} px wide`);
   await closeTabs(tab);
 });
 
@@ -877,6 +958,23 @@ test('a point of a full-page picture, with the page scrolled since: not where a 
   await closeTabs(tab);
 });
 
+test('a point of a full-page picture on one of very many things that stick out of a fixed box is not pressed after scrolling', async () => {
+  const tab = await newTab('/marks');
+  const page = await pageOf(tab);
+  await page.evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="none" style="position:fixed;left:0;top:0;width:0;height:0">'
+    + Array.from({ length: 80 }, (_, i) => '<button style="position:absolute;padding:0;border:0;width:30px;height:20px;left:' + (i % 10) * 40 + 'px;top:' + Math.floor(i / 10) * 25 + 'px">' + i + '</button>').join('') + '</div>')`);
+  const { text, image } = await ok('screenshot', { tab, full_page: true, format: 'png' });
+  const k = pngSize(image.data)[0] / await page.evaluate('document.documentElement.scrollWidth');
+  await page.evaluate('scrollTo(0, 100)');
+  for (const i of [43, 77]) {
+    const at = { tab, screenshot: shotNumber(text), x: ((i % 10) * 40 + 15) * k, y: (Math.floor(i / 10) * 25 + 10) * k };
+    assert.match(await fails('click', at, 'stale_screenshot'), /is on button, which does not scroll with the page, and the page has scrolled since\. Take a new screenshot/, `button ${i}`);
+  }
+  // A place with none of them.
+  assert.match((await ok('click', { tab, screenshot: shotNumber(text), x: 600 * k, y: 300 * k })).text, /^Clicked at /);
+  await closeTabs(tab);
+});
+
 test('a page with very many sticky elements: a full-page picture does not keep it busy for long', async () => {
   const tab = await newTab('/many');
   await ok('find', { tab, selector: '.head' });
@@ -941,6 +1039,12 @@ test('an element that a box around it cuts off: only what can be seen of it is i
   r = await shot('#escapes');
   assert.equal(r.size, '360×300', r.text);
   assert.ok(r.px.every((p) => like(p, [255, 0, 255])), js(r.px));
+  // A box that is drawn at half its size.
+  await page.evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="half" style="position:fixed;left:0;top:0;width:200px;height:200px;overflow:hidden;background:#fff;transform:scale(.5);transform-origin:0 0"><div id="small" style="height:900px;background:#0a0"></div></div>')`);
+  r = await shot('#small');
+  assert.equal(r.size, '200×200', r.text); // (100 CSS px, at 2 px each)
+  assert.ok(r.px.every((p) => like(p, [0, 170, 0])), js(r.px));
+  await page.evaluate("document.querySelector('#half').remove()");
   // Nothing of it can be seen.
   r = await shot('#next');
   assert.match(r.text, / It is not in the image: it lies outside div#slides\.box, which hides what sticks out of it\. The image shows what is in its place\.$/);

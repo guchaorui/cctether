@@ -252,8 +252,8 @@ async function moveOnto(ctx, p, { strict, modifiers }) {
   for (let follow = 0; ; follow++) {
     const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
-    const { ref, doc, x, y, cx, cy, href, ctl: hits, other, desc } = p;
-    const c = await lastLook(ctx, 'clickCheck', { ref, doc, x, y, cx, cy, href, ctl: hits, other, desc, strict });
+    const { ref, doc, x, y, cx, cy, href, ctl: hits, leads, other, desc } = p;
+    const c = await lastLook(ctx, 'clickCheck', { ref, doc, x, y, cx, cy, href, ctl: hits, leads, other, desc, strict });
     if (c.why) throw over(c.why, c.meant);
     if (!c.moved) return { ...p, covered: c.covered, off: c.off };
     if (follow === FOLLOW_MAX) throw over('it moved away each time');
@@ -265,17 +265,18 @@ async function moveOnto(ctx, p, { strict, modifiers }) {
 /**
  * The same for a point: move the mouse there and see whether a press is still for what was there. Returns
  * the point with what is there now, or { dialog }. Throws if a control has only come up there with the mouse:
- * then also when the call is repeated, until a new screenshot has shown it.
+ * then also when the call is repeated, until a screenshot has shown it (and shot, if the point is on one, is
+ * no older than that).
  */
-async function moveToPoint(ctx, p, { modifiers }) {
+async function moveToPoint(ctx, p, { modifiers, shot }) {
   const { s, deadline } = ctx;
   const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
   if (moved.dialog) return { dialog: moved.dialog };
-  const shot = [...s.shots.keys()].at(-1);
-  const not = s.cameUp?.doc === p.was.doc && s.cameUp.shot === shot ? s.cameUp.ref : null;
+  const { doc, shown, ref, desc } = s.cameUp ?? {};
+  const not = doc === p.was.doc && !(shown && (shot == null || shot >= shown)) ? { ref, desc } : null;
   const c = await lastLook(ctx, 'atCheck', { x: p.x, y: p.y, was: p.was, not });
   if (c.why) {
-    s.cameUp = { ref: c.new, doc: p.was.doc, shot };
+    s.cameUp = { ...c.new, doc: p.was.doc, x: p.x, y: p.y };
     const on = p.was.seen === false ? '' : `, on ${p.desc}`; // (that is what lies there transparent, not what can be seen)
     throw new ToolError('no_element', `Did not click at (${r0(p.x)}, ${r0(p.y)})${p.from}${on}: ${c.why}, so that would get the click. ${c.meant} Else take a screenshot and check before trying again.`);
   }
@@ -291,9 +292,12 @@ const foreignDrawn = async (s, ...frames) => frames.some(Boolean) && s.painting 
 /** What look() finds, once the frame of another site that is there (its `foreign`) is drawn: that takes a moment, so it looks again. */
 async function lookDrawn(s, look) {
   let r = await look();
+  const page = (a) => a.was?.doc ?? a.doc;
+  const first = page(r);
   for (let was = 0, i = 0; i < 3 && r.foreign !== was && await foreignDrawn(s, r.foreign); i++) {
     was = r.foreign;
     r = await look(r);
+    if (page(r) !== first) throw new ToolError('navigated', 'Nothing was done: the page went to another one in the meantime. Take a screenshot first.');
   }
   return r;
 }
@@ -328,10 +332,13 @@ async function clickNow(ctx, args) {
   const newTabs = watchNewTabs(tab.id);
   try {
     // The last check comes after the bookkeeping above: nothing between it and the press.
-    const m = p.point ? await moveToPoint(ctx, p, { modifiers }) : await moveOnto(ctx, p, { strict, modifiers });
+    const m = p.point ? await moveToPoint(ctx, p, { modifiers, shot: args.screenshot }) : await moveOnto(ctx, p, { strict, modifiers });
     if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     p = m;
-    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers }));
+    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers })).catch((e) => {
+      if (!e.halfway) throw e;
+      return { cut: true }; // the first click led to another page: settle says to which
+    });
     const how = [
       r.cut ? `Began to ${clickCount === 2 ? 'double' : 'triple'}-click`
         : clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
@@ -349,6 +356,7 @@ async function clickNow(ctx, args) {
       if (r.cut) lines.push(`A dialog came before all ${clickCount} clicks were made, and the rest was not sent.`);
       lines.push(dialogNote(tab.id, r.dialog));
     } else {
+      if (r.cut) lines.push(`The page went to another one before all ${clickCount} clicks were made, and the rest was not sent.`);
       const note = await settle(s, w, tab.id, before.url, { newTabs, ...settleFrom(before, deadline) });
       if (note) lines.push(note);
       else if (p.off && !p.covered) lines.push('It is disabled, so the page probably ignored the click.');
@@ -1209,8 +1217,9 @@ async function scrollNow(ctx, args) {
   const unseen = !after.lost && user && sameScroll(after, before); // that took the wheel, not what cctether can see
   // Nothing moved: scroll with script instead (not if an area is gone: what to move is unclear).
   if (!after.lost && !user && sameScroll(after, before) && Date.now() < deadline) {
-    const done = await s.lib('scrollByJs', [{ ...again, dx, dy }]);
-    after = await s.lib('scrollState', [again]);
+    const left = () => ({ timeoutMs: Math.max(1, Math.min(10_000, deadline + 1000 - Date.now())) });
+    const done = await s.lib('scrollByJs', [{ ...again, dx, dy }], { ...left(), check: () => inTime(deadline, tooLateError) });
+    after = await s.lib('scrollState', [again], left());
     if (!done) after.lost = true;
   }
   const lines = [];

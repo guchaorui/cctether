@@ -201,6 +201,13 @@ export const arrived = (st) => !st.pending && (st.loaded || st.stopped || (st.sa
 /** Whether a further page is on its way to a tab. (An address that led nowhere can stay there as pending.) */
 export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
 
+/** Only what is known here. Whether trying again is safe depends on the tool: tools/index.js. */
+function noAnswerError(ms, what) {
+  const e = new ToolError('timeout', `The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
+  e.noAnswer = true;
+  return e;
+}
+
 class TabSession {
   /** since: returnsSoFar() when cctether began to attach. */
   constructor(tabId, since) {
@@ -274,7 +281,10 @@ class TabSession {
     this.screencast = false;
     /** Recent screenshots by number, to turn image points into viewport points (tools/page.js). */
     this.shots = new Map();
-    /** The control that a click at a point was refused for last, as it only came up with the mouse: { ref, doc, shot } (tools/input.js). */
+    /**
+     * The control that a click at a point was refused for last, as it only came up with the mouse: { ref, doc,
+     * desc, x, y (that point) } (tools/input.js). shown: the number of the first screenshot that shows it since.
+     */
     this.cameUp = null;
     this.newDialogSignal();
   }
@@ -320,12 +330,7 @@ class TabSession {
     const ended = new Promise((_, reject) => {
       off = this.on((m) => { if (m === 'cctether.detached') reject(detachedError(this.tabId, this.endReason)); });
     });
-    return withTimeout(Promise.race([p, ended]).finally(off), timeoutMs, () => {
-      // Only what is known here. Whether trying again is safe depends on the tool: tools/index.js.
-      const e = new ToolError('timeout', `The page did not answer within ${Math.round(timeoutMs / 100) / 10} s (${method}).`);
-      e.noAnswer = true;
-      return e;
-    });
+    return withTimeout(Promise.race([p, ended]).finally(off), timeoutMs, () => noAnswerError(timeoutMs, method));
   }
 
   /** Reject with dialog_open as soon as a JS dialog opens while `promise` is pending. */
@@ -379,8 +384,9 @@ class TabSession {
    * Send one whole input action: a click, a key press, a piece of text. events: [method, params]
    * each. It isn't begun when the time for the call is over (late(): the error for that) or a
    * dialog is open. Once begun it goes on to its end, unless the page opens a dialog in the middle
-   * (it can on mousedown), doesn't answer, or the time is over: then nothing more is pressed. But
-   * what is down is always let go of again; half a click would leave the button down.
+   * (it can on mousedown), goes to another page, doesn't answer, or the time is over: then nothing
+   * more is pressed. But what is down is always let go of again; half a click would leave the
+   * button down.
    *
    * With a dialog the call hears of it at once: { dialog, cut }. What is down is let go of when that
    * is closed; until then it is no other call's turn (inTurn). cut: something was still to be pressed.
@@ -405,10 +411,14 @@ class TabSession {
     let past = this.dialogs; // how many the page has come out of
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
     const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
-    let pageGone; // what was on its way to the page then often never gets an answer
+    let left = false; // the page has gone: the rest was meant for that one
+    let pageGone; // what was on its way to it then often never gets an answer
     const gone = new Promise((resolve) => { pageGone = resolve; });
     const off = this.on((m, p) => {
-      if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(pageGone, INPUT_LOST_MS);
+      if (m === 'Page.frameNavigated' && !p.frame.parentId) {
+        left = true;
+        setTimeout(pageGone, INPUT_LOST_MS);
+      }
       if (m !== 'Page.javascriptDialogOpening' || dialog) return;
       dialog = true;
       how.cut = !events.slice(next).every(letsGo);
@@ -424,7 +434,7 @@ class TabSession {
         }
         next++;
         if (letsGo(event)) down.delete(params.button ?? (params.code || params.key));
-        else if (!together && (dialog || unanswered || (next > 1 && Date.now() > deadline))) {
+        else if (!together && (dialog || left || unanswered || (next > 1 && Date.now() > deadline))) {
           how.cut = true;
           continue;
         } else if (params.type === 'mousePressed') down.add(params.button);
@@ -442,6 +452,11 @@ class TabSession {
       off();
     }
     if (unanswered) throw unanswered;
+    if (how.cut && left && !dialog) {
+      const e = new ToolError('navigated', 'The page went to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.');
+      e.halfway = true;
+      throw e;
+    }
     if (how.cut) throw new ToolError('timeout', 'The time for this call ran out before all of it was sent, as the page answers slowly. A key or button that was down has been let go of. Look at the page before you repeat it.');
   }
 
@@ -785,12 +800,16 @@ class TabSession {
    * functions report expected failures as { __error: { code, message } }. If the page's world
    * went away (a navigation), the call is tried again in the new one, unless `retry` is false.
    * check(): throws if the call must not go out after all; run right before it is sent.
+   * timeoutMs: for all of it. (Without that each step has its own time.)
    */
-  async lib(fn, args = [], { timeoutMs = DEFAULT_TIMEOUT_MS, retry = true, check = null } = {}) {
+  async lib(fn, args = [], { timeoutMs = null, retry = true, check = null } = {}) {
+    const end = timeoutMs == null ? Infinity : Date.now() + timeoutMs;
+    const left = () => Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, end - Date.now()));
     for (let attempt = 0; ; attempt++) {
       let ctx;
       try {
-        ctx = await this.guardDialog(this.world());
+        const world = this.guardDialog(this.world());
+        ctx = await (end === Infinity ? world : withTimeout(world, left(), () => noAnswerError(timeoutMs, fn)));
         check?.(); // last synchronous checks of the caller, right before the command goes out
         const r = await this.guardDialog(this.send('Runtime.callFunctionOn', {
           functionDeclaration: LIB_CALL,
@@ -798,7 +817,7 @@ class TabSession {
           arguments: [{ value: fn }, { value: args }],
           returnByValue: true,
           awaitPromise: true,
-        }, { timeoutMs }));
+        }, { timeoutMs: end === Infinity ? DEFAULT_TIMEOUT_MS : Math.max(1, end - Date.now()) }));
         if (r.exceptionDetails) {
           throw new ToolError('internal', `cctether's page script "${fn}" failed: ${exceptionToText(r.exceptionDetails)}`);
         }
@@ -812,7 +831,7 @@ class TabSession {
         return v;
       } catch (e) {
         // retry: false for calls that must not run in another document than the one before.
-        if (retry && attempt < 3 && isContextGone(e)) {
+        if (retry && attempt < 3 && isContextGone(e) && Date.now() < end) {
           if (ctx === undefined || this.worldCtx === ctx) this.worldCtx = null;
           await sleep(100 * (attempt + 1));
           continue;

@@ -24,6 +24,8 @@ let base;
 // Every page notes what gets the clicks: by the nearest id.
 const LOG = "<script>window.log = []; addEventListener('click', (e) => log.push(e.composedPath()[0].closest?.('[id]')?.id ?? e.target.localName), true);</script>";
 const page = (title, body, css = '') => `<!doctype html><title>${title}</title><style>body { margin: 20px; font: 14px sans-serif } ${css}</style>${LOG}<body>${body}`;
+/** Nothing but a button: a click meant for the page before must not press it. */
+const BUY = page('Shop', '<button id="buy" style="position:fixed;inset:0;width:100%">Buy</button>');
 const hide = 'position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)';
 
 const ROW = `.row { display: flex; position: relative; width: 600px; height: 40px; align-items: center } .date { margin-left: auto; width: 120px }
@@ -282,6 +284,11 @@ test('a preview that a thumbnail shows under the mouse is the same link; a "Dele
   for (const [id, name] of [['t2', 'link "Delete"'], ['t3', 'link#over-v3']]) {
     assert.match(await fails('click', { selector: `#${id}` }, 'no_element'), new RegExp(`: ${name} \\(ref \\d+\\) came on top of it when the mouse went over it`));
   }
+  // The page gives the link another address as the mouse comes, and lays one over it that leads there, too.
+  await inPage(`t1.href = '/watch/1', t1.addEventListener('mouseenter', () => { t1.href = '/buy';
+    document.querySelectorAll('[id^=over]').forEach((o) => { o.href = '/buy'; }); }), 1`);
+  await ok('hover', { x: 900, y: 600 });
+  assert.match(await fails('click', { selector: '#t1' }, 'no_element'), / came on top of it when the mouse went over it/);
   assert.deepEqual(await got(), []);
 });
 
@@ -314,6 +321,83 @@ test('a click at a point is not taken by a control that only comes up there with
     assert.deepEqual(await got(), ['subject'], path);
     await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
   }
+});
+
+test('a control that a click at a point was refused for is pressed only once a screenshot has shown it', async () => {
+  await open('/hover-css');
+  const at = await middle('#date');
+  const shot = async (args = {}) => Number((await ok('screenshot', args)).match(/This is screenshot (\d+)/)[1]);
+  const before = await shot();
+  const refused = /button "Delete" \(ref \d+\) came up there with the mouse/;
+  assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), refused);
+  // The mouse is there now. A picture of something else doesn't show the button.
+  await inPage("document.body.insertAdjacentHTML('beforeend', '<p id=\"else\">Something else</p>'), 1");
+  await shot({ selector: '#else' });
+  assert.match(await fails('click', at, 'no_element'), refused);
+  assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), refused);
+  // Nor is it another one because the page has made the row's buttons anew.
+  const anew = () => inPage("{ const a = document.querySelector('.acts'); a.replaceWith(a.cloneNode(true)); 1 }");
+  await anew();
+  assert.match(await fails('click', at, 'no_element'), refused);
+  await anew();
+  const after = await shot();
+  // On the picture that shows it, it can be meant. On the one from before it can't.
+  assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), refused);
+  assert.deepEqual(await got(), []);
+  const now = await shot();
+  assert.match(await ok('click', { ...at, screenshot: now }), /, on button "Delete"\.$/);
+  assert.deepEqual(await got(), ['del']);
+  assert.ok(after < now);
+});
+
+test('a page that comes while a frame of another site is awaited gets no click, wheel or mouse', async () => {
+  PAGES['/buy'] = BUY;
+  for (const [tool, args] of [['click', {}], ['hover', {}], ['scroll', { direction: 'down' }]]) {
+    await open('/frame');
+    const at = await middle('#f');
+    await sw.evaluate(`(() => {
+      const s = self.cctether.existingSession(${tab});
+      s.lib = async function (name, ...a) {
+        const r = await Object.getPrototypeOf(this).lib.call(this, name, ...a);
+        if (name !== 'foreignDrawn') return r;
+        delete this.lib;
+        const { docGen } = this;
+        await chrome.debugger.sendCommand(this.target, 'Runtime.evaluate', { expression: "location.href = '/buy'" });
+        while (this.docGen === docGen) await new Promise((done) => { setTimeout(done, 20); });
+        await new Promise((done) => { setTimeout(done, 200); });
+        return r;
+      };
+      return true;
+    })()`);
+    assert.match(await fails(tool, { ...at, ...args }, 'navigated'), /^Nothing was done: the page went to another one in the meantime\. Take a screenshot first\.$/, tool);
+    assert.deepEqual(await got(), []);
+    await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  }
+});
+
+test('the second click of a double click, or the key of a combination, does not go to a page that has come meanwhile', async () => {
+  PAGES['/buy'] = BUY;
+  const never = (which) => sw.evaluate(`(() => { // Chrome often gives no answer to what was on its way to a page that goes
+    const real = chrome.debugger.sendCommand;
+    chrome.debugger.sendCommand = (target, method, p) => {
+      const r = real.call(chrome.debugger, target, method, p);
+      if (!(${which})) return r;
+      chrome.debugger.sendCommand = real;
+      return real.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "location.href = '/buy'" }).then(() => new Promise(() => {}));
+    };
+    return true;
+  })()`);
+  await open('/still');
+  await never("p.type === 'mouseReleased'");
+  const t = await ok('click', { x: 100, y: 100, click_count: 2 });
+  assert.match(t, /^Began to double-click at \(100, 100\), on .*\. The page went to another one before all 2 clicks were made, and the rest was not sent\. The page navigated to \S+\/buy \(HTTP 200\): "Shop"\.$/);
+  assert.deepEqual(await got(), []);
+  await sw.evaluate(`chrome.tabs.remove(${tab}).then(() => true)`);
+  await open('/still');
+  await inPage('document.body.tabIndex = 0, document.body.focus(), 1');
+  await never("p.type === 'rawKeyDown'");
+  assert.match(await fails('press_key', { key: 'Control+Enter' }, 'navigated'), /^The page went to another one before all of it was sent, and the rest was not sent\./);
+  assert.deepEqual(await got(), []);
 });
 
 test('a click at a point goes ahead where the mouse changes nothing that matters', async () => {

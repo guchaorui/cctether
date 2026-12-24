@@ -479,8 +479,9 @@ export function cctetherPageLib() {
     let { left, top, right, bottom } = r;
     for (const { el, x, y } of list) {
       const pr = el.getBoundingClientRect();
-      if (x) { left = Math.max(left, pr.left + el.clientLeft); right = Math.min(right, pr.left + el.clientLeft + el.clientWidth); }
-      if (y) { top = Math.max(top, pr.top + el.clientTop); bottom = Math.min(bottom, pr.top + el.clientTop + el.clientHeight); }
+      const scale = (seen, laid) => (laid && Math.abs(seen - laid) > 1 ? seen / laid : 1); // (transform: its other sizes are without it)
+      if (x) { const k = scale(pr.width, el.offsetWidth); left = Math.max(left, pr.left + el.clientLeft * k); right = Math.min(right, pr.left + (el.clientLeft + el.clientWidth) * k); }
+      if (y) { const k = scale(pr.height, el.offsetHeight); top = Math.max(top, pr.top + el.clientTop * k); bottom = Math.min(bottom, pr.top + (el.clientTop + el.clientHeight) * k); }
     }
     return { left, top, right, bottom };
   }
@@ -1900,10 +1901,11 @@ export function cctetherPageLib() {
   /**
    * Is the link c only a preview of what the link `from` leads to: it lies over all of `box`, leads
    * to the same web page, and says nothing that el doesn't? Sites lay one over a thumbnail under
-   * the mouse. (The address alone doesn't tell: "Delete" may have the one of the entry.)
+   * the mouse. (The address alone doesn't tell: "Delete" may have the one of the entry.) led: where
+   * `from` led to before the mouse came: a page can change that at the same time.
    */
-  function previews(c, from, el, box, hit) {
-    if (c.localName !== 'a' || from?.localName !== 'a' || c.href !== from.href || !/^https?:/.test(c.href)) return false;
+  function previews(c, from, el, box, hit, led = from?.href) {
+    if (c.localName !== 'a' || from?.localName !== 'a' || c.href !== led || !/^https?:/.test(c.href)) return false;
     const page = (url) => url.split('#')[0];
     if (page(c.href) === page(c.ownerDocument.URL)) return false;
     const says = (n) => [norm(textOf(n)), accName(n)];
@@ -2043,7 +2045,7 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), rival: null, other: null, cx: p.x, cy: p.y, href: hrefOf(el), refuse: null, note: '', off: false, foreign: foreignFrame(hit) };
+    const out = { ...p, late, ctl: ctl && ref(ctl), leads: ctl?.href, rival: null, other: null, cx: p.x, cy: p.y, href: hrefOf(el), refuse: null, note: '', off: false, foreign: foreignFrame(hit) };
     const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
       out.off = letsThrough(el, hit);
@@ -2130,8 +2132,9 @@ export function cctetherPageLib() {
     }
     const m = measure(el);
     const way = wayTo(el, hit, o.x, o.y);
-    const from = refEl(o.ctl) ?? linkAround(el);
-    const newOne = (c) => (ref(c) !== o.ctl || (o.other?.seen === false && shownNow(c))) && !(m.box && previews(c, from, el, m.box, hit));
+    const from = refEl(o.ctl);
+    const led = from ? o.leads : o.href;
+    const newOne = (c) => (ref(c) !== o.ctl || (o.other?.seen === false && shownNow(c))) && !(m.box && previews(c, from ?? linkAround(el), el, m.box, hit, led));
     const would = (c, how) => ({ why: `${named(c)} ${how}`, meant: IF_MEANT });
     if (way) {
       const taken = takenBy(el, way);
@@ -2203,8 +2206,9 @@ export function cctetherPageLib() {
   /**
    * After the mouse went to the point o.x, o.y and right before a press there: is that still for what
    * at() found (o.was)? { why, new } if a control has come up there with the mouse, as a row's "Delete" does:
-   * nobody can have meant that one. o.not: the number of one that this was said of before. Else what is
-   * there now, as from at(), and note: which control has given way to something that is none.
+   * nobody can have meant that one. o.not: { ref, desc } of one that this was said of before; the page may
+   * have made it anew since. Else what is there now, as from at(), and note: which control has given way to
+   * something that is none.
    */
   async function atCheck(o) {
     await nextFrame();
@@ -2217,13 +2221,31 @@ export function cctetherPageLib() {
     if (!ctl) return { ...now, note: was.ctl ? `Before the mouse arrived, ${was.desc} was there.` : '' };
     const old = refEl(was.ctl);
     const same = () => {
-      if (ref(ctl) === o.not) return false;
+      if (o.not && (ref(ctl) === o.not.ref || (!refEl(o.not.ref) && labelIn(ctl) === o.not.desc))) return false;
       if (ctl === old) return was.seen || !shownNow(ctl);
       if (!old || !rendered(old)) return madeAnew(was, hit) === ctl;
       const m = measure(old);
-      return !m.__error && previews(ctl, linkAround(old), old, m.box, hit);
+      return !m.__error && previews(ctl, linkAround(old), old, m.box, hit, was.href);
     };
-    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: ref(ctl) };
+    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: { ref: ref(ctl), desc: labelIn(ctl) } };
+  }
+
+  /**
+   * Does the part o.clip (page px) of the page show the control that atCheck named: o.ref, or if the page has
+   * made it anew, the one described the same (o.desc) at the point o.x, o.y?
+   */
+  function seenIn(o) {
+    if (o.doc !== docToken) return false;
+    let el = refEl(o.ref);
+    if (!el) {
+      const now = controlAt(deepElementFromPoint(o.x, o.y));
+      if (now && labelIn(now) === o.desc) el = now;
+    }
+    if (!el || !shownNow(el)) return false;
+    const m = measure(el);
+    if (m.__error || m.covered) return false;
+    const [x, y] = [m.x + window.scrollX - o.clip.x, m.y + window.scrollY - o.clip.y];
+    return x >= 0 && y >= 0 && x < o.clip.width && y < o.clip.height;
   }
 
   /**
@@ -2343,6 +2365,29 @@ export function cctetherPageLib() {
     try { return inTree(document) ? null : { width: cw, height: ch }; } catch { return null; }
   }
 
+  /**
+   * Before Chrome takes a picture of more than the window, it makes the page 1×1 px for a moment. Laid
+   * out in that width a long page is hundreds of thousands of px tall: that takes long, and with some
+   * (articles of Wikipedia) it never comes to an end, while their process takes more and more memory.
+   * So for that moment (no window is that narrow) the page and its body keep their sizes, and with
+   * them the places that they and what is in them are scrolled to. What is taller all the same (parts
+   * as wide as the window) is cut off. Not by a <style>: the page would see that.
+   */
+  let sizeKept = null;
+  function keepSize(on) {
+    const others = document.adoptedStyleSheets.filter((sheet) => sheet !== sizeKept);
+    if (on) {
+      const se = document.scrollingElement || document.documentElement;
+      const least = (w, h) => `min-width:${w}!important;min-height:${h}!important;`;
+      const { width: w, height: h } = document.body ? getComputedStyle(document.body) : {};
+      const body = /px$/.test(w) ? `body{${least(w, h)}max-width:${w}!important;max-height:${h}!important;contain:paint!important}` : '';
+      sizeKept ??= new CSSStyleSheet();
+      sizeKept.replaceSync(`@media (max-width:8px){html{${least(`${se.scrollWidth}px`, `${se.scrollHeight}px`)}}${body}}`);
+      others.push(sizeKept);
+    }
+    document.adoptedStyleSheets = others;
+  }
+
   function metrics(o) {
     const se = document.scrollingElement || document.documentElement;
     return {
@@ -2424,22 +2469,23 @@ export function cctetherPageLib() {
   const OUTSIDE_MAX = 50;
   /**
    * What can be seen of a fixed or sticky element beside it: a box of no size often holds the button of a
-   * chat, or a bar its open menu. Only the outermost of such things, each with its own place.
+   * chat, or a bar its open menu. Only the outermost of such things, each with its own place. (out.more: there
+   * may be others, too many or too slow to find.)
    */
   function outside(bar, end) {
-    if (!bar.checkVisibility()) return [];
     const out = [];
+    if (!bar.checkVisibility()) return out;
     const known = [bar.getBoundingClientRect()];
     const isKnown = (a) => known.some((b) => a.left >= b.left - 1 && a.top >= b.top - 1 && a.right <= b.right + 1 && a.bottom <= b.bottom + 1);
     let n = 0;
     for (const el of allInside(bar)) {
-      if (++n % 50 === 0 && performance.now() > end) break;
+      if (++n % 50 === 0 && performance.now() > end) { out.more = true; break; }
       const r = el.getBoundingClientRect();
       if (!(r.width >= 1 && r.height >= 1) || isKnown(r) || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
       const seen = clipBy(cutters(el), r); // (not what is only scrolled away in it)
       if (!visiblePart(seen, r) || isKnown(seen)) continue;
       known.push(seen);
-      if (out.push(el) === OUTSIDE_MAX) break;
+      if (out.push(el) === OUTSIDE_MAX) { out.more = true; break; }
     }
     return out;
   }
@@ -2454,15 +2500,20 @@ export function cctetherPageLib() {
    * a big box that shows only something in a corner (`parts`: the places of what was met in it).
    * What is outside the window can't be looked up: it counts as on top. So do the biggest ones if
    * looking takes long: on a page with very many of them, one point alone can take milliseconds.
-   * What sticks out of one of them is listed by itself.
+   * What sticks out of one of them is listed by itself (more: { sx, sy, of } the bars where that is not all).
    */
   function barsShown(bars) {
     const end = performance.now() + 200;
     const els = new Set(bars);
-    for (const bar of bars) for (const el of outside(bar, end - 100)) els.add(el);
     const [sx, sy, W, H] = [window.scrollX, window.scrollY, vw(), vh()];
+    const more = { sx, sy, of: [] };
+    for (const bar of bars) {
+      const out = outside(bar, end - 100);
+      if (out.more) more.of.push(new WeakRef(bar));
+      for (const el of out) els.add(el);
+    }
     let looking = true;
-    return [...els].map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
+    const list = [...els].map((el) => ({ el: new WeakRef(el), r: pageRect(el) }))
       .sort((a, b) => a.r.w * a.r.h - b.r.w * b.r.h)
       .map(({ el, r }) => {
         // Nothing of it itself to see: only noted where it was.
@@ -2490,6 +2541,7 @@ export function cctetherPageLib() {
         }
         return { el, r, step, cols, rows, seen, parts: [...parts].map(pageRect).filter((p) => !pageWide(p)) };
       });
+    return Object.assign(list, { more });
   }
 
   /** Did the screenshot show bar b (barsShown) at page point (px, py)? 'maybe': not looked at so closely there. */
@@ -2536,6 +2588,12 @@ export function cctetherPageLib() {
       if (!el || !el.isConnected) return { was: 'something that is gone now' };
       if (shown === 'maybe' && isUnder(el, o.x, o.y)) continue; // (a small thing on a big background)
       if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: `${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
+    }
+    // Of these not all is noted. What is in them is still at the same place in the window.
+    for (const w of bars.more.of) {
+      const hit = pageElementFromPoint(o.px - bars.more.sx, o.py - bars.more.sy);
+      const el = w.deref();
+      if (hit && el && composedContains(el, hit) && !onlyBackground(hit, o.px - bars.more.sx, o.py - bars.more.sy)) return { was: `${tagDesc(hit)}, which does not scroll with the page, and the page has scrolled since` };
     }
     for (let n = pageElementFromPoint(o.x, o.y); n && !isRootEl(n); n = parentOf(n)) {
       if (!stays(n)) continue;
@@ -3877,7 +3935,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck,
+    readText, interactive, html, find, point, pointNow, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, seenIn, keepSize,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

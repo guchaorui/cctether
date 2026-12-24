@@ -460,21 +460,38 @@ async function tabSize(tabId) {
 
 /** How long after the page has gone its picture may still come. */
 const PICTURE_LOST_MS = 1000;
+/** Calls resolve(GONE) once the page has gone, and what was asked of it has had that long to answer. Returns off(). */
+const GONE = 'gone';
+const pageGone = (s, resolve) => s.on((m, p) => { if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS, GONE); });
 /** How long after the end of its call a picture may still keep others waiting (longer while a dialog is open). */
 const PICTURE_STUCK_MS = 30000;
 
 /** Milliseconds until `end`, at most `max` (as long as a command may take), and never none. */
 const upTo = (end, max = 10_000) => Math.max(1, Math.min(max, end - Date.now()));
 
+/** Before something is changed: not once the time for the call is over (it would still happen, however short its own time). */
+function inTime(deadline) {
+  if (Date.now() > deadline) throw tooLateError();
+}
+
 /**
  * Wait (until `end`) for a picture that an earlier call has given up on: Chrome can still be at it, and
  * then no other may begin, nor may the size of the tab change (see takePicture). One that has had no
- * answer for long is forgotten after that, or it would be in the way for ever.
+ * answer for long is forgotten after that, or it would be in the way for ever; so is one of a page that
+ * has gone meanwhile.
  */
 async function pictureOver(s, end) {
-  if (!s.picture) return;
-  await Promise.race([s.picture, s.sleep(upTo(end, 60_000))]);
-  if (!s.picture || s.closed) return;
+  const { picture } = s;
+  if (!picture) return;
+  let off;
+  const lost = new Promise((resolve) => { off = pageGone(s, resolve); });
+  const gone = await Promise.race([picture, lost, s.sleep(upTo(end, 60_000))]);
+  off();
+  if (s.picture !== picture || s.closed) return;
+  if (gone === GONE) {
+    s.picture = null;
+    return;
+  }
   if (Date.now() - s.pictureAt > PICTURE_STUCK_MS && !s.dialog) s.picture = null;
   throw new ToolError('timeout', 'Not done: Chrome was still busy with an earlier picture of the tab. Try again.');
 }
@@ -494,25 +511,32 @@ function takePicture(ctx, params, timeoutMs) {
   // For a picture of more than the window Chrome takes the scrollbars away. That would lay the page
   // out anew (wider, so things are elsewhere), and it doesn't put them back by itself: hold the page
   // at the size it has beside them, until the picture is over (room, see pageShot; not with an override).
-  const hold = params.captureBeyondViewport ? room : null;
+  const beyond = params.captureBeyondViewport;
+  const hold = beyond ? room : null;
   const navigated = () => {
     throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
   };
   let off;
-  const lost = new Promise((resolve) => {
-    off = s.on((m, p) => { if (m === 'Page.frameNavigated' && !p.frame.parentId) setTimeout(resolve, PICTURE_LOST_MS, true); });
-  });
+  const lost = new Promise((resolve) => { off = pageGone(s, resolve); });
   // The user (or capture) goes to the tab in the middle of it: that gives it its own size back too soon.
   let shown = false;
   const noteShown = (info) => { shown ||= info.tabId === tabId; };
   chrome.tabs.onActivated.addListener(noteShown);
   let size = null;
+  let sent = false;
   const answer = (async () => {
     const end = Date.now() + timeoutMs;
     await pictureOver(s, end);
     size = await tabSize(tabId);
     const zoom = hold && await pageZoom(tabId);
+    // (Not every document can have it, one of XML for instance.)
+    if (beyond) await s.lib('keepSize', [true], { timeoutMs: upTo(end, timeoutMs) }).catch(() => {});
+    while (s.scopeCheck) await s.scopeCheck; // (send would wait for it, after what is checked here)
     if (s.dialog) throw dialogError(tabId, s.dialog);
+    // Too late: it is another page now, and the call may be over (lost).
+    if (s.docGen !== docGen) navigated();
+    inTime(end);
+    sent = true;
     if (hold) sendViewport(s, hold, zoom).catch(() => {});
     const r = await s.send('Page.captureScreenshot', params, { timeoutMs: upTo(end, timeoutMs) });
     // Of which page it is can't be told then, nor whether that one had drawn anything yet.
@@ -528,12 +552,13 @@ function takePicture(ctx, params, timeoutMs) {
     off();
     const now = await tabSize(tabId);
     chrome.tabs.onActivated.removeListener(noteShown);
-    if (s.closed) return;
+    if (s.closed || !sent) return; // (nothing of this one is under way)
     if (gone) s.picture = null;
     const resized = size && now && (now.width !== size.width || now.height !== size.height);
     ctx.disturbed = resized ? 'resized' : shown ? 'shown' : null;
     if (gone || resized) await fitTab(s, tabId, Date.now() + 10_000);
     else if (hold) await s.send('Emulation.clearDeviceMetricsOverride');
+    if (beyond && !gone) await s.lib('keepSize', [false], { timeoutMs: 1000 });
   })().catch(() => {});
   return Promise.race([answer, lost.then(navigated)]);
 }
@@ -556,7 +581,7 @@ async function fitTab(s, tabId, end) {
   }
   let size = await tabSize(tabId);
   for (let i = 0; size && i < 5 && Date.now() < end; i++) {
-    await Promise.allSettled([
+    const [, picture] = await Promise.allSettled([
       s.send('Emulation.setDeviceMetricsOverride', { ...size, deviceScaleFactor: 0, mobile: false }, { timeoutMs: upTo(end) }),
       s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: size.width, height: size.height - 1, scale: 1 } }, { timeoutMs: upTo(end, 3000) }),
       s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(end) }),
@@ -564,11 +589,12 @@ async function fitTab(s, tabId, end) {
     if (s.picture) return;
     await s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(end) });
     const now = await tabSize(tabId);
-    if (now?.width === size.width && now.height === size.height) {
+    // (Only that picture puts the size right: one that Chrome refused has not.)
+    if (picture.status === 'fulfilled' && now?.width === size.width && now.height === size.height) {
       s.unsettled = false;
       return;
     }
-    size = now; // changed again meanwhile (the user is resizing the window)
+    size = now; // or it changed again meanwhile (the user is resizing the window)
   }
 }
 
@@ -814,6 +840,8 @@ async function pageShot(ctx, args) {
     key: m.key, frames: m.frames,
     x0: clip.x, y0: clip.y, rx: clip.width / size.width, ry: clip.height / size.height, w: size.width, h: size.height,
   });
+  // Can the control be seen in it that a click at a point was refused for? From now on it may be meant.
+  if (s.cameUp && !s.cameUp.shown && await s.lib('seenIn', [{ ...s.cameUp, clip }]).catch(() => false)) s.cameUp.shown = id;
   let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;
   desc += ` This is screenshot ${id}: to click, hover or scroll at a point you see in it, pass the point's image x, y with screenshot: ${id}`
     + `${mode === 'full page' ? ' (the page is scrolled to it first if needed)' : ''}; cctether converts them.`;
@@ -1019,14 +1047,18 @@ const POLL_MS = 75;
  * calls must not race, and every call sees the state the previous one left.
  */
 function queued({ s, deadline = Infinity }, fn) {
+  let begun = false;
   const run = s.emulationQueue.then(async () => {
     // The records of an earlier worker instance must be in place before a call changes them.
     await emulationsReady();
-    if (Date.now() > deadline) throw tooLateError();
+    inTime(deadline);
+    begun = true;
     return fn();
   });
   s.emulationQueue = run.catch(() => {}); // a failed call must not block the next one
-  return run;
+  if (deadline === Infinity) return run;
+  // Nor may the one before keep this one waiting for longer than its time. (Its turn does nothing then.)
+  return Promise.race([run, sleep(Math.max(0, deadline - Date.now()) + 50).then(() => (begun ? run : Promise.reject(tooLateError())))]);
 }
 
 /**
@@ -1099,6 +1131,7 @@ async function setViewport({ tab, s, deadline = Infinity }, args) {
   // Record the override before sending it: if the session ends while the command is on its way,
   // dropSession() must see it (Chrome may have applied it, and drops it with the session).
   if (s.closed) throw detachedError(tab.id, s.endReason); // ended before anything was sent: nothing to record
+  inTime(deadline);
   const prev = s.viewport;
   s.viewport = { width, height };
   saveEmulations();
@@ -1142,6 +1175,7 @@ async function resetViewport({ tab, s, deadline = Infinity }) {
   // service-worker instance. Only the size override is cleared: set_color_scheme's stays.
   // If this fails, the record stays (also the lost one dropSession() makes if the session ends
   // meanwhile).
+  inTime(deadline);
   await s.send('Emulation.clearDeviceMetricsOverride', {}, { timeoutMs: upTo(deadline) });
   // The session ended while the command was on its way: what dropSession() recorded stands, and
   // a newer session on this tab is not this call's business.
@@ -1198,6 +1232,7 @@ async function realViewport(tabId) {
  */
 async function drawnWhole(s, tabId, m, end) {
   const [size, zoom] = await Promise.all([tabSize(tabId), pageZoom(tabId)]);
+  if (Date.now() > end) return true;
   const r = await s.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }, { timeoutMs: upTo(end, 3000) }).catch(() => null);
   const px = r && imageSize(r.data);
   if (!px || !size) return true; // not known
@@ -1277,6 +1312,7 @@ async function applyColorScheme({ tab, s, deadline = Infinity }, scheme) {
   const before = await s.lib('metrics', [], { timeoutMs: upTo(deadline) });
   // Record first, then send, as setViewport does.
   if (s.closed) throw detachedError(tab.id, s.endReason);
+  inTime(deadline);
   const prev = s.colorScheme;
   s.colorScheme = scheme;
   saveEmulations();
