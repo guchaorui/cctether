@@ -218,12 +218,12 @@ test('each session has a current tab of its own', async () => {
   await sw.evaluate(`chrome.tabs.onReplaced.dispatch(${b}, ${a}), true`);
   assert.equal(await where(S(1)), 'b');
   await hold('tabGroups\\.get');
-  const finding = call('read_page', { tab: a }, S(3));
+  const finding = call('read_page', { tab: a }, S('replaced'));
   await held();
   await sw.evaluate(`chrome.tabs.onReplaced.dispatch(${b}, ${a}), true`);
   await letGo();
   await finding;
-  assert.equal(await where(S(3)), 'b');
+  assert.equal(await where(S('replaced')), 'b');
 });
 
 test('a session without a current tab may look at the one the user sees, but must say which one to act on', async () => {
