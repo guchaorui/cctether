@@ -1079,8 +1079,12 @@ export function cctetherPageLib() {
         if (top) walk(top);
       }
     }
-    // The labels in a picture last: what else says the same is more likely what was meant.
-    return [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), svg: isSvgText(el) })).sort((a, b) => a.tier - b.tier || a.svg - b.svg);
+    // The labels in a picture last: what else says the same is more likely what was meant, also when
+    // only the label has the same upper and lower case.
+    const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), svg: isSvgText(el) }));
+    const others = (tier) => out.some((m) => !m.svg && m.tier === tier);
+    if (!others(0) && others(1)) for (const m of out) if (m.svg && m.tier === 0) m.tier = 1;
+    return out.sort((a, b) => a.tier - b.tier || a.svg - b.svg);
   }
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
@@ -1148,8 +1152,11 @@ export function cctetherPageLib() {
 
   /** The single element a tool should act on, for `text` (and an optional selector). */
   function byText(text, selector) {
-    const all = textMatches(text, selector);
+    let all = textMatches(text, selector);
     if (all.__error) return all;
+    const acts = (m) => !!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el));
+    // A label in a picture is no rival to a control that says the same, in another frame neither.
+    if (all.some((m) => !m.svg && m.tier <= 1 && acts(m))) all = all.filter((m) => !m.svg || acts(m));
     const want = JSON.stringify(clip(norm(text), 100));
     const scope = selector != null ? ` among elements matching ${JSON.stringify(selector)}` : '';
     // Exact matches in more than one document (the page and a frame, or two frames): which one is
@@ -1166,7 +1173,7 @@ export function cctetherPageLib() {
     // A page title and a button often say the same ("Create snapshot"): when exactly one of the
     // exact matches is a link, button, option... that is the one meant.
     if (pick.length > 1) {
-      const acting = pick.filter((m) => kindOf(m.el) || (m.el.localName === 'label' && labelled(m.el)));
+      const acting = pick.filter(acts);
       if (acting.length === 1) pick = acting;
     }
     if (pick.length === 1) return pick[0].el;

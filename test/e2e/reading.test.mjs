@@ -619,6 +619,21 @@ test('text drawn in an SVG picture is found and can be clicked; titles, definiti
   await close(tab);
 });
 
+test('a label in a picture does not take a click from a control that says the same', async () => {
+  const chart = (label) => `<svg width="300" height="50" onclick="hits.push('chart')"><rect width="300" height="50" fill="silver"></rect><text x="10" y="30">${label}</text></svg>`;
+  const tab = await open(page(`<script>window.hits = []</script><button onclick="hits.push('Delete')">delete</button>${chart('Delete')}
+    <button style="text-transform:uppercase" onclick="hits.push('Archive')">Archive</button>${chart('Archive')}
+    <button aria-label="rename" onclick="hits.push('Rename')">x</button>${chart('Rename')}<p>revenue</p>${chart('Revenue')}
+    <a href="#export" onclick="hits.push('Export')">Export</a><iframe srcdoc="${chart('Export').replaceAll('"', '&quot;')}"></iframe>`, 'Labels'));
+  const wanted = ['Delete', 'Archive', 'Rename', 'Export']; // in another case, by CSS, by name, in a frame
+  for (const text of wanted) assert.match(await ok('click', { tab, text }), /^Clicked (button|link) /, text);
+  assert.deepEqual(JSON.parse(content(await inPage(tab, 'hits'))), wanted);
+  assert.match(content(await ok('find', { tab, text: 'Delete' })), /^\[\d+\] button [^\n]*\n\[\d+\] text /);
+  // Neither is a control: the same upper and lower case does not decide which one is meant.
+  assert.match(await fails('click', { tab, text: 'Revenue' }, 'ambiguous'), /p "revenue" at [\s\S]*text "Revenue" at /);
+  await close(tab);
+});
+
 // ---- hidden things -----------------------------------------------------------------------------
 
 const SCRIPT = '<script>const states = { ok: "Order confirmed" };</script>';
