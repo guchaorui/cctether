@@ -2022,8 +2022,12 @@ export function cctetherPageLib() {
     const ctl = controlAt(hit);
     const same = !!ctl && ref(ctl) === o.ctl;
     const what = hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see';
-    if (el.__error || !rendered(el)) { // e.g. one text of a button takes the place of another
-      return same && !o.strict ? { covered: what, off: isOff(ctl) } : { why: `it went away (${what} is there now)` };
+    if (el.__error || !rendered(el)) {
+      // Some pages make their buttons anew when the mouse arrives: the same one, at the same place.
+      const now = ctl && !same && labelIn(ctl) === o.desc ? measure(ctl) : null;
+      const anew = !!now && !now.__error && Math.abs(now.x - o.cx) <= 2 && Math.abs(now.y - o.cy) <= 2;
+      // (Still the same control: e.g. one text of a button takes the place of another.)
+      return (same || anew) && !o.strict ? { covered: anew ? null : what, off: isOff(ctl) } : { why: `it went away (${what} is there now)` };
     }
     const m = measure(el);
     const way = wayTo(el, hit, o.x, o.y);
@@ -3168,7 +3172,7 @@ export function cctetherPageLib() {
   /** scrollState() at (x, y) before the wheel turns there; from now on note what the page does with the event. */
   function wheelWatch(o) {
     wheelUnwatch();
-    const st = { events: [], user: wheelUser(o.x, o.y), offs: [] };
+    const st = { events: [], user: wheelUser(o.x, o.y), offs: [], timer: 0 };
     for (const d of allDocs()) {
       const w = d.defaultView;
       if (!w) continue;
@@ -3176,12 +3180,15 @@ export function cctetherPageLib() {
       w.addEventListener('wheel', on, { capture: true, passive: true });
       st.offs.push(() => w.removeEventListener('wheel', on, { capture: true }));
     }
+    st.timer = setTimeout(() => { if (wheel === st) wheelUnwatch(); }, 20_000); // nobody came to ask
     wheel = st;
     return scrollState(o);
   }
 
   function wheelUnwatch() {
-    for (const off of wheel?.offs ?? []) { try { off(); } catch { /* frame gone */ } }
+    if (!wheel) return;
+    clearTimeout(wheel.timer);
+    for (const off of wheel.offs) { try { off(); } catch { /* frame gone */ } }
     wheel = null;
   }
 
@@ -3223,14 +3230,19 @@ export function cctetherPageLib() {
     return { ...scrollState(o), still, user };
   }
 
-  /** Where the element o.ref is once the page stands still (at most o.ms), and scrollState(). */
+  /**
+   * Where the middle of the element o.ref is once the page stands still (at most o.ms; at: null if
+   * the page took it out meanwhile), whether it can be seen there, and scrollState().
+   */
   async function scrolledTo(o) {
     const el = resolve(o);
-    if (el.__error) return el;
-    await standstill(() => { const r = el.getBoundingClientRect(); return [positions([]), r.left, r.top].join(); }, null, o.ms);
+    if (el.__error && o.doc !== docToken) return el;
+    if (!el.__error) await standstill(() => { const r = el.getBoundingClientRect(); return [positions([]), r.left, r.top].join(); }, null, o.ms);
     cache = {};
+    const st = scrollState({});
+    if (el.__error || !el.isConnected) return { ...st, at: null, seen: false };
     const r = topRect(el);
-    return { ...scrollState({}), at: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, seen: el.isConnected && !where(el) };
+    return { ...st, at: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }, seen: !where(el) };
   }
 
   function scrollTo(o) {

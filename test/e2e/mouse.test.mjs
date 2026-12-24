@@ -41,6 +41,11 @@ const PAGES = {
     <script>addEventListener('scroll', () => { ad.style.height = '41px'; }, { once: true });</script>`, 'html { overflow-anchor: none }'),
   '/lift': page('Lift', '<button id="go">Get started</button> <button id="run">Catch me</button><script>let n = 0; run.addEventListener("mouseenter", () => { run.style.marginLeft = (++n % 2 ? 300 : 0) + "px"; });</script>',
     'button { margin: 30px; padding: 12px 20px } #go:hover { transform: translateY(-4px) }'),
+  // Made anew whenever the mouse comes or goes; the text of a button is another under the mouse.
+  '/anew': page('Anew', `<div id="box"></div><script>const draw = (what) => { box.innerHTML = '<button id="go" data-n="' + what + '">Follow</button>'; };
+    draw(0); box.addEventListener('mouseenter', () => draw(1)); box.addEventListener('mouseleave', () => draw(2));</script>
+    <button id="btn"><span id="plain">Following</span><span id="over">Unfollow</span></button>`,
+  '#box { width: 100px } #over, #btn:hover #plain { display: none } #btn:hover #over { display: inline }'),
   '/bar': page('Form', `<header><a id="home" href="/home">Home</a></header><textarea>half-written text</textarea><div style="height:240px"></div><button id="save">Save draft</button><div style="height:3000px"></div>
     <footer><button id="accept">Accept all</button> <span id="hint">We use cookies</span></footer><button id="last">Send</button> <p id="under">Small print</p>`,
   'body { margin: 0 } header { position: sticky; top: 0; height: 80px } #home { display: block; height: 80px; background: #eee } #save { display: block; margin: auto } footer { position: fixed; bottom: 0; left: 0; right: 0; height: 60px; background: #ddf } #accept { width: 200px; height: 60px } #last { width: 180px }  p { margin: 8px 0 8px 220px }'),
@@ -90,6 +95,9 @@ const PAGES = {
 };
 PAGES['/moving'] = `${PAGES['/still']}<div id="dot" style="position:fixed;right:0;bottom:0;width:20px;height:20px;background:red"></div>
   <script>let n = 0; (function f() { dot.style.bottom = (n++ % 300) + 'px'; requestAnimationFrame(f); })();</script>`;
+PAGES['/reveal'] = page('Reveal', `<div style="height:3000px"></div><p id="far">Far down</p><div style="height:2000px"></div><div id="swap">First</div><div style="height:2000px"></div>
+  <script>const seen = (el, fn) => new IntersectionObserver((e, o) => { if (e[0].isIntersecting) { o.disconnect(); fn(); } }).observe(el);
+    seen(far, () => { far.animate([{ translate: '0 0' }, { translate: '0 60px' }], { duration: 300, fill: 'forwards' }); }); seen(swap, () => { swap.outerHTML = '<div id="swap">Second</div>'; });</script>`);
 const LONG = '<div style="height:3000px">long</div>';
 const MAP = `<div id="map" style="width:600px;height:200px;background:#cde">zoom 10</div>
   <script>let z = 10; map.addEventListener('wheel', (e) => { e.preventDefault(); e.stopPropagation(); map.textContent = 'zoom ' + --z; }, { passive: false });</script>`;
@@ -205,6 +213,13 @@ test('an element that moves under the mouse is followed, and pressed as long as 
   assert.deepEqual(await got(), ['go']);
   assert.match(await fails('click', { selector: '#run' }, 'no_element'), /^Did not click button "Catch me": it moved away each time when the mouse went over it\. Take a screenshot/);
   assert.deepEqual(await got(), []);
+});
+
+test('an element that is made anew as the mouse arrives, or gives its place to another text of the same button', async () => {
+  await open('/anew');
+  for (let i = 0; i < 2; i++) assert.match(await ok('click', { selector: '#go' }), /^Clicked button "Follow" at \(\d+, \d+\)\.$/);
+  assert.match(await ok('click', { selector: '#plain' }), /^Clicked span "Following" at .* Note: span#over "Unfollow" was on top of it at that point, so that element got the click\.$/);
+  assert.deepEqual(await got(), ['go', 'go', 'over']);
 });
 
 // ---- bars and dialogs ---------------------------------------------------------------------------------
@@ -346,6 +361,14 @@ for (const path of ['/still', '/moving']) {
     }
   });
 }
+
+test('scroll to an element that the page moves, or replaces, once it comes into view', async () => {
+  await open('/reveal');
+  const t = await ok('scroll', { selector: '#far' });
+  const at = await inPage('(() => { const r = far.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2].map(Math.round); })()');
+  assert.deepEqual(t.match(/centre is now at \((\d+), (\d+)\)/).slice(1).map(Number), at, t);
+  assert.match(await ok('scroll', { selector: '#swap' }), /^Scrolled div "First" into view; the page has taken it out or replaced it since, so find it again\. Page scroll position: /);
+});
 
 test('scrolling over a map, a canvas or another site\'s frame: no "already at the bottom", and the page is not scrolled on top of it', async () => {
   const scroll = async (path) => {
