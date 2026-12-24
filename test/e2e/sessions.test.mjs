@@ -1609,12 +1609,15 @@ test('a page that has crashed: every call says so at once, and loading it again 
   assert.match(await ok('click', { selector: '#go' }, S(17)), /^Clicked button "Go"/);
 
   // It crashed while cctether was not there. That shows only after a while, but then it is known.
-  await setPaused(true);
-  await setPaused(false);
-  await kill();
-  await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
-  assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
-  await shorterWaits(null);
+  for (const [tool, args] of [['evaluate', { expression: '1' }], ['find', { selector: '#go' }]]) {
+    await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17));
+    await setPaused(true);
+    await setPaused(false);
+    await kill();
+    await shorterWaits((ms) => (ms === 5000 ? 300 : ms));
+    assert.equal(await fails(tool, args, S(17), 'no_tab'), crashed, tool);
+    await shorterWaits(null);
+  }
   assert.equal(await fails('find', { selector: '#go' }, S(17), 'no_tab'), crashed);
   assert.match(await ok('navigate', { action: 'reload', timeout_ms: 10_000 }, S(17)), /^Loaded .*\/form\?crashes/);
   await ok('find', { selector: '#go' }, S(17));

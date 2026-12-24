@@ -1469,6 +1469,8 @@ async function scriptContext({ tab, s, startedAt }, world) {
   // Go by what Chrome tells of any tab then.
   const now = unwatched ? await chrome.tabs.get(tab.id).catch(() => null) : tab;
   if (s.docGen !== gen || now?.url !== tab.url || (unwatched && cameToPageAt(tab.id) >= startedAt)) throw await documentGone(s);
+  // It crashed before cctether came to the tab. (Not the error itself: that would add that something may have run.)
+  if (!main && now?.status === 'unloaded' && !now.discarded) throw new ToolError('no_tab', crashedError(tab.id).message);
   if (!main && now && underWay(now)) {
     const { url } = await tabSummary(tab.id, now);
     throw new ToolError('timeout', `Nothing was run: the tab is waiting for another page (${q(url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered. Use wait_for to wait for the new page first.`);
