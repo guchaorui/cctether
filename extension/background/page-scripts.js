@@ -1819,6 +1819,9 @@ export function cctetherPageLib() {
   const TO_TICK = new Set(['checkbox', 'radio', 'switch', 'option', 'menuitemcheckbox', 'menuitemradio']);
   const BIG_PICTURE = 48;
 
+  /** Can nobody see or click el? Such a field holds the value of a dropdown for its form (Material UI). */
+  const outOfReach = (el) => getComputedStyle(el).pointerEvents === 'none' && !el.checkVisibility({ opacityProperty: true, checkOpacity: true });
+
   /** Is there another control in el than c (and what is in it, or around it)? */
   function hasOthers(el, c) {
     let n = 0;
@@ -1826,7 +1829,7 @@ export function cctetherPageLib() {
     for (const root of [el, ...inner]) {
       for (const d of allInside(root)) {
         if (++n > 5000) return true;
-        if (isControl(d) && !composedContains(c, d) && !composedContains(d, c) && rendered(d)) return true;
+        if (isControl(d) && !composedContains(c, d) && !composedContains(d, c) && rendered(d) && !outOfReach(d)) return true;
       }
     }
     return false;

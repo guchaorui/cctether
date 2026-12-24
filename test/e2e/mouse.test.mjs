@@ -585,6 +585,12 @@ test('a choice whose own place is under the label of another one is clicked on i
   assert.equal(await chosen(), 'day');
 });
 
+test('a field that can neither be seen nor clicked does not count as another control', async () => {
+  await open('/choices');
+  assert.match(await ok('click', { selector: '#age' }), /^Clicked div "Twenty" at \(\d+, \d+\)\./);
+  assert.deepEqual(await got(), ['pick']);
+});
+
 test('what is common on ordinary pages goes on working', async () => {
   await open('/common');
   const cases = [
