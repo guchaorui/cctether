@@ -1105,8 +1105,8 @@ async function scriptContext({ tab, s, startedAt }, world) {
   const main = s.mainContext();
   if (s.closed) throw detachedError(tab.id, s.endReason);
   // Go by what Chrome tells of any tab then.
-  const now = unwatched && await chrome.tabs.get(tab.id).catch(() => null);
-  if (s.docGen !== gen || (now && (now.url !== tab.url || cameToPageAt(tab.id) >= startedAt))) throw await documentGone(s);
+  const now = unwatched ? await chrome.tabs.get(tab.id).catch(() => null) : tab;
+  if (s.docGen !== gen || now?.url !== tab.url || (unwatched && cameToPageAt(tab.id) >= startedAt)) throw await documentGone(s);
   if (!main) throw new ToolError('timeout', 'Nothing was run: the page has no place to run scripts in yet. It may be busy, or still starting: try again in a moment.');
   if (world !== 'isolated') return main.uniqueId;
   let id;

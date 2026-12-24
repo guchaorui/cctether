@@ -7,7 +7,7 @@ import {
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
-  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay, cameToPageAt,
+  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, underWay, comingsOf,
 } from '../debugger.js';
 
 /** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
@@ -30,13 +30,16 @@ const samePage = (a, b) => a.split('#')[0] === b.split('#')[0];
 /** Does st (navWatch) tell of the page at this address, if it tells of any? */
 const tellsOf = (st, url) => st.url === null || samePage(url, st.url);
 
-/** Has a further page come that the debugger couldn't tell of, as the session had ended? It can have the same address. */
-const untold = (s, st) => s.closed && st.pending && cameToPageAt(s.tabId) >= st.pendingAt;
+/**
+ * Has a further page come of which the debugger tells nothing, for one because the session had
+ * ended? (It can have the same address.)
+ */
+const untold = (s, st) => (s.closed || st.expected) && st.pending && comingsOf(s.tabId) > st.pendingFrom;
 
 /** The page at url is one more than st tells of. Only the tab says how far it is. */
 const oneMore = (st, url, loaded) => ({
   ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
-  pending: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
+  pending: false, expected: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
 });
 
 /** What is known of the page a tab is at, once the debugger tells no more (session s, its last state st). */
@@ -59,13 +62,13 @@ export async function arrivedSummary(s, w, tabId) {
   for (let looks = 1; ; looks++) {
     let st = { ...w.st };
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    const seen = Date.now();
+    const from = comingsOf(tabId);
     const t = await tabSummary(tabId, tab);
     const to = t.url;
     if (t.shared) t.url = tab.url || '';
     const goesOn = t.shared && underWay(tab);
     if (goesOn && !st.pending && !s.closed && w.st.told === st.told) {
-      w.expect(seen);
+      w.expect(from);
       st = { ...w.st };
     }
     const now = w.st;
