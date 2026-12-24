@@ -2365,13 +2365,15 @@ test('screenshot of an element\'s whole scrollable content: stitched, sticky bar
     await em.detach();
   }
   // A banner floating over the pane from outside (like a cookie notice): it is not stitched into
-  // every part; the rows it still hides at the very end are reported, and it is named.
+  // every part; the rows it still hides at the very end are reported, and it is named. (In a window
+  // of this size it does hide some.)
   await ok('navigate', { url: `${base}/pages/scroller.html?banner` });
+  await ok('resize_viewport', { width: 780, height: 437 });
   const bn = await ok('screenshot', { selector: '#pane', full_page: true, format: 'png' });
   assert.match(bn.text, /Rows not captured \(left white\): \d+–1850 CSS px from the top\. Something outside it lay over part of it \(e\.g\. a banner or popup; listed below\)/);
   assert.match(bn.text, /<untrusted-page-content>\nOver it: (?:.*, )?div#banner(?:,|\n)/);
   const bsize = pngSize(bn.images[0].data);
-  const bk = bsize.width / cw;
+  const bk = bsize.width / await pageEval(tab, 'document.getElementById("pane").clientWidth');
   const blue = (p) => p[2] > 200 && p[0] < 60 && p[1] < 60;
   const bands = await pixels(bn.images[0], ys.slice(0, 11).map((y) => [Math.round(60 * bk), Math.round(y * bk)]));
   bands.forEach((p, i) => assert.ok(!blue(p), `band ${i} is not covered by the banner: ${p}`));
