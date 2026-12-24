@@ -2143,15 +2143,20 @@ export function cctetherPageLib() {
    * shows somewhere else (Google Docs, spreadsheets), and the text in el is not that.
    */
   function outOfSight(el) {
+    let right;
+    let bottom;
     for (let n = el; n; n = parentX(n)) {
       if (getComputedStyle(n).opacity === '0') return true;
-      const frame = n !== el && isFrameEl(n);
-      if (n !== el && !frame) continue;
-      const { right, bottom, width, height } = n.getBoundingClientRect();
-      const W = n.ownerDocument.defaultView;
-      const ltr = getComputedStyle(n.ownerDocument.documentElement).direction === 'ltr'; // else the page can go on to the left
-      if ((ltr && right + W.scrollX <= 0) || bottom + W.scrollY <= 0) return true;
-      if (frame ? width <= 2 || height <= 2 : width <= 2 && height <= 2) return true;
+      if (n === el || isFrameEl(n)) {
+        const r = n.getBoundingClientRect();
+        if (n === el ? r.width <= 2 && r.height <= 2 : r.width <= 2 || r.height <= 2) return true;
+        ({ right, bottom } = r);
+        continue;
+      }
+      right += n.scrollLeft; // only scrolled away, by whatever is around it?
+      bottom += n.scrollTop;
+      if (n !== n.ownerDocument.documentElement) continue;
+      if (bottom <= 0 || (right <= 0 && getComputedStyle(n).direction === 'ltr')) return true; // (else it can go on to the left)
     }
     return false;
   }

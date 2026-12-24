@@ -50,6 +50,7 @@ const PAGES = {
     <div id="stubborn" contenteditable aria-label="Stubborn">stays</div>
     <div id="takes" contenteditable aria-label="Takes">cell text</div>
     <div id="moves" contenteditable aria-label="Moves">first</div>
+    <div id="box" style="height:100px;overflow:auto;position:relative"><div style="height:9000px;position:absolute;width:1px"></div><iframe id="frame" srcdoc="<div contenteditable aria-label=Framed>old</div>"></iframe></div>
     <div id="pic" contenteditable aria-label="Pic"><img alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
     <script>
       const node = hint.firstChild;
@@ -328,6 +329,11 @@ test('clear when the text is selected already, and what a field shows but does n
   assert.equal(await ok('type', { text: 'new', clear: true }), 'Typed 3 characters into textbox "Plain" (after clearing it). Its value is now "new".');
   await inPage('plain.innerHTML = "&nbsp;&nbsp;", 1');
   assert.match(await ok('type', { selector: '#plain', text: 'x', clear: true }), /\(after clearing it\)\. Its value is now "x"\./);
+  // Scrolled away, in the page or in a box or a frame in it: it is still what the page shows.
+  for (const away of ['document.body.style.height = "9000px", scrollTo(0, 5000)', 'box.append(plain), plain.focus(), box.scrollTop = 5000', 'frame.contentDocument.body.firstChild.focus(), box.scrollTop = 5000']) {
+    await inPage(`plain.textContent = 'old', plain.focus(), ${away}, 1`);
+    assert.match(await ok('type', { text: 'x', clear: true }), /^Typed 1 character into textbox "(Plain|Framed)".* \(after clearing it\)\. Its value is now "x"\./, away);
+  }
   // A number field with half a number in it says that it is empty.
   await open('/numbers');
   await ok('type', { selector: '#n', text: '12e' });
