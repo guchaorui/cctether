@@ -321,6 +321,22 @@ async function runPageTool(def, args, ctx) {
     }
     return paused() || cameBackSince(tab.id, since) || s?.taken || !t.shared;
   };
+  const input = def.lane === 'input';
+  /** Get the tab's session, and all that must be known before anything is done in it. */
+  const takeHold = async (blind) => {
+    s = await session(tab.id, { ...ctx, input });
+    if (blind && !s.mainFrameId) s.deaf = true;
+    if (s.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
+    // Only for a shared tab cctether is attached to and that is not blocked: taking the record
+    // means the note is shown now.
+    if (def.ownsEmulation) return;
+    const e = await takeLostEmulation(tab.id);
+    // Coordinates were most likely measured on a screenshot taken under the emulation (a dark
+    // theme can hide or move things too): refuse once rather than click somewhere else. The
+    // record is used up, so a retry runs.
+    if (e && (args.x != null || args.y != null || args.from?.x != null || args.to?.x != null)) throw emulationChanged(e);
+    if (e) lost = { ...lost, ...e };
+  };
   try {
     const url = tab.pendingUrl || tab.url;
     if (await isRestrictedUrl(url)) {
@@ -331,31 +347,22 @@ async function runPageTool(def, args, ctx) {
       // Did it crash before cctether came to the tab? Then the debugger tells nothing of the next
       // page either, only the tab does.
       const known = existingSession(tab.id);
-      const blind = noPage(tab) && !known?.mainFrameId;
+      const blind = (noPage(tab) && !known?.mainFrameId) || !!(known?.deaf && known.crashed);
       if ((known?.crashed || (known && blind)) && !def.restrictedOk && !def.records) throw crashedError(tab.id);
       // And if it is attached to the tab since then: nothing of the next page will reach that session.
+      // (Nor will the mouse of one whose page crashed during a drag reach the next page.)
       if (known && blind) known.deaf = true;
       if (known?.deaf && (!blind || def.restrictedOk)) await detach(tab.id, 'chrome');
-      if (!blind || !def.restrictedOk) s = await session(tab.id, ctx);
-      if (s && blind && !s.mainFrameId) s.deaf = true;
-    }
-    if (s && s.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
-    // Only for a shared tab cctether is attached to and that is not blocked: taking the record
-    // means the note is shown now.
-    if (s && !def.ownsEmulation) {
-      const e = await takeLostEmulation(tab.id);
-      // Coordinates were most likely measured on a screenshot taken under the emulation (a dark
-      // theme can hide or move things too): refuse once rather than click somewhere else. The
-      // record is used up, so a retry runs.
-      if (e && (args.x != null || args.y != null || args.from?.x != null || args.to?.x != null)) throw emulationChanged(e);
-      lost = e;
+      // Again if a stopped drag was ended meanwhile, and the session with it, or still has to be.
+      // Nothing is awaited between this look and s.enter(): from there on the session is kept.
+      if (!blind || !def.restrictedOk) do await takeHold(blind); while (s.freed || (input && (s.dragLeft || s.freeing)));
     }
     if (s) {
       // A drag holds the mouse button down: it runs alone on its tab (a dialog it opened can be
       // handled). Checked right before the call starts, with nothing awaited in between.
       if (s.gesture && !def.dialogOk) throw new ToolError('busy', `A drag is in progress on tab ${tab.id}. Try again in a moment.`);
       if (def.gesture && s.busy > 0) throw new ToolError('busy', `Not done: another call is still running on tab ${tab.id}, and drag needs the tab to itself. Try again in a moment.`);
-      s.busy++; // also while it waits for its turn
+      s.enter(); // also while it waits for its turn
       if (def.gesture) s.gesture = true;
     }
     try {
@@ -380,9 +387,8 @@ async function runPageTool(def, args, ctx) {
       return result;
     } finally {
       if (s) {
-        s.busy--;
         if (def.gesture) s.gesture = false;
-        s.touch();
+        s.leave();
       }
     }
   } catch (err) {

@@ -4,7 +4,7 @@
 import { ToolError, tooLateError } from './errors.js';
 import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { isShared } from '../tabs.js';
-import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, crashedError } from '../debugger.js';
+import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, crashedError, dragOver } from '../debugger.js';
 import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac, chromiumMajor } from './browser.js';
 import { bringIn, pageZoom, shotPoint, whilePainting } from './page.js';
 
@@ -448,6 +448,17 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
   const pause = (ms) => Promise.race([sleep(ms), s.dialogSignal]); // a dialog cuts it short
   // What to do about the dialog: handle it, if it is still open.
   const dialogNext = () => (s.dialog ? dialogHint(s.dialog) : 'It has been closed since.');
+  // What the page made of the drag (null: it can't say). It tells only once.
+  let seen = null;
+  let told = false;
+  const outcome = async (timeoutMs) => {
+    if (!told) {
+      seen = await s.lib('dragResult', [], { timeoutMs }).then((r) => { told = true; return r; }, () => null);
+      if (s.dragAt && told) s.dragAt.asked = true;
+      if (s.dragAt && dragOver(seen, s.dragAt)) s.dragAt = null;
+    }
+    return seen;
+  };
   let pressed = false;
   let released = 'no'; // 'sent' once the release went out, 'yes' once it was answered
   let at = null; // where the mouse is, once pressed
@@ -536,7 +547,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
       // What follows only adds to the result: skipped when the time is nearly up.
       const room = () => hard - Date.now();
       const live = !s.closed && !w.st.committed && !s.dialog && room() > 1500;
-      const seen = live ? await s.lib('dragResult', [], { timeoutMs: Math.min(2000, room() - 1000) }).catch(() => null) : null;
+      if (live) await outcome(Math.min(2000, room() - 1000));
       const mods = args.modifiers?.length ? ` with ${args.modifiers.join('+')} held` : '';
       const where = (p) => `(${r0(p.x)}, ${r0(p.y)})`;
       const lines = [];
@@ -565,25 +576,33 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
       return { content: [text(lines.join(' '))] };
     });
   } catch (e) {
-    // Something failed in the middle: if nothing stands in the way and there is time, end the
-    // page's drag (an HTML one is cancelled, so the release doesn't drop it) and let go of the
-    // button where the mouse is. Say exactly how far that got.
+    // Something failed in the middle: if nothing stands in the way and there is time, let go of the
+    // button where the mouse is. Not in an HTML drag, where that would be a drop: that is cancelled
+    // instead once this call is over (TabSession.freeMouse). Say exactly how far that got.
     if (pressed && e instanceof Error) {
       let note;
+      // Is it sure that the page has made no HTML drag of it? (A page that didn't answer may still be about to.)
+      const plain = async () => {
+        if (e.noAnswer) return false;
+        await outcome(1000);
+        return !s.dragAt;
+      };
       const tooLate = () => hard - Date.now() < 1000;
       if (released === 'sent') {
         note = 'the button release was sent, but its answer did not come, so it may or may not have taken effect';
       } else if (released === 'yes') {
         note = 'the mouse button was released';
-      } else if (await blocked() || tooLate()) {
+      } else if (s.crashed || await blocked() || tooLate()) {
         note = 'the mouse button was not released (no more input was sent to the page)';
-      } else if (!(await s.send('Input.cancelDragging', {}, { timeoutMs: left() }).then(() => true, () => false)) || await blocked() || tooLate()) {
-        note = 'the mouse button was not released (the drag could not be cancelled first)';
+      } else if (!(await plain())) {
+        note = 'the mouse button was not released (a drag and drop that the page has begun is cancelled instead)';
+      } else if (s.crashed || await blocked() || tooLate()) {
+        note = 'the mouse button was not released (no more input was sent to the page)';
       } else {
         const ok = await s.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, modifiers, button: 'left', buttons: 0, clickCount: 1 }, { timeoutMs: left() })
           .then(() => true, () => false);
         if (ok) s.dragAt = null;
-        note = ok ? `any HTML drag was cancelled and the mouse button released at (${r0(at.x)}, ${r0(at.y)})` : 'releasing the mouse button failed or was not answered: it may still be held';
+        note = ok ? `the mouse button was released at (${r0(at.x)}, ${r0(at.y)})` : 'releasing the mouse button failed or was not answered: it may still be held';
       }
       e.account = `The drag stopped after ${done} of ${steps} steps; ${note}. Check the page.`; // kept if tools/index.js words the rest anew
       e.message = `${e.message} (${e.account})`;
@@ -594,7 +613,7 @@ export async function drag({ tab, s, startedAt = Date.now() }, args) {
     w.stop();
     newTabs.stop();
     // Stop watching (already done unless something failed), if there is time.
-    if (!w.st.committed && !s.dialog && !s.closed && hard - Date.now() > 1500) await s.lib('dragResult', [], { timeoutMs: 1000 }).catch(() => {});
+    if (!w.st.committed && !s.dialog && !s.closed && hard - Date.now() > 1500) await outcome(1000);
   }
 }
 

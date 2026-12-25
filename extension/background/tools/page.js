@@ -8,7 +8,7 @@ import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
-  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, arrived, crashedNow, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, enterSession, arrived, crashedNow, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
@@ -113,13 +113,11 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
     } else if (none || st?.mime === 'application/pdf') {
       msg += ` So it did not wait for ${what}.`;
     } else {
-      const s = await session(tab.id, ctx);
-      s.busy++;
+      const s = await enterSession(tab.id, ctx);
       try {
         msg += ` ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, reloading, loadedAt)}`;
       } finally {
-        s.busy--;
-        s.touch();
+        s.leave();
       }
     }
   }
@@ -1688,12 +1686,11 @@ async function metWhileLoading(s, w, c, deadline, refused) {
 async function waitUntil(ctx, s, c, deadline) {
   const now = { started: Date.now(), met: false, first: true, looked: false, blind: 0, desc: '', t0: null };
   for (let tries = 0; ; tries++) {
-    s.busy++;
+    s.enter();
     try {
       if (!s.closed && await whilePainting(s, s.tabId, () => poll(s, c, deadline, now))) return { ...now, ms: Date.now() - now.started };
     } finally {
-      s.busy--;
-      s.touch();
+      s.leave();
     }
     if (s.endReason !== 'chrome' || tries === 20 || Date.now() >= deadline) throw detachedError(s.tabId, s.endReason);
     s = await attachAgain(ctx, s);

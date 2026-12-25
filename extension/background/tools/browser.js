@@ -7,7 +7,7 @@ import {
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
-  existingSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf,
+  existingSession, enterSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf,
 } from '../debugger.js';
 
 /** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
@@ -343,16 +343,33 @@ export async function closeTab(args, ctx) {
 /** Close a tab as if the user did: the page may ask first. Returns once it is gone, else throws. */
 async function closeAsked(tab, ctx) {
   const { id } = tab;
-  const { paused, deadline } = ctx;
   const cantNote = (e) => { throw new ToolError('internal', `Not done: Chrome's storage failed (${e?.message ?? e}), and without it a second close could skip a question of the page ("Leave site?") and lose what was entered. Try again, or ask the user to close the tab.`); };
   await loadClosing().catch(cantNote);
   // Only an attached tab tells about its dialogs. Where that isn't possible (or takes too long),
   // close it without. (A discarded tab has no page to ask, and attaching would load it again.)
+  let s = null;
   if (!tab.discarded && !(await isRestrictedUrl(tab.pendingUrl || tab.url))) {
-    await withTimeout(session(id, ctx), 2000, null).catch(() => {});
+    let late = false;
+    const taking = enterSession(id, ctx).then((got) => { if (late) got.leave(); else s = got; });
+    await withTimeout(taking, 2000, null).catch(() => {});
+    late = true;
   }
-  await stillAllowed(ctx, id); // or the session there now may be a newer call's
-  const s = existingSession(id);
+  try {
+    await stillAllowed(ctx, id); // or the session there now may be a newer call's
+    if (!s || s.closed) {
+      s?.leave();
+      s = existingSession(id);
+      s?.enter();
+    }
+    await closeWatched(id, s, ctx, cantNote);
+  } finally {
+    s?.leave();
+  }
+}
+
+/** closeAsked, with the session s that tells about the page's dialogs (null: there is none). */
+async function closeWatched(id, s, ctx, cantNote) {
+  const { paused, deadline } = ctx;
   if (s?.dialog) throw dialogError(id, s.dialog);
   if (closing.has(id) && !closing.get(id).running) {
     // The question may have been answered where cctether didn't see it. A page that answers now

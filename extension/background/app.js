@@ -201,7 +201,9 @@ function updateSettings(patch) {
 function pause(reason) {
   pauses++;
   settings = { ...settings, paused: true, pausedReason: reason };
-  pausing = withTimeout(Promise.all([pausing, detachAll('paused')]), RELEASE_MS, null).catch(() => {});
+  // After "Cancel" in Chrome's debugging bar nothing may attach again, which would bring the bar back.
+  const how = { endDrag: reason !== 'debugger_canceled' };
+  pausing = withTimeout(Promise.all([pausing, detachAll('paused', how)]), RELEASE_MS, null).catch(() => {});
   if (settingsLoaded) updateActionIcon(status, settings).catch(() => {}); // else init does
   return Promise.all([pausing, updateSettings({ paused: true, pausedReason: reason })]);
 }

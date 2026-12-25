@@ -35,6 +35,11 @@ const PAGES = {
   // Asks before it is left once something was typed.
   '/drag': `<!doctype html><title>Drag</title><body style="margin:20px"><script>
       window.log = []; for (const t of ['mousedown', 'dragstart', 'dragleave', 'drop', 'dragend', 'mouseup']) addEventListener(t, (e) => log.push(t + ' ' + e.target.id));
+      // ?slow: takes its time when a drag begins (?slow=80: ms); ?alert: opens a dialog on the way; ?asks: "Leave site?".
+      const q = new URLSearchParams(location.search); const till = (t) => { while (performance.now() < t); }; let over = 0; let said = 0;
+      if (q.has('slow')) for (const t of ['dragstart', 'dragover']) addEventListener(t, () => { if (t === 'dragstart') over = 0; if (over++ < 2) till(performance.now() + Number(q.get('slow'))); });
+      if (q.has('alert')) for (const t of ['mousemove', 'dragover']) addEventListener(t, (e) => { if ((e.buttons || t === 'dragover') && e.clientY > 100 && !said++) alert('Stop'); });
+      if (q.has('asks')) addEventListener('beforeunload', (e) => e.preventDefault());
     </script><p id="card" draggable="true">Card</p><p id="plain" style="user-select:none">Plain</p><p id="there" style="margin-top:200px">There</p><button id="b">Button</button>`,
   '/unsaved': `<!doctype html><title>Unsaved</title><input id="a">
     <script>addEventListener('beforeunload', (e) => { if (document.getElementById('a').value) e.preventDefault(); });</script>`,
@@ -172,6 +177,15 @@ async function inPage(tab, expression) {
 const hold = (what, n = 1) => sw.evaluate(`Object.assign(self.trace, { calls: [], holdAt: ${n}, skip: /^(?!${what})/, reached: null, release: null, mark: null, atOnce: false }), true`);
 const held = () => until(() => sw.evaluate('self.trace.release !== null'), 'the call to be held');
 const letGo = () => sw.evaluate('self.trace.release(), true');
+/** What was asked of the debugger, once cctether has cancelled a drag and let go of the tab again (the mouse is free a moment before that). */
+const untilLetGo = async () => {
+  let calls;
+  await until(async () => {
+    calls = (await sw.evaluate('self.trace.calls')).filter((c) => /^debugger/.test(c));
+    return /dragCancel/.test(calls.at(-2)) && calls.at(-1) === 'debugger.detach';
+  }, 'the debugger to be detached');
+  return calls;
+};
 /** The same for the next call of a function of the page library: held before it goes out. */
 const holdLib = (tab, fn) => sw.evaluate(`(() => {
   const s = self.cctether.existingSession(${tab});
@@ -440,9 +454,9 @@ const READS = /^(tabs\.(get|query|getZoom)|tabGroups\.(get|query)|windows\.(get|
  * be right: why it was stopped, or, if it had done its work, what it did.
  * acts: the chrome.* calls that do something to the page or the browser; allowed: further ones
  * that may still come afterwards; skip: moments not to try; looks: the tool has no effect that it
- * would have to admit. Returns the moments tried.
+ * would have to admit; undone: a result that says that nothing was done. Returns the moments tried.
  */
-async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^$/, looks = false, check = null }) {
+async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^$/, looks = false, undone = /^$/, check = null }) {
   const moments = [];
   for (let n = 1; ; n++) {
     assert.ok(n < 100, 'the call never ends');
@@ -482,7 +496,7 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
     const where = `${tool}, held at ${n}: ${reached}`;
     assert.deepEqual(calls.slice(mark).filter((c) => !READS.test(c) && !allowed.test(c)), [], `${where}: sent afterwards`);
     const acted = calls.slice(0, mark).some((c) => acts.test(c));
-    if (r.ok) assert.ok(acted, `${where}: says it did it: ${r.text}`);
+    if (r.ok) assert.equal(acted, !undone.test(r.text), `${where}: says: ${r.text}`);
     else {
       if (how === 'leave' || how === 'back') {
         assert.equal(r.code, 'not_shared', `${where}: ${r.text}`);
@@ -492,7 +506,7 @@ async function stopEverywhere(tool, how, { args, acts, allowed = /^$/, skip = /^
         // (Not kept waiting by what is held, a call can end between the pause and the resuming.)
         assert.match(r.text, how === 'blink' ? /The user has resumed it since\.$|ask the user to resume it/ : /ask the user to resume it/, where);
       }
-      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then|had been sent as key presses|is (most likely )?gone[.:]/, `${where}: admits it may have worked`);
+      if (acted && !looks) assert.match(r.text, /may already have taken effect|did not load|but then|had been sent as key presses|is (most likely )?gone[.:]|The drag stopped after/, `${where}: admits it may have worked`);
     }
     await check?.(r);
     if (how === 'pause') assert.deepEqual(await setPaused(false), { ok: true });
@@ -1854,7 +1868,18 @@ test('"Cancel" on Chrome\'s debugging bar pauses, which stops every call', async
   await ok('find', { tab: a, selector: '#go' }, S(14));
 });
 
-test('a drag that the user stopped half way: from the first call afterwards on the mouse works again in the page', async () => {
+/** The user clicks the button on the page /drag with their own mouse. Returns what the page has heard since the last time. */
+async function clickByHand(page) {
+  const [x, y] = await page.evaluate('(() => { const r = b.getBoundingClientRect(); return [r.x + 5, r.y + 5]; })()');
+  for (const [type, button, buttons] of [['mouseMoved', 'none', 0], ['mousePressed', 'left', 1], ['mouseReleased', 'left', 0]]) {
+    // (A page that has lost the mouse never answers.)
+    await Promise.race([page.send('Input.dispatchMouseEvent', { type, x, y, button, buttons, clickCount: 1 }).catch(() => {}), sleep(1000)]);
+  }
+  return page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"); // (on its way there)
+}
+const HAND = ['mousedown b', 'mouseup b'];
+
+test('a drag that the user stopped half way: their own mouse works in the page at once, and nothing is dropped', async () => {
   for (const how of ['pause', 'leave']) {
     for (const what of ['card', 'plain']) {
       const tab = await newTab(`/drag?${how}-${what}`, { active: true });
@@ -1862,21 +1887,377 @@ test('a drag that the user stopped half way: from the first call afterwards on t
       const running = call('drag', { tab, from: { selector: `#${what}` }, to: { selector: '#there' }, steps: 100 });
       const begun = what === 'card' ? 'dragstart card' : 'mousedown plain';
       await until(() => page.evaluate(`log.includes('${begun}')`), 'the drag to begin');
+      await sw.evaluate('self.trace.calls = [], true');
       await (how === 'pause' ? setPaused(true) : leaveGroup(tab));
       assert.match((await running).text, /[Tt]he mouse button was not released \(no more input was sent to the page\)/);
-      await sleep(300);
-      // Nothing is sent while the tab is the user's.
-      assert.deepEqual(await page.evaluate('log.splice(0)'), what === 'card' ? ['mousedown card', 'dragstart card'] : ['mousedown plain']);
+      // All that the page hears of it is that the drag is over.
+      if (what === 'card') await until(() => page.evaluate("log.includes('dragend card')"), 'the end of the drag');
+      assert.deepEqual(await clickByHand(page), [...(what === 'card' ? ['mousedown card', 'dragstart card', 'dragend card'] : ['mousedown plain']), ...HAND], `${how}, ${what}`);
+      // From another connection than the one that made the drag, once, and that is all.
+      assert.deepEqual((await untilLetGo()).slice(-4),
+        ['debugger.detach', 'debugger.attach', 'debugger.sendCommand Input.dispatchDragEvent dragCancel', 'debugger.detach']);
       await (how === 'pause' ? setPaused(false) : share(tab));
-      const r = await call('read_page', { tab });
-      assert.equal(r.code, null, r.text);
-      assert.deepEqual(await page.evaluate('log.splice(0)'), what === 'card' ? ['dragend card'] : []);
       const c = await call('click', { tab, selector: '#b' });
       assert.equal(c.code, null, c.text);
       assert.deepEqual(await page.evaluate('log.splice(0)'), ['mousedown b', 'mouseup b']);
-      await ui.evaluate(`chrome.tabs.remove(${tab}).then(() => 1)`);
+      await closeTabs(tab);
     }
   }
+});
+
+test('a drag stopped at any moment, also while the page is slow to begin it: only its end is still sent, and the browser lives', { timeout: 120_000 }, async () => {
+  // (Until Chrome 160 the whole browser crashes when a drag is cancelled in the wrong moment.)
+  await newTab(); // keeps the group
+  for (const [how, path] of [['pause', '/drag'], ['blink', '/drag?slow=60'], ['leave', '/drag?slow=60']]) {
+    const tab = await newTab(path, { active: true });
+    const moments = await stopEverywhere('drag', how, {
+      args: async () => { await inPage(tab, 'log.splice(0)'); return { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: 4 }; },
+      acts: /Input\.dispatchMouseEvent mouse(Pressed|Released)/,
+      undone: /^Did not drag/,
+      // Every command once (attaching: tried with the click above); in the slow pages the mouse alone.
+      skip: how === 'pause' ? /\.enable|getFrameTree|Emulation|^tab/ : /^(?!debugger.*Input)/,
+      allowed: /^debugger\.(attach|sendCommand Input\.dispatchDragEvent dragCancel)$/,
+      check: async (r) => {
+        const page = await pageOf(tab); // (not all the time: Chrome would call the tab attached)
+        const heard = await clickByHand(page);
+        await page.detach();
+        assert.deepEqual(heard.slice(-2), HAND, `${how}: ${r.text}\n${heard.join(', ')}`);
+        const [began, ended] = ['dragstart card', 'dragend card'].map((e) => heard.filter((h) => h === e).length);
+        assert.equal(ended, began, heard.join(', '));
+        // (One that was never stopped, or not in time, has nothing to cancel, and keeps the tab.)
+        const calls = (await sw.evaluate("self.trace.calls.some((c) => /dragCancel/.test(c))")) ? await untilLetGo() : [];
+        assert.ok(calls.filter((c) => /dragCancel/.test(c)).length <= 1, calls.join(', '));
+        calls.forEach((c, i) => { if (/dragCancel/.test(c)) assert.deepEqual(calls.slice(i - 2, i).concat(calls[i + 1]), ['debugger.detach', 'debugger.attach', 'debugger.detach'], calls.join(', ')); });
+      },
+    });
+    assert.ok(moments.filter((m) => /mouseMoved/.test(m)).length >= 5, moments.join(', '));
+    if (how === 'pause') assert.ok(moments.some((m) => /callFunctionOn/.test(m)), moments.join(', '));
+  }
+});
+
+test('a drag stopped by a dialog, by its time limit or by an error: the mouse is free afterwards, also for the next click', async () => {
+  // Whether it is still the same session, with all that it has recorded.
+  const mark = (tab) => sw.evaluate(`self.cctether.existingSession(${tab}).marked = true`);
+  const marked = (tab) => sw.evaluate(`!!self.cctether.existingSession(${tab})?.marked`);
+  const drag = (tab, what, more = {}) => call('drag', { tab, from: { selector: `#${what}` }, to: { selector: '#there' }, ...more });
+  for (const what of ['card', 'plain']) {
+    const began = what === 'card' ? ['mousedown card', 'dragstart card'] : ['mousedown plain'];
+    const over = what === 'card' ? [...began, 'dragend card'] : began;
+    for (const by of ['claude', 'user']) {
+      const tab = await newTab(`/drag?alert&${what}-${by}`, { active: true });
+      const page = await pageOf(tab);
+      if (by === 'user') await page.send('Page.enable'); // to answer the dialog
+      await ok('find', { tab, selector: '#b' });
+      await mark(tab);
+      const r = await drag(tab, what);
+      assert.match(r.text, /but stopped after \d+ of 10 steps, .*a JavaScript alert dialog saying "Stop" opened\. The mouse button was not released/);
+      if (by === 'claude') {
+        // A click that comes while the dialog is still being dealt with waits for the end of the drag.
+        await hold('.*handleJavaScriptDialog');
+        const closing = call('handle_dialog', { tab, accept: true });
+        await held();
+        await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).dialog`), 'the dialog to close');
+        const looking = what === 'card' && call('wait_for', { tab, selector: '#go', timeout_ms: 20000 });
+        if (looking) { // it waits for calls that only look too, but not for ever; and they don't wait
+          await until(() => sw.evaluate(`self.cctether.existingSession(${tab}).busy > 1`), 'wait_for to begin');
+          await letGo();
+          const [late, look] = await Promise.all([call('click', { tab, selector: '#b' }), call('find', { tab, selector: '#b' })]);
+          assert.equal(late.code, 'busy', late.text);
+          assert.match(late.text, /^Not done: a drag that stopped half way still holds the mouse in tab \d+/);
+          assert.ok(look.ok, look.text);
+        }
+        const click = call('click', { tab, selector: '#b' });
+        await sleep(200);
+        if (looking) await page.evaluate("document.body.append(Object.assign(document.createElement('i'), { id: 'go', textContent: 'go' }))");
+        else await letGo();
+        for (const c of [await closing, await looking, await click]) assert.ok(!c || c.ok, c.text);
+        assert.deepEqual(await page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"), [...over, ...HAND]);
+      } else {
+        await page.send('Page.handleJavaScriptDialog', { accept: true });
+        // Without any further call.
+        await until(async () => what !== 'card' || (await page.evaluate("log.includes('dragend card')")), 'the end of the drag');
+        assert.deepEqual(await clickByHand(page), [...over, ...HAND]);
+      }
+      await ok('click', { tab, selector: '#b' });
+      assert.deepEqual(await page.evaluate('log.splice(0)'), HAND);
+      // The session is only given up if there is no other way.
+      assert.equal(await marked(tab), what === 'plain');
+      await closeTabs(tab);
+    }
+
+    // The time limit of 20 s.
+    const tab = await newTab(`/drag?late-${what}`, { active: true });
+    const page = await pageOf(tab);
+    await ok('find', { tab, selector: '#b' });
+    await mark(tab);
+    const running = drag(tab, what, { steps: 100 });
+    await until(() => page.evaluate(`log.includes('${began.at(-1)}')`), 'the drag to begin');
+    await sw.evaluate('(() => { const { now } = Date; Date.now = () => now.call(Date) + 21000; self.rightTime = () => { Date.now = now; }; })()');
+    const r = await running;
+    await sw.evaluate('self.rightTime()');
+    assert.match(r.text, /it took longer than 20 s\. The mouse button was not released/);
+    await until(async () => what !== 'card' || (await page.evaluate("log.includes('dragend card')")), 'the end of the drag');
+    assert.deepEqual(await clickByHand(page), [...over, ...HAND]);
+    assert.equal(await marked(tab), what === 'plain');
+    await closeTabs(tab);
+  }
+
+  // An error in the middle of a plain drag: the button is let go of, or it is said that this failed.
+  for (const fails of ['mouseMoved', 'mouseMoved|mouseReleased']) {
+    const tab = await newTab('/drag?error', { active: true });
+    await ok('find', { tab, selector: '#b' });
+    await sw.evaluate(`(() => {
+      const s = self.cctether.existingSession(${tab});
+      s.marked = true;
+      const { send } = s;
+      let n = 0;
+      s.send = function (m, p, o) { return /${fails}/.test(p?.type) && ++n > 3 ? Promise.reject(new Error('Something went wrong')) : send.call(this, m, p, o); };
+      self.right = () => { delete s.send; };
+    })()`);
+    const r = await drag(tab, 'plain');
+    assert.match(r.text, fails === 'mouseMoved' ? /Something went wrong \(The drag stopped after 2 of 10 steps; the mouse button was released at \(\d+, \d+\)\. Check the page\.\)/
+      : /The drag stopped after 2 of 10 steps; releasing the mouse button failed or was not answered: it may still be held\. Check the page\./);
+    await sw.evaluate('self.right()');
+    await ok('click', { tab, selector: '#b' });
+    assert.equal(await marked(tab), true);
+    await closeTabs(tab);
+  }
+
+  // A page that doesn't answer: what it has begun is cancelled when it comes to itself.
+  await shorterWaits('(ms) => (ms === 10000 ? 1000 : ms)');
+  const tab = await newTab('/drag?slow=2500', { active: true });
+  const page = await pageOf(tab);
+  const r = await drag(tab, 'card');
+  assert.equal(r.code, 'timeout', r.text);
+  assert.match(r.text, /The drag stopped after \d of 10 steps; the mouse button was not released \(a drag and drop that the page has begun is cancelled instead\)\. Check the page\./);
+  await shorterWaits(null);
+  await until(() => page.evaluate("log.includes('dragend card')"), 'the end of the drag', 10_000);
+  assert.deepEqual(await clickByHand(page), ['mousedown card', 'dragstart card', 'dragend card', ...HAND]);
+  await ok('click', { tab, selector: '#b' });
+  assert.deepEqual(await page.evaluate('log.splice(0)'), HAND);
+});
+
+test('a drag stopped by a dialog is ended by whichever call is the last to use the tab, and under none of them', async () => {
+  const stopped = async (tab) => {
+    const r = await call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' } });
+    assert.match(r.text, /a JavaScript alert dialog saying "Stop" opened/);
+  };
+  // Answers the dialog; the call that does it doesn't end before it is let go.
+  const answered = async (tab) => {
+    await hold('.*handleJavaScriptDialog');
+    const closing = call('handle_dialog', { tab, accept: true });
+    await held();
+    await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).dialog`), 'the dialog to close');
+    await sw.evaluate('self.answered = self.trace.release, true'); // another call may be held meanwhile
+    return async () => { await sw.evaluate('self.answered(), true'); const r = await closing; assert.ok(r.ok, r.text); };
+  };
+  const users = (tab) => sw.evaluate(`self.cctether.existingSession(${tab})?.busy ?? null`);
+
+  // The last is a wait_for that had to take hold of the tab again, which it did after the drag.
+  const tab = await newTab('/drag?alert&last', { active: true });
+  const page = await pageOf(tab);
+  await ok('find', { tab, selector: '#b' });
+  await shorterWaits('(ms) => (ms === 250 ? 4000 : ms)');
+  const waiting = call('wait_for', { tab, text: 'never there', timeout_ms: 8000 });
+  await until(async () => (await users(tab)) > 0, 'wait_for to begin');
+  await sleep(300);
+  await sw.evaluate(`chrome.debugger.detach({ tabId: ${tab} }).then(() => chrome.debugger.onDetach.dispatch({ tabId: ${tab} }, 'target_closed')).then(() => true)`);
+  await stopped(tab);
+  await shorterWaits(null);
+  const done = await answered(tab);
+  await until(async () => (await users(tab)) === 2, 'wait_for to come back');
+  await done();
+  assert.ok(!(await page.evaluate("log.includes('dragend card')")), 'not under wait_for');
+  const w = await waiting;
+  assert.equal(w.code, 'timeout', w.text);
+  await until(() => page.evaluate("log.includes('dragend card')"), 'the end of the drag');
+  assert.deepEqual(await clickByHand(page), ['mousedown card', 'dragstart card', 'dragend card', ...HAND]);
+
+  // A close_tab under way keeps its session, which tells it what the page asks.
+  const closes = await newTab('/drag?alert&closes', { active: true });
+  await stopped(closes);
+  const over = await answered(closes);
+  await sw.evaluate(`(() => {
+    const { remove } = chrome.tabs;
+    chrome.tabs.remove = (id) => new Promise((r) => { self.goOn = () => { chrome.tabs.remove = remove; r(remove.call(chrome.tabs, id)); }; });
+  })()`);
+  const close = call('close_tab', { tab: closes });
+  await until(() => sw.evaluate('!!self.goOn'), 'close_tab to ask Chrome');
+  await over();
+  await sleep(300);
+  assert.equal(await users(closes), 1);
+  await sw.evaluate('self.goOn()');
+  const c = await close;
+  assert.ok(c.ok, c.text);
+  assert.match(c.text, /^Closed tab/);
+
+  // Also when the other call ends at any moment before Chrome is asked: what the page asks is seen.
+  for (let n = 1, on = true; on; n++) {
+    const asks = await newTab(`/drag?alert&asks&n=${n}`, { active: true });
+    await stopped(asks);
+    const over = await answered(asks);
+    await hold('(?:tab|debugger.detach)', n);
+    const closing = call('close_tab', { tab: asks });
+    const asked = () => sw.evaluate("self.trace.calls.includes('tabs.remove')"); // no answer before the page has its own
+    await until(async () => (await asked()) || (await sw.evaluate('self.trace.release !== null')), 'the call to be held');
+    on = !(await asked());
+    await over();
+    await sleep(100);
+    if (on) await letGo();
+    const r = await closing;
+    assert.equal(r.code, 'dialog_open', `${n}: ${r.text}`);
+    assert.match(r.text, /the page asks "Leave site\?"/);
+    await ok('handle_dialog', { tab: asks, accept: true });
+    assert.ok(n < 40);
+  }
+});
+
+test('a drag stopped by a dialog is also ended when that closes just as another call comes or goes', async () => {
+  const stopped = async (q) => {
+    const tab = await newTab(`/drag?alert&${q}`, { active: true });
+    const page = await pageOf(tab);
+    await page.send('Page.enable'); // to answer the dialog
+    assert.match((await call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' } })).text, /a JavaScript alert dialog saying "Stop" opened/);
+    return { tab, page };
+  };
+  const over = ['mousedown card', 'dragstart card', 'dragend card'];
+
+  // The click has been given the session, and then cctether hears that the dialog has closed.
+  const { tab, page } = await stopped('comes');
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    s.handleEvent = (m, p) => { if (m === 'Page.javascriptDialogClosed') self.closed = true; else Object.getPrototypeOf(s).handleEvent.call(s, m, p); };
+  })()`);
+  await page.send('Page.handleJavaScriptDialog', { accept: true });
+  await until(() => sw.evaluate('!!self.closed'), 'the dialog to close');
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    s.touch = () => { delete s.touch; delete s.handleEvent; s.touch(); queueMicrotask(() => s.handleEvent('Page.javascriptDialogClosed', {})); };
+  })()`);
+  const r = await call('click', { tab, selector: '#b' });
+  assert.ok(r.ok, r.text);
+  assert.deepEqual(await page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"), [...over, ...HAND]);
+
+  // The last call goes in the moment in which another look has found it still there.
+  const other = await stopped('goes');
+  await sw.evaluate(`self.cctether.existingSession(${other.tab}).enter()`);
+  await other.page.send('Page.handleJavaScriptDialog', { accept: true });
+  await until(() => sw.evaluate(`self.cctether.existingSession(${other.tab}).dragAt?.asked && !self.cctether.existingSession(${other.tab}).freeing`), 'the first look');
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${other.tab}); s.freeMouse(); s.leave(); })()`);
+  await until(() => other.page.evaluate("log.includes('dragend card')"), 'the end of the drag');
+  assert.deepEqual(await clickByHand(other.page), [...over, ...HAND]);
+});
+
+test('paused while a dialog holds up a drag: the user has their mouse back once they close it', async () => {
+  await newTab(); // keeps the group
+  for (const late of [false, true]) {
+    const tab = await newTab(`/drag?alert${late ? '&slow=400' : ''}`, { active: true });
+    const page = await pageOf(tab);
+    await page.send('Page.enable'); // to answer the dialog
+    let opened = false;
+    await sw.evaluate('self.trace.calls = [], 1');
+    const off = browser.cdp.onEvent((m) => { if (m.sessionId === page.sessionId && m.method === 'Page.javascriptDialogOpening') opened = true; });
+    const running = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: late ? 4 : 10 });
+    if (late) { // it opens after the pause
+      const moves = () => sw.evaluate("self.trace.calls.filter((c) => /mouseMoved/.test(c)).length");
+      await until(async () => (await moves()) === 3, 'the move that opens it');
+      assert.equal(opened, false);
+    } else await running;
+    await setPaused(true);
+    await running;
+    await until(() => opened, 'the dialog to open');
+    off();
+    await page.send('Page.handleJavaScriptDialog', { accept: true });
+    await until(() => page.evaluate("log.includes('dragend card')"), 'the end of the drag');
+    assert.deepEqual(await clickByHand(page), ['mousedown card', 'dragstart card', 'dragend card', ...HAND], `late: ${late}`);
+    await setPaused(false);
+    const r = await call('click', { tab, selector: '#b' });
+    assert.ok(r.ok, r.text);
+    assert.deepEqual(await page.evaluate('log.splice(0)'), HAND);
+  }
+});
+
+test('"Cancel" in Chrome\'s debugging bar during a drag: nothing is attached again, and the next call ends the drag', async () => {
+  const other = await newTab();
+  await ok('find', { tab: other, text: 'x' });
+  const tab = await newTab('/drag?bar', { active: true });
+  const page = await pageOf(tab);
+  const running = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: 100 });
+  await until(() => page.evaluate("log.includes('dragstart card')"), 'the drag to begin');
+  await sleep(1000); // (what an earlier test cancelled)
+  await sw.evaluate('self.trace.calls = [], 1');
+  await sw.evaluate(`chrome.debugger.detach({ tabId: ${other} }).then(() => { chrome.debugger.onDetach.dispatch({ tabId: ${other} }, 'canceled_by_user'); })`);
+  assert.match((await running).text, /[Tt]he mouse button was not released \(no more input was sent to the page\)/);
+  await sleep(500);
+  const calls = await sw.evaluate('self.trace.calls');
+  assert.ok(calls.includes('debugger.detach') && !calls.some((c) => /attach$|dragCancel/.test(c) && c !== 'debugger.detach'), calls.join(', '));
+  await setPaused(false);
+  const r = await call('click', { tab, selector: '#b' });
+  assert.ok(r.ok, r.text);
+  assert.deepEqual(await page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"), ['mousedown card', 'dragstart card', 'dragend card', ...HAND]);
+});
+
+test('a page that crashes in the middle of a drag takes the drag with it', async () => {
+  for (const by of ['claude', 'user']) {
+    const tab = await newTab(`/drag?crash-${by}`, { active: true });
+    await ok('evaluate', { tab, expression: 'console.log("before the end")' });
+    const running = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: 100 });
+    const page = await pageOf(tab);
+    await until(() => page.evaluate("log.includes('dragstart card')"), 'the drag to begin');
+    await sw.evaluate('self.trace.calls = [], 1');
+    page.send('Page.crash').catch(() => {});
+    const r = await running;
+    assert.match(r.text, /The drag stopped after \d+ of 100 steps; the mouse button was not released/);
+    const from = Date.now();
+    assert.match((await call('click', { tab, selector: '#b' })).text, /^The page in tab \d+ has crashed/);
+    assert.match((await call('read_page', { tab })).text, /^The page in tab \d+ has crashed/);
+    assert.match(await ok('console_messages', { tab }), /before the end/);
+    assert.ok(Date.now() - from < 2000, `${Date.now() - from} ms`);
+    if (by === 'claude') assert.match(await ok('navigate', { tab, action: 'reload' }), /^Loaded /);
+    else {
+      await ui.evaluate(`chrome.tabs.reload(${tab}).then(() => true)`);
+      await until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'complete')`), 'the page to load again');
+    }
+    assert.deepEqual(await clickByHand(await pageOf(tab)), HAND);
+    assert.match(await ok('click', { tab, selector: '#b' }), /^Clicked button/);
+    // There was nothing to cancel. (But the debugging session of that drag takes no more mouse events: it is not kept for the next page.)
+    const calls = await sw.evaluate('self.trace.calls');
+    assert.ok(!calls.some((c) => /dragCancel/.test(c)), calls.join(', '));
+  }
+});
+
+test('a call that comes while the drag of a tab taken away is still being ended waits for that', async () => {
+  const tab = await newTab('/drag?waits', { active: true });
+  const page = await pageOf(tab);
+  const running = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: 100 });
+  await until(() => page.evaluate("log.includes('dragstart card')"), 'the drag to begin');
+  await hold('.*dragCancel');
+  const pausing = setPaused(true);
+  await held();
+  const resuming = setPaused(false);
+  await running;
+  await sleep(100);
+  await letGo();
+  await Promise.all([pausing, resuming]);
+  const [a, b] = await Promise.all([call('click', { tab, selector: '#b' }), call('find', { tab, selector: '#b' })]);
+  for (const r of [a, b]) assert.ok(r.ok, r.text);
+  assert.deepEqual(await page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"), ['mousedown card', 'dragstart card', 'dragend card', ...HAND]);
+
+  // The same for a tab taken out and put straight back, without waiting for anything.
+  await newTab(); // keeps the group
+  const again = call('drag', { tab, from: { selector: '#card' }, to: { selector: '#there' }, steps: 100 });
+  await until(() => page.evaluate("log.includes('dragstart card')"), 'the drag to begin');
+  await hold('.*dragCancel');
+  await outAndBack(tab);
+  await held();
+  const click = call('click', { tab, selector: '#b' });
+  await sleep(100);
+  assert.ok(!(await page.evaluate("log.includes('mousedown b')")), 'it waits');
+  await letGo();
+  assert.match((await again).text, /The drag stopped after \d+ of 100 steps|but stopped after \d+ of 100 steps/);
+  const c = await click;
+  assert.ok(c.ok, c.text);
+  assert.deepEqual(await page.evaluate("log.splice(0).filter((e) => !e.startsWith('dragleave'))"), ['mousedown card', 'dragstart card', 'dragend card', ...HAND]);
 });
 
 test('a drag that is stopped right before the button is let go counts as stopped; one whose page has gone does not', async () => {
@@ -1898,10 +2279,11 @@ test('a drag that is stopped right before the button is let go counts as stopped
   await setPaused(true);
   await sw.evaluate('self.letGo(); delete self.atRelease; delete self.letGo;');
   await running;
-  assert.deepEqual(await events(), ['mousedown card', 'dragstart card']);
+  await until(() => page.evaluate("log.includes('dragend card')"), 'the end of the drag');
+  assert.deepEqual(await events(), ['mousedown card', 'dragstart card', 'dragend card']);
   await setPaused(false);
   assert.equal((await call('click', { tab, selector: '#b' })).code, null);
-  assert.deepEqual(await events(), ['dragend card', 'mousedown b', 'mouseup b']);
+  assert.deepEqual(await events(), ['mousedown b', 'mouseup b']);
   // (Should the answer to the release be what the pause cut off, one cancel too many goes out: nothing comes of it.)
   await sw.evaluate(`chrome.debugger.sendCommand({ tabId: ${tab} }, 'Input.dispatchDragEvent', { type: 'dragCancel', x: 60, y: 30, data: { items: [], dragOperationsMask: 1 } }).then(() => 1)`);
   assert.deepEqual(await events(), []);

@@ -40,12 +40,25 @@ export const PICTURE_LOST_MS = 1000;
 const POST_DATA_KEEP = 20000;
 
 /**
- * Tabs taken away in the middle of a drag → where the mouse was. In a page that had made an HTML
+ * Tabs let go of in the middle of a drag → where the mouse was. In a page that had made an HTML
  * drag of it, Chrome gives the mouse to nobody any more, not to the user either, until that is
- * ended (attach) or the page is loaded anew. Not at once: nothing is sent to a tab taken away.
+ * ended (endCutDrag, right after letting go; where it wasn't possible then, the next attach) or the
+ * page is loaded anew.
  * @type {Map<number, { x: number, y: number }>}
  */
 const cutDrags = new Map();
+/** How long a drag that was cut short may keep cctether from letting go of the tab: twice at most. */
+const DRAG_REST_MS = 1500;
+/** How long a call that needs the mouse waits for others to end, so that such a drag can be ended first. */
+const DRAG_LEFT_MS = 5000;
+/**
+ * The command that ends such a drag. It is no input: the page only hears that the drag is over
+ * (dragend), and nothing is dropped. Only ever in another debugging session than the one that made
+ * the drag, and Input.cancelDragging, which works in that one alone, never: until Chrome 160 the
+ * whole browser crashes if a drag is cancelled before the page has answered the first "dragover",
+ * unless the session that waits for this answer is gone.
+ */
+const dragCancel = (at) => ['Input.dispatchDragEvent', { type: 'dragCancel', x: at.x, y: at.y, data: { items: [], dragOperationsMask: 1 } }];
 /** @type {Map<number, TabSession>} */
 const sessions = new Map();
 /** @type {Map<number, { p: Promise<TabSession>, epoch: number }>} */
@@ -250,9 +263,12 @@ class TabSession {
     this.docSince = 0;
     /** The page there has crashed. What is sent to it then never gets an answer. */
     this.crashed = false;
-    /** It had crashed before cctether attached: then nothing of the next page is heard either (tools/index.js). */
+    /** It had crashed before cctether attached (then nothing of the next page is heard either) or during a drag: not for the next page (tools/index.js). */
     this.deaf = false;
+    /** How many calls are using this session (enter, leave). */
     this.busy = 0;
+    /** Whether one of them holds the mouse button (drag). */
+    this.gesture = false;
     /** Calls taking turns on this tab: per lane, a promise for when the last in line is done (inTurn). */
     this.lanes = new Map();
     /** Settles when the last input action has gone out to its end (input). */
@@ -308,6 +324,10 @@ class TabSession {
     this.ready = false;
     /** Where the mouse went down for a drag that has not ended (tools/input.js). */
     this.dragAt = null;
+    /** Whether that ended this session (freeMouse). */
+    this.freed = false;
+    /** Settles once Chrome has answered the last mouse event. */
+    this.mouseRest = Promise.resolve();
     /** Calls keeping this (background) tab painting with a screencast (tools/page.js whilePainting). */
     this.painting = 0;
     /** Whether cctether has a screencast running on this tab (tools/page.js). */
@@ -325,6 +345,18 @@ class TabSession {
 
   newDialogSignal() {
     this.dialogSignal = new Promise((r) => { this.resolveDialog = r; });
+  }
+
+  /** A call begins to use this session: until it leaves, neither idling nor freeMouse ends it. */
+  enter() {
+    this.busy++;
+  }
+
+  /** It is done. The last one out ends a drag that was stopped half way (the next call waits for that). */
+  leave() {
+    this.busy--;
+    this.touch();
+    if (this.dragLeft) this.freeMouse().catch(() => {});
   }
 
   touch() {
@@ -355,6 +387,7 @@ class TabSession {
       if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId, this.endReason);
       throw new CdpError(method, msg);
     });
+    if (method === 'Input.dispatchMouseEvent') this.mouseRest = p.then(() => {}, () => {});
     if (method === 'Page.captureScreenshot') {
       const over = () => { if (this.picture === answered) this.picture = null; };
       // With its page the answer can go away for good. (Then it must not keep others waiting, nor a pause.)
@@ -378,6 +411,37 @@ class TabSession {
       });
     });
     return withTimeout(Promise.race([p, ended]).finally(off), timeoutMs, () => noAnswerError(timeoutMs, method));
+  }
+
+  /** A drag stopped half way (by a dialog, an error or its time limit), and that may still have the mouse. */
+  get dragLeft() {
+    return !!this.dragAt && !this.closed && !this.dialog && !this.gesture;
+  }
+
+  /**
+   * After such a drag the page may keep the mouse (see cutDrags), and would swallow the next click.
+   * If it had made an HTML drag of it, or can't say, this ends the session, which ends the drag;
+   * the next call begins a new one. Not while a call still runs in it: then the last one that ends
+   * does it (leave), and no input is sent before that (session).
+   */
+  freeMouse() {
+    this.freeing ??= (async () => {
+      const at = this.dragAt;
+      if (!this.dragLeft) return;
+      if (!at.asked) {
+        const seen = await this.lib('dragResult', [], { timeoutMs: 1000 }).catch(() => null);
+        if (!this.dragLeft || this.dragAt !== at) return;
+        at.asked = true; // it tells only once
+        if (dragOver(seen, at)) { this.dragAt = null; return; }
+      }
+      if (this.busy > 0) return;
+      this.freed = true;
+      await detach(this.tabId, 'chrome');
+    })().finally(() => {
+      this.freeing = null;
+      if (this.busy === 0 && this.dragLeft) this.freeMouse().catch(() => {}); // the last call left just now
+    });
+    return this.freeing;
   }
 
   /** Reject with dialog_open as soon as a JS dialog opens while `promise` is pending. */
@@ -1016,12 +1080,15 @@ class TabSession {
       }
       case 'Page.javascriptDialogClosed':
         this.dialog = null;
+        if (this.dragLeft) this.freeMouse().catch(() => {}); // it had stopped the drag
         break;
       case 'Page.frameStartedNavigating':
         if (this.isMain(p.frameId) && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
         break;
       case 'Inspector.targetCrashed':
         this.crashed = true;
+        // Chrome ends the drag of a page that crashes, but this session takes no mouse events any more.
+        if (this.dragAt) { this.dragAt = null; this.deaf = true; }
         break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
@@ -1357,8 +1424,8 @@ async function attach(tabId) {
   ];
   const cut = cutDrags.get(tabId);
   if (cut) {
-    steps.push(s.send('Input.dispatchDragEvent', { type: 'dragCancel', x: cut.x, y: cut.y, data: { items: [], dragOperationsMask: 1 } }, { timeoutMs: ENABLE_TIMEOUT_MS })
-      .then(() => { if (!s.dialog && cutDrags.get(tabId) === cut) cutDrags.delete(tabId); })); // (with a dialog open Chrome drops it)
+    steps.push(s.send(...dragCancel(cut), { timeoutMs: ENABLE_TIMEOUT_MS })
+      .then(() => { if (cutDrags.get(tabId) === cut) cutDrags.delete(tabId); }));
   }
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);
@@ -1377,15 +1444,25 @@ async function attach(tabId) {
 /**
  * Ensure the debugger is attached to the tab and return its session. Never for a call the user
  * has paused (ctx.paused) or taken the tab from (ctx.since), also when a newer call has attached
- * again since.
+ * again since. input: the call is going to use the mouse or the keyboard, so a drag that was cut
+ * short must have ended (TabSession.freeMouse); that waits for calls still running, but not for long.
  */
-export async function session(tabId, { paused = () => false, since = Infinity } = {}) {
+export async function session(tabId, { paused = () => false, since = Infinity, input = false } = {}) {
+  const patience = Date.now() + DRAG_LEFT_MS;
   for (;;) {
     if (paused()) throw pausedError();
     if (cameBackSince(tabId, since)) throw detachedError(tabId, 'left_group');
     const existing = sessions.get(tabId);
     // A session still being set up (its scope check not done yet) is not handed out: wait for it.
-    if (existing && !existing.closed && existing.ready) { existing.touch(); return existing; }
+    if (existing && !existing.closed && existing.ready) {
+      if (existing.dragLeft || existing.freeing) await existing.freeMouse();
+      if (existing.closed) continue;
+      existing.touch();
+      if (!input || !existing.dragLeft) return existing;
+      if (Date.now() > patience) throw new ToolError('busy', `Not done: a drag that stopped half way still holds the mouse in tab ${tabId}, and it can only be ended when the other calls running on this tab are over. Try again in a moment.`);
+      await sleep(50);
+      continue;
+    }
     const running = attaching.get(tabId);
     if (!running) break;
     if (running.epoch === epoch && !cameBackSince(tabId, running.since)) return running.p;
@@ -1395,6 +1472,16 @@ export async function session(tabId, { paused = () => false, since = Infinity } 
   const mine = { epoch, since: returnsSoFar(), p: attach(tabId).finally(() => attaching.delete(tabId)) };
   attaching.set(tabId, mine);
   return mine.p;
+}
+
+/** session(), for a call that needs just that one: it counts as using it from the start (enter; the caller must leave). */
+export async function enterSession(tabId, opts) {
+  for (;;) {
+    const s = await session(tabId, opts);
+    if (s.freed) continue; // only just (freeMouse)
+    s.enter();
+    return s;
+  }
 }
 
 /** The session for a tab if the debugger is attached, without attaching. */
@@ -1426,17 +1513,39 @@ function dropSession(tabId, reason) {
   return true;
 }
 
+/** Does what the page saw of a drag (dragResult) say that no HTML drag goes on? at: where it began. */
+export const dragOver = (seen, at) => !!seen && !at.foreign && (!seen.start || seen.ended);
+
+/**
+ * End the drag that letting go of a tab has cut short. This is the one thing still sent to a tab
+ * after a pause, or after the user took it away: else their own mouse would be dead in that page.
+ * (While a dialog is open there is no answer, but it takes effect as soon as that is closed.)
+ */
+async function endCutDrag(tabId) {
+  const cut = cutDrags.get(tabId);
+  if (!cut) return; // the tab has been closed
+  const target = { tabId };
+  try {
+    await chrome.debugger.attach(target, PROTOCOL);
+  } catch { return; } // gone, or somebody else's now
+  const sent = chrome.debugger.sendCommand(target, ...dragCancel(cut)).then(() => true, () => false);
+  if (await Promise.race([sent, sleep(DRAG_REST_MS)]) && cutDrags.get(tabId) === cut) cutDrags.delete(tabId);
+  await chrome.debugger.detach(target).catch(() => {});
+}
+
 /**
  * End a tab's session, at once, and detach. While Chrome takes a picture of a part of a page, the
  * tab has another size, and a detach would leave it at that: so that waits until Chrome is done
- * with it, but not for long.
+ * with it, but not for long. endDrag: also end a drag that this cuts short (endCutDrag).
  */
-export async function detach(tabId, reason) {
+export async function detach(tabId, reason, { endDrag = true } = {}) {
   const s = sessions.get(tabId);
   if (!dropSession(tabId, reason)) return;
   const gone = (async () => {
+    if (s.dragAt && endDrag && !s.dialog) await Promise.race([s.mouseRest, sleep(DRAG_REST_MS)]); // what is on its way may begin the HTML drag
     if (s.picture) await Promise.race([s.picture, sleep(PICTURE_REST_MS)]);
     try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
+    if (s.dragAt && endDrag) await endCutDrag(tabId);
   })();
   releasing.set(tabId, gone);
   await gone;
@@ -1446,10 +1555,11 @@ export async function detach(tabId, reason) {
 /**
  * Detach from every tab (pause / disconnect). All sessions are closed before anything is awaited:
  * from this very tick on they send nothing more. An attach on its way lets go again by itself.
+ * how: see detach.
  */
-export async function detachAll(reason) {
+export async function detachAll(reason, how) {
   epoch++;
-  const released = [...sessions.keys()].map((id) => detach(id, reason));
+  const released = [...sessions.keys()].map((id) => detach(id, reason, how));
   await Promise.allSettled([...released, ...[...attaching.values()].map((a) => a.p)]);
 }
 

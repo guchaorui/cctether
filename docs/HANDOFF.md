@@ -4,7 +4,15 @@
 
 ## 零、现在到哪了（先看这里）
 
-> **2026-12-25：0.11.0，修一次全面检查查出来的问题**（已发布：npm、GitHub Release、主人的服务器；商店的包 2026-12-25 交给主人上传，过审以前主人的 Mac 上还是 0.10.2 的插件，配新的服务照常能用）。主人 2026-12-23 让给 0.10.2 做一次全面检查、不做新功能；查出 65 条，主人看完清单说「按建议来」，一起修、一起发。规则在 SPEC §5.2「全面检查以后改的规则」、§4.4、§4.5、§6.2、§7、§8，经过在 §13 v0.31。新窗口从这一段开始：
+> **2026-12-25 下午：0.11.1，拖动停在半路时的两件事**（正在发布）。只改了插件，商店要传新包。规则在 SPEC §5.2「拖拽 `drag`」和 §6.2，实验在 §11 第 24 条，经过在 §13 v0.32。
+> - **拖到一半按暂停，主人自己的鼠标在那个页面上马上能用**（主人 2026-12-25 定：给「暂停以后什么都不发」开一个例外，只发一条「取消拖动」）。
+> - **修了一个会让整个 Chrome 崩溃的毛病**，0.7.0 加了 `drag` 起就有：拖动时网页卡住 10 秒以上，cctether 去取消拖动，Chrome 就崩。少见，可是一崩就是整个浏览器。是 Chrome 自己的毛病（160 才修好），绕开的办法是：**先断开调试、再连上去取消**。
+> - **以后改这块要记住**：不许用 `Input.cancelDragging`，也不许在拖的那个连接里发 `dragCancel`。要取消，就断开连接（`detach` 会自己收拾），或者调 `TabSession.freeMouse()`。
+> - 顺带修了：拖到一半网页弹框，关掉以后 Claude 点的第一下会丢，结果却说点了；拖到一半网页崩溃，重新载入以后 Claude 点不动。
+> - **谁还在用这个标签页，只在 `TabSession.enter()` / `leave()` 里记**，要成对，别直接改 `busy`。最后一个离开的负责收拾停在半路的拖放。要一直用同一个会话的（比如 `close_tab` 要看网页的确认框），用 `enterSession()` 拿。
+> - **怎么验证改没改坏**：`sessions.test.mjs` 里名字带 drag 的 10 条，在每一条命令那里都停一次、在每一次查询那里都卡一次。写这类测试要注意：测试自己连着网页的调试连接，Chrome 也会说「这个标签页有调试器」；鼠标恢复比最后一次断开早一瞬，要等到断开了再核对。
+
+> **2026-12-25：0.11.0，修一次全面检查查出来的问题**（已发布：npm、GitHub Release、主人的服务器；商店 2026-12-25 当天过审，主人的 Mac 已自动更新）。主人 2026-12-23 让给 0.10.2 做一次全面检查、不做新功能；查出 65 条，主人看完清单说「按建议来」，一起修、一起发。规则在 SPEC §5.2「全面检查以后改的规则」、§4.4、§4.5、§6.2、§7、§8，经过在 §13 v0.31。新窗口从这一段开始：
 > - **改代码之前要知道的几条线**（插件，`extension/background/`）：
 >   - **鼠标和键盘只有一个出口**：`TabSession.input(deadline, events, …)`（`debugger.js`）。一次交一组事件（按下和松开放在同一组），它保证要么一个不发、要么收好尾；弹框开着、时间到了就不开始。按下之前的最后一次核对用 `s.lastLook(deadline, look)` 包起来：它保证看完到按下之间不会再插进别的等待（比如正好要核对标签页还在不在组里）。
 >   - **截图和改视口只能在 `shot` 这条队里做**（`inTurn(s, 'shot', …)`）：Chrome 截页面的一部分时会临时改标签页的大小，截完再改回去，中间谁插一脚，用户的标签页就停在错的大小上。`takePicture`、`fitTab`（`tools/page.js`）管这件事，摘调试器也会等它（最多 10 秒）。凡是要改大小、要再截一张的，先 `pictureOver`；没能改回来的记在 `s.unsettled`，下一次截图接着改。截「超出窗口的部分」时 Chrome 还会先把页面改成 1×1 像素，`keepSize`（`page-scripts.js`）让页面在那一刻保持原来的大小：不能去掉，去掉以后维基百科的长条目会把内存吃光。想在开发机上试这类页面，用 `systemd-run --user --scope -p MemoryMax=2G` 包起来。
@@ -113,12 +121,12 @@
 | 仓库 `main` | 0.11.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
 | npm（`cctether`） | 0.11.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
 | GitHub Release | v0.11.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
-| Chrome 应用商店 | 0.10.2 | 2026-12-23 过审。0.11.0 的包 2026-12-25 交给主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| Chrome 应用商店 | 0.11.0 | 2026-12-25 过审。0.11.1 的包等主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
 | 主人的服务器 | 0.11.0 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
-| 主人的 Mac | 商店版 0.10.2 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
+| 主人的 Mac | 商店版 0.11.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：0.11.0 时服务端 297 个，端到端 360 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.11.1 时服务端 297 个，端到端 368 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
@@ -211,10 +219,19 @@
   - 应该不难：文字是整页取好以后才按 `offset` 切的（`tools/page.js` 的 `readPage`），在切之前找一下就行，页面那边不用动。
   - 「多读了页脚」是另一半：现在只能用 `max_chars` 限长度。可以一起想要不要「读到某段文字为止」。
 
-**0.11.0 检查时发现、没修的小事**（都少见，或者 0.10.2 就这样；前两条要主人定）：
+**2026-12-25 中午又来的两条（主人转来，先记着；当天用无界面 Chrome 156 试过，情况和反馈说的有点出入）：**
 
-- **拖到一半按暂停，鼠标在那个页面上不能用**，直到 Claude 下一次操作那个标签页、或者刷新页面。要在暂停的那一刻就放开，得在暂停以后再给它发一条命令（`Input.cancelDragging`），这和「暂停以后什么都不发」（SPEC §6）冲突。试过，页面只会收到一个 `dragend`。
-- **卡片上盖着一个透明的链接、鼠标移上去才显出来时**，按截图上的点点会被拒绝一次，按编号点就行。放宽就要改「没见过的控件不按」这条规矩。
+- **`evaluate` 上一次声明的变量留到下一次，重名就报错**（`Identifier 'x' has already been declared`），只好换个名字。
+  - 试出来的：两次都写 `const x`（或者都写 `class K`）**不报错**，因为已经用了 `replMode`。报错的是换了写法的：先 `const x` 再 `let x`、`var x`、`function x`，或者先 `function f` 再 `const f`；还有和**网页自己**顶层的 `const`、`let` 重名。`world: "isolated"` 里一样，只是碰不到网页自己的变量。
+  - 可以考虑：报这个错的时候说清楚怎么办（整段包在 `{ … }` 或 `(() => { … })()` 里，就不会留到下一次）；工具说明里也写一句。要不要干脆每次都放在单独的一层里执行，得先想好：现在上一次的变量下一次还能用，有人可能正靠它。
+- **嵌在别的网站框里的 PDF，`read_page` 读不到。**
+  - 试出来的：别的网站的框，结果说「看不进去，可以用 `open_tab` 单独打开它的地址」，没说那是 PDF；**同一个网站的 PDF 框更糟，只写「(no visible text)」**。照着单独打开也没用：整个标签页是 PDF 时文字也读不了，只能截图。
+  - 可以考虑：便宜的一步是认出框里是 PDF（`embed`、`object`、`iframe` 都算），直说「这是 PDF，文字读不了，用截图」。真要读文字，得把文件拿下来自己解析（插件零依赖，做不了；放在服务端要加解析 PDF 的包，还要想清楚带登录的文件怎么拿），先问主人值不值得。
+
+**0.11.0 检查时发现、没修的小事**（都少见，或者 0.10.2 就这样）：
+
+- ~~拖到一半按暂停，鼠标在那个页面上不能用~~：0.11.1 做了。剩一种情况还是老样子：在 Chrome 的调试条上点「取消」来停的，要等 Claude 下一次操作那个标签页、或者刷新页面（那时再连上去，提示条又会冒出来）。
+- **卡片上盖着一个透明的链接、鼠标移上去才显出来时**，按截图上的点点会被拒绝一次，按编号点就行。放宽就要改「没见过的控件不按」这条规矩，主人 2026-12-25 定：不改。
 - 鼠标移上去就重新生成、而且名字或大小变了一点的控件（星级评分、补全列表），按点点会被拒一次。
 - 元素中间被 `overflow: clip` 或 `contain: paint` 切掉时点不准；带 `overflow-clip-margin` 的框、伸出 `<svg>` 的图形截图少一圈或多一点。
 - 用滚轮翻页的整屏幻灯片，结果说「已经到底了」，其实翻了一页。
