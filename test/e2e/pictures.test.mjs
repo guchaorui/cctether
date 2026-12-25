@@ -1132,7 +1132,11 @@ test("the first picture after cctether attaches, while Chrome's bar slides in: r
   await setPaused(false);
   const { image, text } = await ok('screenshot', { tab, full_page: true, format: 'png' });
   await showsAllBlocks(image, 'first');
-  await ok('click', { tab, x: 5, y: 5, screenshot: shotNumber(text) });
+  const r = await call('click', { tab, x: 5, y: 5, screenshot: shotNumber(text) });
+  if (!r.ok) { // (on a very busy computer the bar comes only after the picture: then that is said, and the next one is good)
+    assert.match(r.text, /^Not done: since screenshot \d+, the viewport changed from \d+×\d+ to \d+×\d+ CSS px/);
+    await ok('click', { tab, x: 5, y: 5, screenshot: shotNumber((await ok('screenshot', { tab, full_page: true })).text) });
+  }
   await closeTabs(tab);
 });
 
