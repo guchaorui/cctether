@@ -1436,9 +1436,17 @@ test('stopped while it is found out why a call failed: the answer says nothing o
   const t0 = Date.now();
   r = await call('find', { tab, selector: '#go' }, S(12));
   const took = Date.now() - t0;
-  await sw.evaluate('self.getAgain(), 1');
   assert.ok(took < 5000, `${took} ms: ${r.text}`);
   assert.doesNotMatch(r.text, /version/);
+  // What was done by then is not said to be free to do again.
+  await sw.evaluate(`(() => { const { get } = chrome.tabs; const { attach } = chrome.debugger; self.getAgain(); const real = chrome.tabs.get;
+    chrome.debugger.attach = async () => { chrome.tabs.get = get; throw new Error('Another debugger is already attached to the tab.'); };
+    self.getAgain = () => { chrome.tabs.get = real; chrome.debugger.attach = attach; }; return 1; })()`);
+  r = await call('navigate', { tab, url: `${base}/form?after`, wait_for: { text: 'Go' } }, S(12));
+  await sw.evaluate('self.getAgain(), 1');
+  assert.equal(r.code, 'busy', r.text);
+  assert.match(r.text, /What was running may already have taken effect/);
+  assert.doesNotMatch(r.text, /form|Try again in a moment/);
   await ok('close_tab', { tab: other }, S(12));
   await ok('close_tab', { tab }, S(12));
 });
@@ -1683,6 +1691,15 @@ test('it is not known which frame is the page\'s, and one inside it goes to the 
     await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#'), 1");
     await ok('navigate', { tab, action: 'back' }, S(12));
   }
+  // The time is up before that is known: it is not said to be another page.
+  await sw.evaluate(`(() => {
+    const s = self.cctether.existingSession(${tab});
+    Object.assign(s, { likelyFrame: 'another', mainFrameId: null });
+    const { refreshFrame } = s;
+    s.refreshFrame = async function () { await new Promise((r) => setTimeout(r, 2500)); s.refreshFrame = refreshFrame; return refreshFrame.call(s); };
+    return 1;
+  })()`);
+  assert.match(await ok('navigate', { tab, action: 'forward', timeout_ms: 500 }, S(12)), /^Still loading/);
 });
 
 test('reload_extension leaves an extension alone that the user has switched off', async () => {

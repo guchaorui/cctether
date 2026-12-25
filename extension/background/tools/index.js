@@ -306,12 +306,16 @@ async function runPageTool(def, args, ctx) {
   let lost = null;
   let s = null;
   let began = false;
-  /** Has the user paused, or taken the tab away, since the call began? t: the tab as it was a moment ago. */
-  const gone = async (t) => {
+  /** Has the user paused, or taken the tab away, since the call began? t: the tab as it was a moment ago. account: see explained(). */
+  const gone = async (t, account = null) => {
     while (s?.scopeCheck) await s.scopeCheck; // (it has begun, and takes a moment)
     // (Without a session nobody else has looked since: what t says can be old by now.)
     for (let n, i = 0; !s && !paused() && n !== scopeEventCount(); i++) {
-      if (i === 5 || (i && Date.now() > deadline)) throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tab.id} is still shared. Try again in a moment.`);
+      if (i === 5 || (i && Date.now() > deadline)) {
+        const acted = began && !looksOnly(def, args) && !def.ownsEmulation;
+        throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tab.id} is still shared.`
+          + `${acted ? ` ${account ?? 'What was running may already have taken effect.'} Look at the tab before you repeat it.` : ' Try again in a moment.'}`);
+      }
       n = scopeEventCount();
       t = await tabSummary(tab.id);
     }
@@ -389,7 +393,7 @@ async function runPageTool(def, args, ctx) {
     let e = await why(err);
     // An error can hold something of the page, too: once that has been taken away, only how far the call
     // got is told (account). The last thing to wait for. (The tool may have noticed itself, and said so.)
-    if (!err?.detached && !['paused', 'not_shared'].includes(err?.code) && await gone(summary)) {
+    if (!err?.detached && !['paused', 'not_shared'].includes(err?.code) && await gone(summary, err?.account)) {
       e = await why(Object.assign(detachedError(tab.id, s?.endReason), { account: err?.account }));
     }
     if (lost) e = withNote(e, lostNote(lost));

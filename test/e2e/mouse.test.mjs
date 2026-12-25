@@ -44,7 +44,7 @@ const PAGES = {
     row.addEventListener('mouseleave', () => { gone = setTimeout(() => row.querySelector('.acts')?.remove(), 300); });</script>`, ROW),
   // The buttons of a player: there while the mouse moves, transparent a moment later.
   '/player': page('Film', `<div id="film"><div id="bar"><button id="full">Full screen</button> <button id="mute">Mute</button></div></div><script>let gone;
-      film.addEventListener('mousemove', () => { bar.style.opacity = 1; clearTimeout(gone); gone = setTimeout(() => { bar.style.opacity = 0; }, 700); });</script>`,
+      film.addEventListener('mousemove', () => { bar.style.opacity = 1; clearTimeout(gone); gone = setTimeout(() => { bar.style.opacity = 0; }, 1200); });</script>`,
   '#film { position: relative; width: 400px; height: 200px; background: #222 } #bar { position: absolute; bottom: 0; opacity: 0; transition: opacity .1s }'),
   '/rows': page('Mail', `${[1, 2].map((i) => `<div class="row" id="r${i}"><span>Bank statement ${i}</span><span class="date">Dec ${i}</span></div>`).join('')}<button id="always">Delete</button>
     <script>for (const r of document.querySelectorAll('.row')) { r.addEventListener('mouseenter', () => r.insertAdjacentHTML('beforeend', '<div class="acts"><button>Delete</button></div>'));

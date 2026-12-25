@@ -3706,8 +3706,7 @@ export function cctetherPageLib() {
   /**
    * Does c lie over what scrolls in el, or behind it (a background that stays in place)? Looked up at points of
    * `part`, the part of the box that c is in. own: c is in el: then el itself is always behind it. floats: all that
-   * may lie over it. reached(): can el be found at any point at all? (What is put aside in it doesn't count: Chrome
-   * 159, when it is busy, now and then still finds such a thing while a dialog is open, and nothing else.)
+   * may lie over it. reached(): can el be found at any point at all? (What is put aside in it doesn't count.)
    */
   function liesOver(c, el, { own, part }, floats, reached) {
     const seeThrough = getComputedStyle(c).pointerEvents === 'none' ? drawAs([c], { pointerEvents: 'auto' })[0] : null;
@@ -3788,7 +3787,12 @@ export function cctetherPageLib() {
     });
     const last = performance.now() + 500;
     let found = null;
-    const reached = () => (found ??= [0.1, 0.5, 0.9].some((x) => [0.1, 0.5, 0.9].some((y) => stackAt(box.left + box.width * x, box.top + box.height * y).some((h) => showsIn(el, h) && !isAside(h)))));
+    // (Around an open dialog nothing is. Chrome 159, when it is busy, now and then finds something there all the same.)
+    const shut = () => {
+      const open = [...allInside(document.documentElement)].filter((d) => d.localName === 'dialog' && d.matches(':modal'));
+      return open.length > 0 && !open.some((d) => showsIn(d, el));
+    };
+    const reached = () => (found ??= !shut() && [0.1, 0.5, 0.9].some((x) => [0.1, 0.5, 0.9].some((y) => stackAt(box.left + box.width * x, box.top + box.height * y).some((h) => showsIn(el, h) && !isAside(h)))));
     const add = ({ e, own, part }) => {
       const upper = (part.top + part.bottom) / 2 <= (area.top + area.bottom) / 2;
       aside.set(e, { where: own ? (upper ? 'first' : 'last') : 'out', anims: null, late: own && upper && !at.first, desc: tagDesc(e) });

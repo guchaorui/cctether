@@ -612,6 +612,7 @@ class TabSession {
     const st = {
       requested: false, committed: false, commits: 0, loaded: false, sameDoc: false, stopped: false, status: null, bfcache: false, windowOpens: [],
       pending: false, pendingFrom: 0, begun: false, expected: false, interactive: false, mime: '', url: null, error: null, told: 0, crashed: false,
+      checking: 0, // asking whose the news is that has just come (navigatedWithinDocument)
     };
     const before = this.begun; // its document may still be on its way
     const unsure = own && !this.mainFrameId; // (see own above)
@@ -624,7 +625,6 @@ class TabSession {
     let timer = null;
     let turn = 0; // of askTab(); another one if something has happened since
     let live = true; // until stop()
-    let checking = 0; // whose the news is that has just come (see navigatedWithinDocument)
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
     /** The news now is this: what the tab was to be asked about is over, or was the one before. */
     const news = (by, id) => {
@@ -668,7 +668,7 @@ class TabSession {
         const tab = await chrome.tabs.get(this.tabId).catch(() => null);
         if (turn !== mine) return;
         timer = null;
-        if (checking) {
+        if (st.checking) {
           askTab(ended, sure);
           return;
         }
@@ -788,9 +788,9 @@ class TabSession {
           }
           // The guess can be wrong. By now the page can say which frame is its own.
           if (unsure && st.expected && p.url === goal && !this.mainFrameId) {
-            checking++;
+            st.checking++;
             this.refreshFrame().catch(() => {}).then(() => {
-              checking--;
+              st.checking--;
               if (!live || !st.expected || !this.isMain(p.frameId)) return;
               within(p.url);
               look();
