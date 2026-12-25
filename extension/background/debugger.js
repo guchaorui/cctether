@@ -461,6 +461,7 @@ class TabSession {
     let unanswered = null; // then the rest follows without waiting: it is in line behind that event
     const letsGo = ([, p]) => (p.type === 'mouseReleased' && down.has(p.button)) || (p.type === 'keyUp' && down.has(p.code || p.key));
     let left = false; // the page has gone, or is about to: the rest was meant for that one
+    const world = this.worldCtx; // cctether's own in that page, which goes with it
     let pageGone; // what was on its way to it then often never gets an answer
     const gone = new Promise((resolve) => { pageGone = resolve; });
     const off = this.on((m, p) => {
@@ -479,10 +480,11 @@ class TabSession {
         const [method, params] = event;
         // Did the click before this one lead to another page? Chrome tells of that right before or right after
         // it has answered the click, but before the page answers anything else. (No answer: then it isn't known.)
-        // Asked in cctether's own world of that page, which goes with it. (Chrome 159 and later refuse some
-        // simpler questions to extensions, like Runtime.getIsolateId.)
-        if (params.type === 'mousePressed' && params.clickCount > 1 && !together && !left && !this.dialog && !unanswered) {
-          const ask = { expression: '1', ...(this.worldCtx != null && { contextId: this.worldCtx }) };
+        // (Chrome 159 and later refuse some simpler questions to extensions, like Runtime.getIsolateId.)
+        const again = params.type === 'mousePressed' && params.clickCount > 1 && !together;
+        if (again && world != null && this.worldCtx !== world) left = true;
+        if (again && !left && !this.dialog && !unanswered) {
+          const ask = { expression: '1', ...(world != null && { contextId: world }) };
           const said = this.send('Runtime.evaluate', ask, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
             if (e instanceof CdpError && /context|navigated/i.test(e.message)) {
               left = true;

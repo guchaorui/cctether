@@ -1463,6 +1463,20 @@ test('a double click: the page says nothing between the two, so the second is no
   assert.deepEqual(pressed, ['mousePressed', 'mouseReleased']);
 });
 
+test('a double click: another page is there after the first, though Chrome has told only that the old one\'s scripts are gone', async () => {
+  const tab = await newTab('/form?gone', { active: true });
+  await ok('find', { tab, selector: '#go' }, S(12));
+  await hold('debugger.sendCommand Input.dispatchMouseEvent mouseReleased');
+  const running = call('click', { tab, selector: '#go', click_count: 2 }, S(12));
+  await held();
+  await sw.evaluate(`self.cctether.existingSession(${tab}).handleEvent('Runtime.executionContextsCleared', {}), 1`);
+  await letGo();
+  assert.match((await running).text, /^Began to double-click .*\. The page was on its way to another address before all 2 clicks were made, and the rest was not sent\./);
+  const pressed = await sw.evaluate("self.trace.calls.filter((c) => / (mousePressed|mouseReleased)$/.test(c)).map((c) => c.split(' ').at(-1))");
+  assert.deepEqual(pressed, ['mousePressed', 'mouseReleased']);
+  await ok('close_tab', { tab }, S(12));
+});
+
 test('paused while a picture of more than the window is taken: the boxes of the page have their scrollbars again all the same', async () => {
   const tab = await newTab('/side', { active: true });
   const bars = () => inPage(tab, 'JSON.stringify([side.offsetWidth - side.clientWidth, document.adoptedStyleSheets.length])');
