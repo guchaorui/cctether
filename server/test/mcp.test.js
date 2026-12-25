@@ -310,6 +310,164 @@ test('evaluate file: the call goes only to the browser connection there was when
   assert.equal(seen.at(-1).connection, undefined);
 });
 
+test('type file: the text goes as text, only to the browser connection there was when the call came', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'cct-mcp-type-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  chmodSync(base, 0o700);
+  const dir = join(base, 'uploads');
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(join(dir, 'long.txt'), 'line 1\nline 2\n');
+  const A = { id: 'A' };
+  const calls = [];
+  const browser = {
+    browser: A,
+    async call(tool, args, timeoutMs, opts) {
+      calls.push({ tool, args, connection: opts?.connection });
+      if (opts?.connection && opts.connection !== this.browser) throw new GatewayError('disconnected', 'The browser connection changed while cctether was preparing the call, so nothing was run.');
+      return { ok: true, data: { content: [{ type: 'text', text: 'typed' }] } };
+    },
+  };
+  const out = [];
+  const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '1.2.3', scriptsDir: '/the/scripts', uploadsDir: dir });
+  const type = async (args) => { await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'type', arguments: args } })); return out.at(-1).result; };
+  await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+  const props = (name) => out.at(-1).result.tools.find((x) => x.name === name).inputSchema.properties;
+  assert.ok(props('type').file.description.includes(dir), 'the description names the directory');
+  assert.ok(props('evaluate').file.description.includes('/the/scripts'));
+  assert.equal((await type({ file: 'long.txt', tab: 7, clear: true })).content[0].text, 'typed');
+  assert.deepEqual(calls.at(-1), { tool: 'type', args: { tab: 7, clear: true, text: 'line 1\nline 2' }, connection: A });
+  await type({ text: 'x', tab: 7 });
+  assert.equal(calls.at(-1).connection, undefined, 'plain text is not pinned');
+  const n = calls.length;
+  for (const [args, re] of [[{ tab: 7 }, /^Pass `text`/], [{ tab: 7, text: 'a', file: 'long.txt' }, /not both/], [{ tab: 7, file: 'nope.txt' }, /^Nothing was typed: There is no file "nope\.txt"/], [{ tab: 7, file: '' }, /too short/]]) {
+    const r = await type(args);
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, re);
+  }
+  assert.equal(calls.length, n, 'refused calls never reach the browser');
+  // Another browser connected while the file was read: not sent to it.
+  const p = type({ file: 'long.txt', tab: 7 });
+  browser.browser = { id: 'B' };
+  assert.match((await p).content[0].text, /connection changed/);
+  // Without an uploads directory (the shim's fallback) there is no `file`.
+  const plain = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '1.2.3', scriptsDir: '/the/scripts' });
+  await plain.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+  assert.equal(props('type').file, undefined);
+  assert.ok(props('evaluate').file);
+});
+
+test('calls sent while a `file` is read stay behind it: none can choose another current tab first', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'cct-mcp-turn-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  chmodSync(base, 0o700);
+  const dir = join(base, 'uploads');
+  const scripts = join(base, 'scripts');
+  for (const d of [dir, scripts]) mkdirSync(d, { mode: 0o700 });
+  writeFileSync(join(dir, 'secret.txt'), 'for A only');
+  writeFileSync(join(scripts, 's.js'), '1');
+  // Like the extension: a call that names a tab makes it the current one, one that doesn't goes there.
+  let current = 'A';
+  const seen = [];
+  const browser = {
+    browser: { id: 'A' },
+    call: async (tool, args) => {
+      current = args.tab ?? current;
+      seen.push(`${tool}${args.text ? ` ${args.text}` : ''} in ${current}`);
+      return { ok: true, data: { content: [] } };
+    },
+  };
+  const out = [];
+  const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '1.2.3', scriptsDir: scripts, uploadsDir: dir });
+  const send = (id, name, args) => s.handleLine(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }));
+  await Promise.all([
+    send(1, 'type', { file: 'secret.txt', selector: '#a' }), send(2, 'read_page', { tab: 11 }), send(3, 'type', { text: 'x', selector: '#b' }),
+    send(4, 'evaluate', { file: 's.js' }), send(5, 'type', { file: 'missing.txt' }), send(6, 'type', { selector: '#c' }), send(7, 'read_page', { tab: 12 }), send(8, 'list_tabs', {}),
+  ]);
+  assert.deepEqual(seen, ['type for A only in A', 'read_page in 11', 'type x in 11', 'evaluate in 11', 'read_page in 12', 'list_tabs in 12']);
+  assert.equal(out.length, 8, 'each is answered, also after one that failed');
+  // Once it is out, the next ones don't wait for its answer.
+  let answer;
+  browser.call = async (tool) => { seen.push(tool); if (tool === 'type') await new Promise((r) => { answer = r; }); return { ok: true, data: { content: [] } }; };
+  const typing = send(9, 'type', { file: 'secret.txt', tab: 11 });
+  await send(10, 'list_tabs', {});
+  assert.deepEqual(seen.slice(-2), ['type', 'list_tabs']);
+  answer();
+  await typing;
+});
+
+test('upload_file, which reads files too, keeps its place among the other calls', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'cct-mcp-turn-up-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  chmodSync(base, 0o700);
+  const dir = join(base, 'uploads');
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(join(dir, 'a.txt'), 'for A only');
+  let current = 1;
+  const seen = [];
+  const browser = {
+    browser: { info: { extension: '0.12.0', frag: true } },
+    call: async (tool, args) => {
+      current = args.tab ?? current;
+      seen.push(`${tool} in ${current}`);
+      return { ok: true, data: { content: [] } };
+    },
+  };
+  const uploads = { busy: false };
+  const out = [];
+  const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.12.0', uploadsDir: dir, uploads });
+  const send = (id, name, args) => s.handleLine(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }));
+  const upload = { files: ['a.txt'], tab: 2, origin: 'https://b.example', selector: '#f' };
+  await Promise.all([send(1, 'type', { file: 'a.txt', selector: '#a' }), send(2, 'upload_file', upload), send(3, 'type', { text: 'x', selector: '#b' })]);
+  assert.deepEqual(seen, ['type in 1', 'upload_file in 2', 'type in 2']);
+  // Cancelled while it waits for its turn; the next ones still go out.
+  const all = [send(4, 'type', { file: 'a.txt', tab: 1 }), send(5, 'upload_file', upload)];
+  await s.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 5 } }));
+  await Promise.all([...all, send(6, 'list_tabs', {})]);
+  assert.deepEqual(seen.slice(3), ['type in 1', 'list_tabs in 1']);
+  assert.match(out.find((x) => x.id === 5).result.content[0].text, /^Cancelled\. Nothing was uploaded/);
+  assert.equal(uploads.busy, false);
+  // Refused at once, it doesn't let the ones after it past the ones before it.
+  for (const refused of [() => { uploads.busy = true; return upload; }, () => { uploads.busy = false; return { ...upload, files: ['missing.txt'] }; }]) {
+    current = 1;
+    seen.length = 0;
+    await Promise.all([send(7, 'type', { file: 'a.txt', selector: '#a' }), send(8, 'upload_file', refused()), send(9, 'read_page', { tab: 2 }), send(10, 'type', { text: 'x' })]);
+    assert.deepEqual(seen, ['type in 1', 'read_page in 2', 'type in 2']);
+  }
+});
+
+test('calls sent one after another reach the browser in that order', async () => {
+  const seen = [];
+  const browser = { browser: { id: 'A' }, call: async (tool) => { seen.push(tool); return { ok: true, data: { content: [] } }; } };
+  const s = createMcpSession({ write: () => {}, browser, version: '1.2.3', scriptsDir: '/the/scripts', uploadsDir: '/the/uploads' });
+  const send = (id, name, args) => s.handleLine(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { tab: 7, ...args } } }));
+  await Promise.all([
+    send(1, 'click', { selector: '#q' }), send(2, 'type', { text: 'words' }), send(3, 'press_key', { key: 'Enter' }),
+    send(4, 'evaluate', { expression: '1' }), send(5, 'type', { text: '', clear: true }), send(6, 'click', { selector: '#other' }),
+  ]);
+  assert.deepEqual(seen, ['click', 'type', 'press_key', 'evaluate', 'type', 'click']);
+});
+
+test('network_requests body: true, false or "only"; an older extension says that it is older', async () => {
+  const seen = [];
+  const browser = {
+    status: () => ({ connected: true, info: { extension: '0.11.1' } }),
+    async call(tool, args) {
+      seen.push(args);
+      return args.body === 'only' ? { ok: false, error: { code: 'bad_args', message: '`body` must be true or false.' } } : { ok: true, data: { content: [{ type: 'text', text: 'all' }] } };
+    },
+  };
+  const out = [];
+  const s = createMcpSession({ write: (l) => out.push(JSON.parse(l)), browser, version: '0.12.0' });
+  const ask = async (args) => { await s.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'network_requests', arguments: args } })); return out.at(-1).result; };
+  for (const body of [true, false]) assert.equal((await ask({ id: 1, body })).content[0].text, 'all');
+  const old = await ask({ id: 1, body: 'only' });
+  assert.equal(old.isError, true);
+  assert.match(old.content[0].text, /must be true or false\.\n\(The connected cctether browser extension is version 0\.11\.1, older than this server/);
+  const n = seen.length;
+  assert.match((await ask({ id: 1, body: 'all' })).content[0].text, /body must be one of: true, false, only/);
+  assert.equal(seen.length, n);
+});
+
 test('upload_file: the service reads the files and sends their contents, in fragments, to the connection it checked', async (t) => {
   const base = mkdtempSync(join(tmpdir(), 'cct-mcp-up-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));

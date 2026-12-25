@@ -3,7 +3,7 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError, tooLateError } from './errors.js';
-import { untrusted, q, page, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
+import { untrusted, q, page, placesOf, beforeLogin, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
@@ -245,42 +245,92 @@ export async function readPage({ s }, args) {
   const sel = args.selector;
   let header;
   let body;
+  // For from_text, [from, to) each: where in body cctether itself speaks, and what it adds to say
+  // which frame or element is meant. (An older page library, from before an update, gives neither.)
+  let own = [];
+  let labels = [];
+  let unread = '';
   let after = '';
   if (mode === 'text') {
     const r = await s.lib('readText', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
-    if (r.frames || r.blind) header += `\n${frameNote(r)}`;
+    if (r.frames || r.blind || r.pdfs) header += `\n${frameNote(r)}`;
+    unread = blindText(r) + cappedText(r);
+    own = r.own ?? [];
+    labels = r.heads ?? [];
     body = r.text || (!r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
+    if (!r.text) own = [[0, body.length]];
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
       + `${sel ? ` inside ${sel}` : ''}. Viewport ${r.vw}×${r.vh}; ↑ ↓ ← → = outside the viewport in that direction.`
       + `${r.grouped ? ' Grouped: open dialogs first, then the main content, then the rest of the page, navigation last.' : ''}`
       + `${r.frames ? ' Elements inside frames (iframes) are listed where the frame is, after a "── in frame … ──" line; they work like the others.' : ''}`
-      + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`;
+      + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`
+      + `${r.pdfs ? ` ${thereArePdfs(r)}: take a screenshot.` : ''}`;
+    unread = blindText(r) + cappedText(r) + (r.total > r.shown ? ` (The list has only the first ${r.shown} of ${r.total} elements.)` : '');
     body = r.lines.join('\n') || `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
+    own = r.lines.length ? r.own ?? [] : [[0, body.length]];
+    labels = r.heads ?? [];
     after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates or reloads.';
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
+    own = r.own ?? [];
+    unread = blindText(r) + (r.capped ? ' (There are more than 20 frames; only the first 20 were looked at.)' : '')
+      + `${r.frames ? ` (The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} in it are not part of its HTML: pass a selector for the iframe.)` : ''}`
+      + `${r.shadows ? ` (Neither is the shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'}: mode "text" and "interactive" read it.)` : ''}`;
     const removed = [r.scripts && `${r.scripts} inline <script> bodies`, r.styles && `${r.styles} <style> bodies`, r.attrs && `${r.attrs} long attribute values`]
       .filter(Boolean);
+    if (removed.length) unread += ` (Left out, so not searched: ${removed.join(', ')}. Use evaluate to look in them.)`;
     header = `Title: ${r.title}\nURL: ${r.url}\nHTML of ${sel || 'body'} (${r.html.length} characters)${removed.length ? `; shortened: ${removed.join(', ')}` : ''}.`
       + `${r.frames ? ` The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`
       + `${r.shadows ? ` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
     body = r.html;
   }
   // (Little enough to be a PDF: all of it is in Chrome's viewer. Asked only then, as it is one more round trip.)
-  if (body.length < 1000 && offset === 0 && await s.lib('isPdf')) body = NOT_READABLE_PDF;
-  const p = page(body, offset, max);
-  const out = untrusted(`${header}\n\n${p.slice}`) + [p.note, after].filter(Boolean).map((x) => `\n${x}`).join('');
+  const pdf = body.length < 1000 && offset === 0 && await s.lib('isPdf');
+  if (pdf) body = NOT_READABLE_PDF;
+  const from = args.from_text == null || pdf ? null : startAt(args, mode, body, own, labels, unread);
+  const p = page(body, from?.offset ?? offset, max);
+  const out = untrusted(`${header}\n\n${p.slice}`) + [from?.note, p.note, after].filter(Boolean).map((x) => `\n${x}`).join('');
   return { content: [text(out)] };
 }
+
+/**
+ * read_page's from_text: { offset, note } of the first place in `body` that has it. In the list of
+ * elements that is the beginning of its line. What cctether says there itself (own) doesn't count;
+ * what it labels frames and elements with only does if the page itself has no such place.
+ * unread: what to add about parts of the page that couldn't be searched.
+ */
+function startAt({ from_text: wanted, selector }, mode, body, own, labels, unread) {
+  let { at, loose } = placesOf(body, wanted, [...own, ...labels], mode);
+  let lines = mode === 'interactive';
+  if (!at.length && labels.length) {
+    ({ at, loose } = placesOf(body, wanted, own, mode));
+    lines = true;
+  }
+  const starts = lines ? [...new Set(at.map((i) => body.lastIndexOf('\n', i) + 1))] : at;
+  const what = { text: 'text', interactive: 'list of interactive elements', html: 'HTML' }[mode];
+  if (!starts.length) {
+    const none = own.length === 1 && own[0][1] - own[0][0] === body.length;
+    throw new ToolError('not_found', `${q(wanted, 200)} is not in the ${what} of ${selector ? q(selector, 200) : 'the page'} `
+      + `${none ? body : `(all ${body.length} characters were searched, also ignoring capitals and spaces).`}${unread} `
+      + `Check the words with ${mode === 'text' ? 'a screenshot' : 'mode "text" or a screenshot'}, use wait_for if they appear later, or read without from_text.`);
+  }
+  const [first, ...more] = starts.slice(0, 6).map((i) => (lines ? i : beforeLogin(body, i)));
+  const others = starts.length === 1 ? 'the only one' : `the first of ${starts.length}; the ${more.length < starts.length - 1 ? 'next ones start' : more.length === 1 ? 'other one starts' : 'others start'} at offset ${more.join(', ')}`;
+  return { offset: first, note: `Started at the ${lines ? 'line' : 'place'} with ${q(wanted, 100)}${loose ? ', found by ignoring capitals and spaces' : ''} (${others}). To go on, pass offset without from_text.` };
+}
+
+const cappedText = (r) => (r.capped ? ' (Only the first 20 frames were searched.)' : '');
+const thereArePdfs = ({ pdfs, guess }) => `There ${pdfs === 1 ? (guess ? 'seems to be a PDF' : 'is a PDF') : `${guess ? 'seem to be' : 'are'} ${pdfs} PDFs`} in the page, whose text can't be read`;
 
 /** What read_page's text says about frames. */
 function frameNote(r) {
   const parts = [];
   if (r.frames) parts.push(`The text of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) follows the page's own, each after a "── frame … ──" line.`);
   if (r.blind) parts.push(`${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be read (another site's, or sandboxed).`);
+  if (r.pdfs) parts.push(`${thereArePdfs(r)}.`);
   if (r.capped) parts.push('Only the first 20 frames were read.');
   return parts.join(' ');
 }
@@ -1499,6 +1549,17 @@ async function documentGone(s) {
     + `The tab is now at ${t.url} ${q(t.title, 100)}. Look at the page first (read_page), then run the script again if it is meant for this one.`);
 }
 
+/**
+ * Did Chrome refuse the script because it declares a name that was there before it? That is found
+ * out before any of it runs, and reported without a place (0:0). A name the script itself declares
+ * twice is reported where the second one is, and so is what an eval() in it complains about. (A
+ * module it imports may be refused without a place, too, but then no script is named.)
+ */
+const nameTaken = (d) => !!d.scriptId && d.exception?.className === 'SyntaxError' && d.lineNumber === 0 && d.columnNumber === 0
+  && /^SyntaxError: Identifier '[^'\n]+' has already been declared(\n|$)/.test(d.exception.description ?? '');
+const NAME_TAKEN = 'That name was there before: from an earlier evaluate call, or the page has it. Put the whole script in a block, { … }: const, let and class in it are then its own, '
+  + 'and the value of its last expression still comes back (await works too). var and function get out of a block: use (async () => { …; return value; })() for those.';
+
 export async function evaluate(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
   const world = args.world ?? 'page';
@@ -1568,6 +1629,7 @@ export async function evaluate(ctx, args) {
     if (res.exceptionDetails) {
       const msg = exceptionToText(res.exceptionDetails);
       if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw await timeoutError();
+      if (!awaited && nameTaken(res.exceptionDetails)) throw new ToolError('js_error', `Nothing was run.\n${untrusted(msg)}\n${NAME_TAKEN}`);
       throw new ToolError('js_error', `The expression threw an error.\n${untrusted(msg)}`);
     }
     const o = res.result;
@@ -1721,6 +1783,8 @@ async function poll(s, c, deadline, now) {
     if (r) {
       now.looked = true;
       now.blind = r.blind;
+      now.pdfs = r.pdfs;
+      now.guess = r.guess;
       if (r.pdf) return now.pdf = true;
       if (c.bound) {
         now.t0 ??= r.t0;
@@ -1743,8 +1807,9 @@ async function poll(s, c, deadline, now) {
   }
 }
 
-/** ' (N frames … were not searched)', when the page has frames cctether can't look into. */
-const blindText = (w) => (w.blind ? ` (${w.blind === 1 ? 'One frame' : `${w.blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '');
+/** ' (N frames … can't be searched)', when the page has frames cctether can't look into. */
+const blindText = (w) => (w.blind ? ` (${w.blind === 1 ? 'One frame' : `${w.blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '')
+  + (w.pdfs ? ` (${w.guess ? 'What seems to be ' : ''}${w.pdfs > 1 ? `${w.pdfs} PDFs` : w.guess ? 'a PDF' : 'A PDF'} on the page can't be searched: take a screenshot to see ${w.pdfs === 1 ? 'it' : 'them'}.)` : '');
 
 /** The sentence for a met condition. */
 function metText(c, w) {

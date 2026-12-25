@@ -1,8 +1,8 @@
-// upload_file (SPEC §5.2): the service reads the files from cctether's own uploads directory and
-// sends their contents to the extension, which gives them to a file input on the page. Only that
-// directory: taking any path would let Claude push any file on this computer (keys, configs,
-// files Claude Code's own permissions keep it from reading) to a website. Claude copies a file
-// in first, which Claude Code's permissions do govern.
+// upload_file, and type's `file` (SPEC §5.2): the service reads the files from cctether's own uploads
+// directory and sends their contents to the extension, which gives them to a file input on the page,
+// or types them into a field. Only that directory: taking any path would let Claude push any file on
+// this computer (keys, configs, files Claude Code's own permissions keep it from reading) to a
+// website. Claude copies a file in first, which Claude Code's permissions do govern.
 //
 // Stricter than evaluate's `file` (evalfile.js): a name, not a path; no links, no hard links;
 // the directories above must not be changeable by other users (so nothing can be swapped
@@ -16,6 +16,7 @@ import { ensurePrivateDir } from './evalfile.js';
 
 export const UPLOAD_MAX_BYTES = 20 * 1024 * 1024; // all files of one call together
 export const UPLOAD_MAX_FILES = 10;
+export const TEXT_MAX_CHARS = 100_000; // the same limit as type's `text`
 const NAME_MAX_BYTES = 255;
 
 /**
@@ -58,13 +59,13 @@ export function mimeType(name) {
   return MIME[extname(name).toLowerCase()] ?? 'application/octet-stream';
 }
 
-/** Why `name` is not a plain file name upload_file takes, or null. */
+/** Why `name` is not a plain file name in the uploads directory, or null. */
 export function badName(name) {
   if (typeof name !== 'string' || name === '') return 'is empty';
   if (!name.isWellFormed()) return 'is not valid text';
   if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) return 'contains a control character';
   if (/[/\\]/.test(name)) return 'is a path: pass just the file name (files are read from the uploads directory only)';
-  if (name.startsWith('.')) return 'starts with "." (hidden files are not uploaded)';
+  if (name.startsWith('.')) return 'starts with "." (hidden files are not read)';
   if (Buffer.byteLength(name) > NAME_MAX_BYTES) return 'is too long';
   return null;
 }
@@ -158,7 +159,7 @@ async function aboveHome(real, view, homeDir) {
 
 // Messages name "the uploads directory" (its path is in the tool's description), not the path.
 const MISSING = 'The uploads directory does not exist (cctether makes it when it starts, mode 700). Create it, copy the files into it, then try again.';
-const NOT_PRIVATE = 'The uploads directory is not a private directory of this user (it is a link, or others can use it), so upload_file is off. Others may have put files there: look at what is in it, move it away, and make a plain directory with mode 700 in its place.';
+const NOT_PRIVATE = 'The uploads directory is not a private directory of this user (it is a link, or others can use it), so cctether reads no files from it. Others may have put files there: look at what is in it, move it away, and make a plain directory with mode 700 in its place.';
 
 /**
  * lstat of a directory of this user that nobody else can use (not a link); fails otherwise.
@@ -231,10 +232,10 @@ async function checkedDir(dir, view, homeDir) {
     // LDAP, supplementary groups a process kept). The message says which directory, to fix it.
     const othersWrite = (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
     if (st.isDirectory() && !othersWrite && kind === 'unknown' && !owner) {
-      fail(`${where} belongs to an owner this service can't see (it runs in a sandbox, such as the background service's, that only knows its own user), so upload_file is off: files there could be swapped while being read. Keep cctether's configuration directory inside your home directory.`, info('above_unknown'));
+      fail(`${where} belongs to an owner this service can't see (it runs in a sandbox, such as the background service's, that only knows its own user), so cctether reads no files from it: they could be swapped while being read. Keep cctether's configuration directory inside your home directory.`, info('above_unknown'));
     }
     if (!st.isDirectory() || !owner || othersWrite) {
-      fail(`${where} can be changed by another user (or is not a directory of this user or root), so upload_file is off: files there could be swapped while being read. If it is yours, make it writable only by you (chmod go-w).`,
+      fail(`${where} can be changed by another user (or is not a directory of this user or root), so cctether reads no files from it: they could be swapped while being read. If it is yours, make it writable only by you (chmod go-w).`,
         info(!st.isDirectory() ? 'above_not_dir' : !owner ? 'above_owner' : 'above_writable'));
     }
     if (me !== null && kind === 'unknown') relaxed = true;
@@ -247,7 +248,7 @@ async function checkedDir(dir, view, homeDir) {
 const CHANGED = 'The uploads directory changed while it was being checked. Try again.';
 
 const PROC_SUPER_MAGIC = 0x9fa0;
-const CANT_BIND = 'upload_file is off: this service runs in a sandbox where it can\'t tell who owns the directories above your home, and it can\'t open the files through the directory it checked (/proc/self/fd isn\'t usable here, or the uploads directory isn\'t readable: it should be mode 700).';
+const CANT_BIND = 'cctether reads no files from the uploads directory: this service runs in a sandbox where it can\'t tell who owns the directories above your home, and it can\'t open the files through the directory it checked (/proc/self/fd isn\'t usable here, or the uploads directory isn\'t readable: it should be mode 700).';
 
 /**
  * On Linux, a handle on the directory just checked (same device and inode), through which the files
@@ -313,12 +314,15 @@ export async function uploadsDirStatus(dir, { homeDir, view } = {}) {
   }
 }
 
+const TOO_BIG = `The files are larger than ${UPLOAD_MAX_BYTES / 1048576} MiB in all, the most upload_file takes at a time.`;
+
 /**
  * Read the files `names` from the uploads directory `dir`, all checked before any is returned.
  * Returns [{ name, type, bytes }]. Throws UploadError with a message for Claude, never with file
- * contents. `homeDir`, `view` and `afterCheck` are for tests (default: the password database, /proc).
+ * contents. tooBig: what to say about more than maxBytes. `homeDir`, `view` and `afterCheck` are for
+ * tests (default: the password database, /proc).
  */
-export async function readUploads(names, dir, { maxBytes = UPLOAD_MAX_BYTES, homeDir, view, afterCheck } = {}) {
+export async function readUploads(names, dir, { maxBytes = UPLOAD_MAX_BYTES, tooBig = TOO_BIG, homeDir, view, afterCheck } = {}) {
   if (!Array.isArray(names) || !names.length) fail('Pass at least one file name in `files`.');
   if (names.length > UPLOAD_MAX_FILES) fail(`At most ${UPLOAD_MAX_FILES} files at a time.`);
   const seen = new Set();
@@ -333,13 +337,13 @@ export async function readUploads(names, dir, { maxBytes = UPLOAD_MAX_BYTES, hom
   const dirFh = await bindDir(real, checked, relaxed);
   try {
     await afterCheck?.();
-    return await readAll(names, dirFh ? `/proc/self/fd/${dirFh.fd}` : real, ids, maxBytes);
+    return await readAll(names, dirFh ? `/proc/self/fd/${dirFh.fd}` : real, ids, maxBytes, tooBig);
   } finally {
     await dirFh?.close().catch(() => {});
   }
 }
 
-async function readAll(names, at, ids, maxBytes) {
+async function readAll(names, at, ids, maxBytes, tooBig) {
   const me = uid();
   const out = [];
   let left = maxBytes;
@@ -352,16 +356,15 @@ async function readAll(names, at, ids, maxBytes) {
       fh = await open(p, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
     } catch (e) {
       if (e.code === 'ENOENT') fail(`There is no file ${JSON.stringify(name)} in the uploads directory. Copy it there first.`);
-      if (e.code === 'ELOOP' || e.code === 'EMLINK') fail(`${JSON.stringify(name)} in the uploads directory is a link, which upload_file doesn't take. Copy the file itself there.`);
+      if (e.code === 'ELOOP' || e.code === 'EMLINK') fail(`${JSON.stringify(name)} in the uploads directory is a link, which cctether doesn't follow. Copy the file itself there.`);
       fail(`Can't open ${JSON.stringify(name)} in the uploads directory (${e.code || 'error'}).`);
     }
     try {
       const st = await fh.stat();
       if (!st.isFile()) fail(`${JSON.stringify(name)} in the uploads directory is not a regular file.`);
       if (me !== null && ownerKind(st.uid, me, ids) !== 'me') fail(`${JSON.stringify(name)} in the uploads directory belongs to another user.`);
-      if (st.nlink !== 1) fail(`${JSON.stringify(name)} in the uploads directory has other hard links, which upload_file doesn't take. Copy the file there instead of linking it.`);
-      const tooBig = () => fail(`The files are larger than ${maxBytes / 1048576} MiB in all, the most upload_file takes at a time.`);
-      if (st.size > left) tooBig();
+      if (st.nlink !== 1) fail(`${JSON.stringify(name)} in the uploads directory has other hard links, so cctether doesn't read it. Copy the file there instead of linking it.`);
+      if (st.size > left) fail(tooBig);
       // From the opened file, at most one byte more than is left (it may grow meanwhile).
       const buf = Buffer.alloc(Math.min(left, st.size) + 1);
       let n = 0;
@@ -370,7 +373,7 @@ async function readAll(names, at, ids, maxBytes) {
         if (!bytesRead) break;
         n += bytesRead;
       }
-      if (n > left) tooBig();
+      if (n > left) fail(tooBig);
       if (n !== st.size) fail(`${JSON.stringify(name)} changed while it was being read. Try again once it is complete.`);
       left -= n;
       out.push({ name, type: mimeType(name), bytes: buf.subarray(0, n) });
@@ -379,4 +382,40 @@ async function readAll(names, at, ids, maxBytes) {
     }
   }
   return out;
+}
+
+/**
+ * The text of the file `name` in the uploads directory `dir`, for type. One line break at its end is
+ * left out: editors put one there, and typed into a terminal it would run the last line. Throws
+ * UploadError like readUploads. `opts` as there, for tests.
+ */
+export async function readUploadText(name, dir, opts = {}) {
+  const file = JSON.stringify(name);
+  const tooLong = `${file} is too long: \`file\` takes at most ${TEXT_MAX_CHARS} characters. Split it into several files.`;
+  // No character takes more than 3 bytes per UTF-16 unit; then a byte order mark, and the line break.
+  const [{ bytes }] = await readUploads([name], dir, { ...opts, maxBytes: 3 * TEXT_MAX_CHARS + 5, tooBig: tooLong });
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); // drops a byte order mark
+  } catch {
+    fail(`${file} is not UTF-8 text.`);
+  }
+  text = text.replace(/(?:\r\n?|\n)$/, '');
+  if (!text) fail(`${file} is empty.`);
+  if (text.includes('\0')) fail(`${file} is not a text file (it has NUL characters in it).`);
+  if (text.length > TEXT_MAX_CHARS) fail(tooLong);
+  return text;
+}
+
+/** type's arguments with `file` replaced by `text`, or { error } (a message for Claude). */
+export async function expandTypeFile(args, dir) {
+  if (!('file' in args)) return 'text' in args ? { args } : { error: `Pass \`text\` (what to type)${dir ? ' or `file`' : ''}.` };
+  const { file, ...rest } = args;
+  if ('text' in rest) return { error: 'Pass either `text` or `file`, not both.' };
+  if (!dir) return { error: '`file` is not available here (no uploads directory). Pass the text as `text`.' };
+  try {
+    return { args: { ...rest, text: await readUploadText(file, dir) } };
+  } catch (e) {
+    return { error: `Nothing was typed: ${e instanceof UploadError ? e.message : `the file couldn't be read (${e.code || 'error'}).`}` };
+  }
 }

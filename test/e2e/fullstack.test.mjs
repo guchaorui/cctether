@@ -337,6 +337,24 @@ test('upload_file: files from the uploads directory reach the page, in fragments
   await mcp.call('close_tab', { tab });
 });
 
+test('type file: a text from the uploads directory gets into the field, over the real connection', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const listed = await mcp.request('tools/list', {});
+  assert.ok(listed.result.tools.find((x) => x.name === 'type').inputSchema.properties.file.description.includes(join(home, 'uploads')));
+  const long = `${Array.from({ length: 300 }, (_, i) => `  line ${i} — 第 ${i} 行 😀`).join('\n')}\n`;
+  writeFileSync(join(home, 'uploads', 'long text.md'), `\ufeff${long}`);
+  const tab = Number(text(await mcp.call('open_tab', { url: `${base}/upload` })).match(/\d+/)[0]);
+  await mcp.call('evaluate', { tab, expression: `document.body.insertAdjacentHTML('beforeend', '<textarea id="long">old</textarea>'); 1` });
+  const r = await mcp.call('type', { tab, selector: '#long', file: 'long text.md', clear: true }, 60000);
+  assert.ok(!r.isError, text(r));
+  const got = text(await mcp.call('evaluate', { tab, expression: `(() => { const v = document.querySelector('#long').value; return v.length + ' ' + (v === ${JSON.stringify(long.slice(0, -1))}); })()` }));
+  assert.match(got, new RegExp(`"${long.length - 1} true"`));
+  const no = await mcp.call('type', { tab, selector: '#long', file: '../config.json' });
+  assert.match(text(no), /^Nothing was typed: .*is a path/);
+  assert.match(text(await mcp.call('type', { tab, selector: '#long' })), /^Pass `text` \(what to type\) or `file`\./);
+  await mcp.call('close_tab', { tab });
+});
+
 test('tabs outside the cctether group are refused', async () => {
   const { targetId } = await chrome.cdp.send('Target.createTarget', { url: `${base}/other` });
   await sleep(500);

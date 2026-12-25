@@ -25,7 +25,7 @@ const timeout = (def, max) => ({ type: 'integer', minimum: 100, maximum: max, de
 export const SCRIPTS_DIR = '<scripts directory>';
 const FILE_DESC = `Instead of expression: the name of a .js file in cctether's scripts directory, ${SCRIPTS_DIR}. Write a long script there once, then pass its name (edit it there and pass the name again); it runs like expression (a browser script: no import/export). Globals it defines stay in the page until it reloads.`;
 
-/** upload_file's directory; mcpToolList puts its path where UPLOADS_DIR is. */
+/** upload_file's directory (type's `file` is read there, too); mcpToolList puts its path where UPLOADS_DIR is. */
 export const UPLOADS_DIR = '<uploads directory>';
 const NO_UPLOADS_DIR = '"uploads" in cctether\'s configuration directory';
 
@@ -117,6 +117,7 @@ export const TOOLS = [
       properties: {
         mode: { type: 'string', enum: ['text', 'interactive', 'html'] },
         selector: { ...selector, description: 'Limit to this element (CSS selector; the first visible match, or for "html" the first match).' },
+        from_text: { type: 'string', minLength: 1, maxLength: 200, description: 'Start at the first place with this text (instead of offset).' },
         offset: { type: 'integer', minimum: 0, description: 'Character offset to continue from.' },
         max_chars: { type: 'integer', minimum: 500, maximum: 100000, description: 'Default 20000.' },
         tab,
@@ -208,19 +209,21 @@ export const TOOLS = [
   {
     name: 'type',
     title: 'Type text',
-    description: 'Type text into an element (ref or selector; it gets focused first) or into the focused element.',
+    description: 'Type text into an element (ref or selector; it gets focused first) or into the focused element. Pass `text` or `file`.',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', maxLength: 100000 },
+        file: { type: 'string', minLength: 1, maxLength: 255, description: `Instead of text: the name of a UTF-8 text file in cctether's uploads directory, ${UPLOADS_DIR}, to type what is in it (at most 100000 characters; one line break at its end is left out).` },
         ref, selector,
         clear: { type: 'boolean', description: 'Delete the existing value first.' },
         submit: { type: 'boolean', description: 'Press Enter afterwards.' },
         tab,
       },
-      required: ['text'],
       additionalProperties: false,
     },
+    // Read by the service (mcp.js), which sends `text` to the extension instead.
+    serverOnly: ['file'],
     annotations: ACT,
   },
   {
@@ -324,7 +327,7 @@ export const TOOLS = [
   {
     name: 'evaluate',
     title: 'Run JavaScript',
-    description: 'Run JavaScript in the page and return the result as JSON. Works like the DevTools console: the value of the last expression is returned (a Promise is awaited), top-level await is allowed. world "page" (default) shares globals with the page; "isolated" sees only the DOM. Pass `expression` or `file`.',
+    description: 'Run JavaScript in the page and return the result as JSON. Works like the DevTools console: the value of the last expression is returned (a Promise is awaited), top-level await is allowed. world "page" (default) shares globals with the page; "isolated" sees only the DOM. What the top level declares stays for later calls: if a name is taken, put the script in a block, { … }. Pass `expression` or `file`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -388,7 +391,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         id: { type: 'integer', minimum: 1, description: 'Request number from the list.' },
-        body: { type: 'boolean', description: 'With id: false leaves out the request and response bodies (headers and cookies stay). Default true.' },
+        body: { type: ['boolean', 'string'], enum: [true, false, 'only'], description: 'With id: false leaves out the request and response bodies, "only" gives just them, without headers and cookies. Default true: everything.' },
         pattern: { type: 'string', maxLength: 500, description: 'Only URLs containing this text.' },
         type: { type: 'string', enum: ['document', 'xhr', 'fetch', 'script', 'stylesheet', 'image', 'font', 'media', 'websocket', 'other'] },
         failed: { type: 'boolean', description: 'Only failed requests and HTTP errors (status >= 400).' },
@@ -447,7 +450,7 @@ export function toolTimeoutMs(name, args) {
 
 /**
  * Tool list as sent in MCP tools/list; `scriptsDir`: the path to put in evaluate's `file`,
- * `uploadsDir`: in upload_file's description.
+ * `uploadsDir`: in upload_file's description and type's `file`.
  */
 export function mcpToolList(scriptsDir = null, uploadsDir = null) {
   return TOOLS.map(({ name, title, description, inputSchema, annotations }) => {
@@ -455,9 +458,10 @@ export function mcpToolList(scriptsDir = null, uploadsDir = null) {
     let schema = inputSchema;
     if (inputSchema.properties.file) {
       const { file, ...props } = inputSchema.properties;
-      // Without a scripts directory (the shim's fallback answers), there is no `file`.
-      schema = scriptsDir
-        ? { ...inputSchema, properties: { ...inputSchema.properties, file: { ...file, description: file.description.replace(SCRIPTS_DIR, scriptsDir) } } }
+      const [mark, dir] = file.description.includes(UPLOADS_DIR) ? [UPLOADS_DIR, uploadsDir] : [SCRIPTS_DIR, scriptsDir];
+      // Without the directory (the shim's fallback answers), there is no `file`.
+      schema = dir
+        ? { ...inputSchema, properties: { ...inputSchema.properties, file: { ...file, description: file.description.replace(mark, dir) } } }
         : { ...inputSchema, properties: props };
     }
     return { name, title, description, inputSchema: schema, annotations: { title, ...annotations } };

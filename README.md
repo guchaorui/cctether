@@ -151,13 +151,13 @@ Claude gets these 25 tools:
 | `close_tab` | Closes a tab in the group. |
 | `mute_tab` | Mutes a tab in the group, so a page that plays sound doesn't disturb you (Chrome's own tab mute). |
 | `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load or, if Claude asks, only until some text or element is there. |
-| `read_page` | Reads the page, including same-origin iframes: visible text, a numbered list of interactive elements, or the HTML of a selector. Long output is split. |
+| `read_page` | Reads the page, including same-origin iframes: visible text, a numbered list of interactive elements, or the HTML of a selector. Long output is split, and reading can start at a given piece of text. |
 | `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. |
 | `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Elements come out at up to 2×, so small text and icons are sharp. Each screenshot has a number, so points on it can be clicked directly. |
 | `resize_viewport` | Resizes a tab's viewport (for example to a phone width) without resizing the browser window. |
 | `set_color_scheme` | Makes a tab see a dark or light color scheme (to check dark mode) without changing the browser's own setting. |
 | `click` | Clicks an element (by number, selector or visible text) or a point with real mouse events. |
-| `type` | Types text into an element or the focused element. |
+| `type` | Types text into an element or the focused element. A long text can come from a file in the uploads folder (see `upload_file`). |
 | `press_key` | Presses a key or combination, such as `Enter` or `Control+A` (`Meta+A` when the browser is on a Mac). |
 | `scroll` | Scrolls the page, or scrolls an element into view. |
 | `hover` | Moves the mouse over an element or a point. |
@@ -167,7 +167,7 @@ Claude gets these 25 tools:
 | `evaluate` | Runs JavaScript in the page and returns the result as JSON (a returned Promise is awaited). A long script can be saved once in cctether's scripts directory and then run by its file name. |
 | `upload_file` | Gives files to a file input on the page, or drops them on a drop zone. The files come from cctether's uploads folder on the computer that runs Claude Code (`~/.config/cctether/uploads`): Claude copies a file there first. Up to 20 MiB at a time. |
 | `console_messages` | Reads console messages and uncaught errors. |
-| `network_requests` | Lists network requests, or shows one in detail: the headers actually sent and received, the cookies sent (names, expiry, flags; never values) and the body. |
+| `network_requests` | Lists network requests, or shows one in detail: the headers actually sent and received, the cookies sent (names, expiry, flags; never values) and the body. Either half can be left out. |
 | `handle_dialog` | Accepts or dismisses an alert, confirm, prompt or "Leave site?" dialog. |
 | `list_extensions` | Lists installed browser extensions. |
 | `reload_extension` | Reloads an extension (useful when developing one). |
@@ -193,7 +193,7 @@ When you install it, Chrome warns that the extension can "Read and change all yo
 - After the handshake, every message is encrypted with AES-256-GCM. A proxy that can read HTTPS traffic still can't read or inject commands.
 - To another computer, the extension only connects over `wss://`. Plain `ws://` is only allowed to this computer.
 - Claude can only use tabs in the cctether tab group. You can pause at any time.
-- `upload_file` reads files only from cctether's own uploads folder, not from anywhere else on the computer, and gives them only to the site Claude names for that tab.
+- `upload_file`, and `type` when it types a file, read only from cctether's own uploads folder, not from anywhere else on the computer. `upload_file` gives the files only to the site Claude names for that tab. Files stay in the folder until you or Claude delete them, so don't leave anything secret there.
 - The service accepts only this extension, rate-limits failed attempts, and serves only the path `/cctether`.
 - No analytics, no telemetry. Nothing is sent anywhere except to your own service.
 - The connection code is a secret. If it leaks, run `cctether rotate` on the server, then pair again.
@@ -244,7 +244,7 @@ Your pairing is kept either way.
 
 - Iframes from other sites, and sandboxed ones, can't be read or searched; their console messages and network requests aren't available either. Same-origin iframes work like the page itself, except that capturing all of what scrolls inside one in a single screenshot isn't supported yet, and iframes rotated, scaled or zoomed with CSS can be read but not clicked by position.
 - Closed shadow DOM can't be read. Open shadow DOM can: `read_page` (text and the interactive list), `wait_for` text and finding by text see inside. CSS selectors, and the HTML from `read_page`, don't reach into it.
-- The text of a PDF can't be read, because Chrome doesn't let extensions into its PDF viewer. Screenshots of a PDF work.
+- The text of a PDF can't be read, in a tab of its own or inside a page, because Chrome doesn't let extensions into its PDF viewer. Screenshots of a PDF work.
 - If you sign in with a password that is known from a data leak, Chrome may show its own warning about it. Until that is closed, clicks on the page do nothing. cctether can't see or close it, so close it yourself.
 - `reload_extension` applies code changes, but not `manifest.json` changes. For those, click reload on `chrome://extensions` yourself.
 - Very long full-page screenshots are scaled down (to stay under the image size limit), so they come out narrow.

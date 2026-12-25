@@ -873,7 +873,7 @@ export async function type(ctx, args) {
   let a;
   // With a target, the focus must be somewhere cctether can see (SPEC §5.2): typing into a frame
   // it can't look into is only done blind, without a target, clear or submit.
-  const blindTarget = (desc) => new ToolError('no_element', `The focus went into a frame cctether can't see into (another site's, or sandboxed) when it focused ${desc}, so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
+  const blindTarget = (desc) => new ToolError('no_element', `The focus went into a frame cctether can't see into (another site's, sandboxed, or a PDF) when it focused ${desc}, so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
   if (hasTarget) {
     const f = await s.lib('focus', [target]);
     if (f.focused) {
@@ -904,7 +904,7 @@ export async function type(ctx, args) {
   const pin = { ref: a.ref, doc: a.doc };
   const { kind, monaco, desc } = await s.lib('pinnedKind', [{ pin, write, when: 'before typing' }]);
   if (kind === 'blind' && (args.clear || args.submit)) {
-    throw new ToolError('no_element', `The focus is in ${desc}, a frame cctether can't see into (another site's, or sandboxed), so it can't check what clear or submit would act on. Type without clear and submit (press_key can press Enter).`);
+    throw new ToolError('no_element', `The focus is in ${desc}, a frame cctether can't see into (another site's, sandboxed, or a PDF), so it can't check what clear or submit would act on. Type without clear and submit (press_key can press Enter).`);
   }
   if (args.clear && kind === 'other') {
     throw new ToolError('no_element', `${desc} is not a text field, so cctether can't tell what clear would delete there (in a table or a list perhaps everything). Nothing was cleared or typed. Focus the text field itself (a table cell often has to be double-clicked first), or type without clear.`);
@@ -947,7 +947,7 @@ async function typeInto(t, args) {
     cleared = ` (${c.cleared})`;
     emptied = c.emptied;
   }
-  const p = await putText({ ...t, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args).catch((e) => {
+  const p = await putText({ ...t, submit: args.submit, size: plural([...args.text].length, 'character'), to: `${desc}${cleared}` }, args).catch((e) => {
     throw emptied ? withLoss(e, (field) => `What ${field} held before is gone: it had been cleared by then.`, desc, ' Whether the new text went in is not known.') : e;
   });
   lines.push(...p.lines);
@@ -1075,14 +1075,14 @@ async function putText(t, args) {
 /** Is the page drawn at all? If not (on a busy computer, for one), that nothing changed in it says nothing. */
 const isDrawn = async ({ s, deadline }) => Date.now() < deadline && s.lib('drawn').catch((e) => { if (e.detached) throw e; return false; });
 
-async function insertText({ s, deadline, desc }, value, tooLate) {
+async function insertText({ s, deadline, desc, submit }, value, tooLate) {
   const from = Date.now();
   try {
     return await s.input(deadline, [['Input.insertText', { text: value }]], { late: tooLate, maxMs: 20000 });
   } catch (e) {
     if (e.noAnswer) {
       e.noAnswer = false; // said here, and better
-      e.message = `The page did not answer within ${Math.round((Date.now() - from) / 1000)} s while the text went into ${desc}. All of it may still arrive (many lines take long): wait a moment and read the field before you type anything again.`;
+      e.message = `The page did not answer within ${Math.round((Date.now() - from) / 1000)} s while the text went into ${desc}. All of it may still arrive (many lines take long): wait a moment and read the field before you type anything again.${submit ? ' Enter was not pressed.' : ''}`;
     }
     throw e;
   }

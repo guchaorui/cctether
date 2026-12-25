@@ -222,7 +222,9 @@ async function requestBody(s, e) {
   return [`Request body (${about}):`, cut ? `${b.text.slice(0, BODY_MAX)}…` : b.text];
 }
 
-async function networkDetail(tab, s, id, withBodies) {
+/** body: true (everything), false (no bodies) or 'only' (no headers and cookies). */
+async function networkDetail(tab, s, id, body) {
+  const withBodies = body !== false;
   const e = s.network.find((x) => x.id === id);
   if (!e) {
     throw new ToolError('not_found', `There is no request #${id} in tab ${tab.id}'s list. The list keeps the newest 500 requests and starts over when cctether re-attaches to the tab. Call network_requests to see the current numbers.`);
@@ -243,6 +245,10 @@ async function networkDetail(tab, s, id, withBodies) {
   const lines = [`#${e.id} ${e.method} ${e.url}`, info.join(' · ')];
   if (net.length) lines.push(net.join(' · '));
   if (e.redirectedTo) lines.push(`Redirected to: ${e.redirectedTo}`);
+  if (body === 'only') {
+    lines.push('', ...await requestBody(s, e), ...await responseBody(s, e));
+    return { content: [text(`${untrusted(lines.join('\n'))}\nHeaders and cookies were left out (body: "only"). Addresses and bodies can contain secrets.`)] };
+  }
   const reqHead = e.wireRequest || e.type === 'websocket' ? 'Request headers:' : `Request headers (provisional: as the page asked for them; Chrome adds cookies and other headers when sending, but ${provisionalWhy(e, 'sent')}):`;
   lines.push('', reqHead, ...headerLines(e.requestHeaders), ...cookieSection(e, Date.now()));
   if (withBodies) {
@@ -261,7 +267,7 @@ async function networkDetail(tab, s, id, withBodies) {
 const PRIVACY_NOTE = 'cctether never shows cookie values (in Cookie, Set-Cookie or the cookie lists), Authorization credentials, or the values of headers named like a token, key, session or signature; cookie details are as Chrome reported them for this request. URLs, bodies and other headers can still contain secrets.';
 
 export async function networkRequests({ tab, s }, args) {
-  if (args.id != null) return networkDetail(tab, s, args.id, args.body !== false);
+  if (args.id != null) return networkDetail(tab, s, args.id, args.body ?? true);
   const ignored = args.body != null ? ' (`body` was ignored: it only applies with id.)' : '';
   const limit = args.limit ?? 50;
   const pat = args.pattern?.toLowerCase();

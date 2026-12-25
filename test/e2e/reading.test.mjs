@@ -880,3 +880,248 @@ test('a page that hides its body shows no text, and read_page and wait_for go by
   await fails('wait_for', { tab, text: 'Not ready', timeout_ms: 300 }, 'timeout');
   await close(tab);
 });
+
+// ---- from_text, bodies only, names that are taken, PDFs in a page (0.12.0) ----------------------
+
+test('read_page from_text starts at the first place with it, in all three modes, and says where the others are', async () => {
+  const tab = await open(page(`<nav><a href="/x">Shared by all</a></nav><p>${'Before. '.repeat(400)}</p><h2>Results</h2><p id="n">共有<b>12</b>条</p>
+    <ul><li>First hit</li><li>Second   hit<br>of&nbsp;two</li></ul><p>results again</p><button>Next page</button><button>Results per page</button><footer>${'Footer. '.repeat(400)}</footer>`));
+  const read = (args) => ok('read_page', { tab, max_chars: 500, ...args });
+  // The page's part of the answer, without title and address.
+  const shown = (t) => content(t).replace(/^Title: .*\nURL: .*\n(?:Selector: .*\n)?(?:\d+ interactive .*\n)?(?:HTML of .*\n)?\n/, '');
+  let t = await read({ from_text: 'Results' });
+  assert.match(shown(t), /^Results\n\n共有12条\n\nFirst hit\nSecond hit\nof.two\n\nresults again/);
+  const first = Number(/Showing characters (\d+)–/.exec(t)[1]);
+  assert.match(t, /\nStarted at the place with "Results" \(the first of 2; the other one starts at offset (\d+)\)\. To go on, pass offset without from_text\.\nShowing characters /);
+  const second = Number(/starts at offset (\d+)/.exec(t)[1]);
+  assert.match(shown(await read({ offset: second })), /^Results per page/);
+  // The offset is that of the whole text: going on from it gives the same.
+  assert.equal(shown(await read({ offset: first })), shown(t));
+  // White space of any kind and amount; capitals and white space at all only if there is no other.
+  t = await read({ from_text: ' hit  of two ' });
+  assert.match(shown(t), /^hit\nof.two/);
+  assert.match(t, /\(the only one\)/);
+  t = await read({ from_text: '共有 12 条' });
+  assert.match(shown(t), /^共有12条/);
+  assert.match(t, /with "共有 12 条", found by ignoring capitals and spaces \(the only one\)/);
+  assert.match(shown(await read({ from_text: 'FIRST HIT' })), /^First hit/);
+  // Within an element; and what looks like a pattern is text.
+  assert.match(shown(await read({ from_text: 'hit', selector: 'ul' })), /^hit\nSecond hit/);
+  assert.match(await fails('read_page', { tab, from_text: 'Resul.s' }, 'not_found'), /^"Resul\.s" is not in the text of the page \(all \d+ characters were searched, also ignoring capitals and spaces\)\. Check the words with a screenshot/);
+  assert.match(await fails('read_page', { tab, from_text: 'Results', selector: '#n' }, 'not_found'), /is not in the text of "#n" \(all 5 characters/);
+  // The list begins with a whole line, HTML at the place itself.
+  t = await read({ from_text: 'page', mode: 'interactive' });
+  assert.match(shown(t), /^\[\d+\] button "Next page"/);
+  assert.match(t, /Started at the line with "page" \(the first of 2; the other one starts at offset \d+\)/);
+  assert.match(shown(await read({ from_text: '<p id="n">', mode: 'html' })), /^<p id="n">共有<b>12<\/b>条<\/p>/);
+  await inPage(tab, `document.body.insertAdjacentHTML('beforeend', '<iframe srcdoc="<p>framed</p>"></iframe><div id="sh"></div>'); document.querySelector('#sh').attachShadow({ mode: 'open' }).innerHTML = '<p>shaded</p>'; 1`);
+  assert.match(await fails('read_page', { tab, from_text: 'shaded', mode: 'html' }, 'not_found'), /is not in the HTML of the page \(all .*\)\. \(The documents of 1 frame in it are not part of its HTML: .*\) \(Neither is the shadow DOM of 1 element: /);
+  // One way to say where to start.
+  assert.match(await fails('read_page', { tab, from_text: 'Results', offset: 5 }, 'bad_args'), /not both/);
+  assert.match(await fails('read_page', { tab, from_text: ' \n ' }, 'bad_args'), /only white space/);
+  assert.match(await fails('read_page', { tab, from_text: 'x'.repeat(201) }, 'bad_args'), /at most 200/);
+  await close(tab);
+});
+
+test('read_page from_text: many places, none in what cctether itself says, and why there may be none', async () => {
+  let tab = await open(page('<p>word</p>'.repeat(9)));
+  assert.match(await ok('read_page', { tab, from_text: 'word' }), /the first of 9; the next ones start at offset \d+, \d+, \d+, \d+, \d+\)/);
+  await close(tab);
+  tab = await open(page('<img alt="" width="50" height="50">'));
+  // "(no visible text. If a screenshot shows some …)" is not the page's.
+  assert.match(await fails('read_page', { tab, from_text: 'visible' }, 'not_found'), /^"visible" is not in the text of the page \(no visible text\. If a screenshot shows some/);
+  await close(tab);
+  const other = base.replace('127.0.0.1', 'localhost');
+  tab = await open(page(`<p>here</p><iframe src="${other}${new URL(page('<p>inside</p>')).pathname}"></iframe>`));
+  assert.match(await fails('read_page', { tab, from_text: 'inside' }, 'not_found'), /One frame on the page can't be searched: another site's, or sandboxed/);
+  await close(tab);
+});
+
+test('network_requests body: "only" gives both bodies, and neither headers nor cookies', async () => {
+  routes.set('/answer', (req, res) => {
+    req.resume();
+    req.on('end', () => { res.setHeader('content-type', 'application/json'); res.setHeader('x-mark', 'HEADER_MARK'); res.setHeader('set-cookie', 'jar=COOKIE_MARK'); res.end('{"order":95}'); });
+  });
+  routes.set('/moved', (req, res) => { res.writeHead(302, { location: '/answer' }).end(); });
+  const tab = await open(page('<p>x</p>'));
+  await inPage(tab, `(async () => { await fetch('/answer?1', { method: 'POST', body: 'asked for this', headers: { 'x-sent': 'SENT_MARK' } }); await fetch('/moved'); return 1; })()`);
+  const list = await until('network_requests', { tab, type: 'fetch' }, (t) => (t.match(/^#.*\/answer.* ms\)$/gm) ?? []).length === 2);
+  const only = (re) => ok('network_requests', { tab, id: Number(/^#(\d+)/.exec(list.split('\n').find((l) => re.test(l)))[1]), body: 'only' });
+  let t = await only(/answer\?1/);
+  assert.match(content(t), /^#\d+ POST http:\S+\/answer\?1\nType: fetch · Status: 200 OK · MIME: application\/json · .*\n.*\n\nRequest body \(14 characters\):\nasked for this\nResponse body \(12 characters\):\n\{"order":95\}$/);
+  assert.doesNotMatch(t, /HEADER_MARK|SENT_MARK|COOKIE_MARK|jar|x-mark|user-agent|Cookies sent/i);
+  assert.match(t, /\nHeaders and cookies were left out \(body: "only"\)\. Addresses and bodies can contain secrets\.$/);
+  t = await only(/\/moved/);
+  assert.match(content(t), /\nRedirected to: http:\S+\/answer\n\nResponse body: none \(redirect to /);
+  assert.match(await ok('network_requests', { tab, body: 'only' }), /`body` was ignored/);
+  assert.match(await fails('network_requests', { tab, id: 1, body: 'none' }, 'bad_args'), /`body` must be one of: true, false, "only"/);
+  await close(tab);
+});
+
+test('evaluate: a name that was there before says so and how to go on; one declared twice in the script does not', async () => {
+  routes.set('/twice.js', (req, res) => { res.setHeader('content-type', 'text/javascript'); res.end('let a; let a;'); });
+  const tab = await open(page('<script>const theirs = 1; var old = 1; window.ran = 0;</script>'));
+  const run = (expression, world) => ok('evaluate', { tab, expression, ...(world && { world }) });
+  const HINT = /^Nothing was run\.\n[\s\S]*Identifier '\w+' has already been declared[\s\S]*\nThat name was there before: .* Put the whole script in a block, \{ … \}/;
+  await run('const mine = 1; mine');
+  await run('const mine = 2; mine'); // the same way again is fine
+  for (const script of ['window.ran++;\n\nlet mine = 3', 'window.ran++; var mine = 3', 'function mine() {}', 'let theirs = 2', 'const old = 2', 'await 1; class theirs {}']) {
+    assert.match(await fails('evaluate', { tab, expression: script }, 'js_error'), HINT, script);
+  }
+  assert.equal(content(await run('window.ran')), '0', 'none of it ran');
+  await run('const mine = 1', 'isolated');
+  assert.match(await fails('evaluate', { tab, expression: 'let mine = 1', world: 'isolated' }, 'js_error'), HINT);
+  // What the hint says works.
+  assert.equal(content(await run('{ let mine = 4; const theirs = await 5; mine + theirs }')), '9');
+  assert.equal(content(await run('(async () => { var mine = await 6; function theirs() { return mine; } return theirs(); })()')), '6');
+  assert.equal(content(await run('mine + theirs')), '3', 'the ones from before are as they were');
+  for (const script of ['window.ran++; const twice = 1; let twice = 2;', 'let a1 = 1, a1 = 2', 'window.ran++; eval("let b1; let b1")', 'throw new SyntaxError("Identifier \'x\' has already been declared")', '(() => { let c1; let c1; })()',
+    'window.ran++; await Promise.reject(new SyntaxError("Identifier \'x\' has already been declared"))', 'window.ran++; Promise.reject(new SyntaxError("Identifier \'x\' has already been declared"))', 'window.ran++; (0, eval)("var mine = 1")',
+    'window.ran++; await import("/twice.js")', 'window.ran++; await new Promise((_, no) => { window.addEventListener("error", (e) => no(e.error), { once: true }); setTimeout("let theirs = 5"); })']) {
+    assert.match(await fails('evaluate', { tab, expression: script }, 'js_error'), /^The expression threw an error\.\n[\s\S]*<\/untrusted-page-content>$/, script);
+  }
+  await close(tab);
+});
+
+test('a PDF in a page is said to be one, in a frame, an <embed> or an <object>, of this site or another', async () => {
+  const pdf = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 3000]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
+  const send = (req, res) => { res.setHeader('content-type', 'application/pdf'); res.end(pdf); };
+  for (const p of ['/doc.pdf', '/download']) routes.set(p, send);
+  const other = base.replace('127.0.0.1', 'localhost');
+  const SIZE = 'width="300" height="200"';
+  const SEE = 'Take a screenshot to see it; to see more of it, scroll with a point \\(x, y\\) on it\\.';
+  const SURE = `it shows a PDF, whose text cctether can't read, also not in a tab of its own\\. ${SEE} ──`;
+  const GUESS = `it seems to be a PDF, whose text cctether can't read\\. ${SEE} If that shows an ordinary page after all, open_tab can open its address\\. ──`;
+  const cases = [
+    [`<iframe title="Bill" src="/download?id=1" ${SIZE}></iframe>`, `── frame "Bill" → /download\\?… \\(300×200\\): ${SURE}`],
+    [`<iframe src="${other}/doc.pdf?key=SECRET" ${SIZE}></iframe>`, `── a frame → http://localhost:\\d+/doc\\.pdf\\?… \\(300×200\\): ${GUESS}`],
+    [`<embed src="/doc.pdf" ${SIZE}>`, `── <embed> → /doc\\.pdf \\(300×200\\): ${GUESS}`],
+    [`<embed src="${other}/download?key=SECRET" type="application/pdf" ${SIZE}>`, `── <embed> → http://localhost:\\d+/download\\?… \\(300×200\\): ${GUESS}`],
+    [`<object data="/download" ${SIZE}><b>instead</b></object>`, `── <object> → /download \\(300×200\\): ${SURE}`],
+    [`<object data="${other}/doc.pdf" ${SIZE}>instead</object>`, `── <object> → http://localhost:\\d+/doc\\.pdf \\(300×200\\): ${GUESS}`],
+  ];
+  const tabs = await Promise.all(cases.map(([html]) => open(page(`<p>words</p>${html}`))));
+  await Promise.all(cases.map(async ([, line], i) => {
+    const tab = tabs[i];
+    const t = await until('read_page', { tab }, (x) => /PDF/.test(x));
+    const sure = line.includes('it shows');
+    assert.match(content(t), new RegExp(`\\nThere ${sure ? 'is' : 'seems to be'} a PDF in the page, whose text can't be read\\.\\n\\nwords\\n\\n${line}$`));
+    assert.doesNotMatch(t, /SECRET|instead/);
+    const left = new RegExp(`\\(${sure ? 'A PDF' : 'What seems to be a PDF'} on the page can't be searched`);
+    // The same for the element itself, and what is looked for in it is not "not there".
+    const tag = /^<(\w+)/.exec(cases[i][0])[1];
+    assert.match(content(await ok('read_page', { tab, selector: tag })), new RegExp(`${line}$`));
+    assert.match(await ok('find', { tab, text: 'nowhere' }), new RegExp(`${left.source}: take a screenshot to see it\\.\\)$`));
+    assert.match(await fails('wait_for', { tab, text: 'nowhere', timeout_ms: 300 }, 'timeout'), left);
+    assert.match(await fails('read_page', { tab, from_text: 'nowhere' }, 'not_found'), left);
+    const named = await ok('find', { tab, selector: tag });
+    assert.match(named, /(shows|seems to be) a PDF \(can't be searched\)/);
+    assert.doesNotMatch(named, /SECRET/);
+    for (const mode of ['html', 'interactive']) assert.match(await fails('read_page', { tab, mode, from_text: 'nowhere' }, 'not_found'), left, mode);
+    // Where the text would go can't be checked: said, instead of typing blindly.
+    assert.match(await fails('type', { tab, selector: tag, text: 'x' }, 'no_element'), /is a frame cctether can't see into \(another site's, sandboxed, or a PDF\)/);
+    const list = await ok('read_page', { tab, mode: 'interactive' });
+    assert.match(list, /There (is|seems to be) a PDF in the page, whose text can't be read: take a screenshot\./);
+    if (tag === 'iframe') assert.match(list, /\[\d+\] iframe .*\((a|seems to be a) PDF: cctether can't read its text, take a screenshot\)/);
+    // The wheel turns the PDF, not the page: whether it did can't be told.
+    const box = JSON.parse(content(await inPage(tab, `(() => { const r = document.querySelector('${tag}').getBoundingClientRect(); return [r.x + 100, r.y + 100]; })()`)));
+    assert.match(await ok('scroll', { tab, x: box[0], y: box[1], direction: 'down', amount: 50 }), /^cctether saw nothing scroll, but at .* it may have reacted\. Take a screenshot to see\./);
+  }));
+  await Promise.all(tabs.map(close));
+});
+
+test('what only looks like a PDF: a page at such an address, an <object> that shows what is inside it, a frame that went on', async () => {
+  routes.set('/page.pdf', (req, res) => { res.setHeader('content-type', 'text/html'); res.end('<p>a page after all</p><button>Press</button>'); });
+  const missing = '<object data="/missing.pdf" type="application/pdf" width="300" height="100">';
+  const tab = await open(page(`<iframe src="/page.pdf"></iframe>${missing}plain words instead</object>${missing}<p>a paragraph instead</p></object><embed src="/doc.pdf" type="application/pdf" hidden>`));
+  const t = content(await until('read_page', { tab }, (x) => /plain words/.test(x)));
+  assert.match(t, /plain words instead[\s\S]*a paragraph instead[\s\S]*── a frame → \/page\.pdf \(\d+×\d+\) ──\na page after all/);
+  assert.doesNotMatch(t, /a PDF/);
+  assert.match(await ok('click', { tab, text: 'Press' }), /^Clicked button "Press" in a frame/);
+  await close(tab);
+});
+
+test('PDFs in <embed> don\'t use up the frames that are read, and a tab that is a PDF says only that', async () => {
+  const pdf = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
+  routes.set('/small.pdf', (req, res) => { res.setHeader('content-type', 'application/pdf'); res.end(pdf); });
+  let tab = await open(page(`${'<embed src="/small.pdf" type="application/pdf" width="40" height="30">'.repeat(22)}<iframe srcdoc="<p>the last one</p><button>Deep</button>"></iframe>`));
+  const t = await ok('read_page', { tab });
+  assert.match(t, /The text of 1 frame \(iframes\) follows .* There seem to be 22 PDFs in the page, whose text can't be read\.\n/);
+  assert.match(content(t), /\nthe last one\n+Deep$/);
+  assert.match(await ok('click', { tab, text: 'Deep' }), /^Clicked button "Deep" in a frame/);
+  await close(tab);
+  // A page can't pass for a PDF by saying what cctether says of one.
+  tab = await open(page("(It is a PDF, whose text cctether can't read: take a screenshot to see it, and scroll to see more.)"));
+  assert.match(await fails('read_page', { tab, from_text: 'nowhere' }, 'not_found'), /^"nowhere" is not in the text of the page/);
+  await close(tab);
+  tab = await open(`${base}/small.pdf`);
+  for (const args of [{}, { mode: 'interactive' }, { mode: 'html' }, { from_text: 'cctether' }]) {
+    const all = await ok('read_page', { tab, ...args });
+    assert.match(content(all), /\n\n\(It is a PDF, whose text cctether can't read: take a screenshot to see it, and scroll to see more\.\)$/);
+    assert.doesNotMatch(all, /in the page|Started at/);
+  }
+  await close(tab);
+});
+
+test('read_page from_text: what the page says comes before what cctether adds; the parts left out are named', async () => {
+  let tab = await open(page(`<h2>Frame settings</h2><p>300 items</p>${Array.from({ length: 13 }, (_, i) => `<button>${i + 1}</button>`).join('')}<button>Delete "old report"</button><a href="/t">Terms &amp; Conditions</a>
+    <iframe title="Bill" srcdoc="<p>inner words</p>" width="300" height="200"></iframe><p data-x="${'long '.repeat(80)}needle">last</p><script type="application/json">{"orderId":"A-991"}</script>`));
+  const from = (from_text, args = {}) => ok('read_page', { tab, from_text, max_chars: 500, ...args });
+  const begins = (t) => content(t).split('\n\n').slice(1).join('\n\n').split('\n')[0];
+  assert.equal(begins(await from('frame')), 'Frame settings');
+  assert.equal(begins(await from('300')), '300 items');
+  assert.match(begins(await from('12', { mode: 'interactive' })), /^\[\d+\] button "12"/);
+  // Nowhere in the page itself: the line that names the frame, from its beginning.
+  let t = await from('"Bill"');
+  assert.match(begins(t), /^── frame "Bill" → inline content \(srcdoc\) \(300×200\) ──$/);
+  assert.match(t, /Started at the line with ".*Bill/);
+  assert.match(begins(await from('[2] button', { mode: 'interactive' })), /^\[2\] button/);
+  // As the page shows it, not as the list and the HTML write it.
+  assert.match(begins(await from('Delete "old report"', { mode: 'interactive' })), /^\[\d+\] button "Delete \\"old report\\""/);
+  assert.match(begins(await from('Terms & Conditions', { mode: 'html' })), /^Terms &amp; Conditions<\/a>/);
+  for (const w of ['A-991', 'needle']) assert.match(await fails('read_page', { tab, mode: 'html', from_text: w }, 'not_found'), /\(Left out, so not searched: 1 inline <script> bodies, 1 long attribute values\. Use evaluate to look in them\.\)/);
+  // What cctether puts in their place isn't the page's; its other words in the list only count if there is nothing else.
+  for (const w of ['chars removed', '(406 chars)']) assert.match(await fails('read_page', { tab, mode: 'html', from_text: w }, 'not_found'), /is not in the HTML/);
+  assert.match(await ok('read_page', { tab, mode: 'html' }), /\/\* \d+ chars removed \*\/[\s\S]*$/);
+  await inPage(tab, `document.body.insertAdjacentHTML('beforeend', '<input type="password" aria-label="Pin" value="1234"><iframe sandbox srcdoc="x" width="90" height="60"></iframe><p>chars removed</p><button>button up</button>'); 1`);
+  assert.match(begins(await from('chars removed', { mode: 'html' })), /^chars removed<\/p>/);
+  for (const w of ['see inside', 'characters, hidden', 'back in the page', '(srcdoc)']) assert.match(await fails('read_page', { tab, mode: 'interactive', from_text: w }, 'not_found'), /is not in the list/, w);
+  assert.match(begins(await from('button', { mode: 'interactive' })), /^\[\d+\] button "button up"/);
+  assert.match(begins(await from('button "12"', { mode: 'interactive' })), /^\[\d+\] button "12"/);
+  // A page library from before an update of the extension (the page is still the same one) doesn't say what is whose.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); const lib = s.lib; s.lib = async function (...a) { const r = await lib.apply(this, a); if (a[0] === 'readText') { delete r.own; delete r.heads; } return r; }; })()`);
+  assert.match(await fails('read_page', { tab, from_text: 'nowhere' }, 'not_found'), /^"nowhere" is not in the text of the page/);
+  await close(tab);
+  tab = await open(page(Array.from({ length: 23 }, (_, i) => `<iframe srcdoc="<button>Go ${i}</button>" width="80" height="40"></iframe>`).join('')));
+  for (const mode of ['text', 'interactive']) assert.match(await fails('read_page', { tab, mode, from_text: 'Go 22' }, 'not_found'), /\(Only the first 20 frames were searched\.\)/, mode);
+  assert.match(await fails('read_page', { tab, mode: 'html', from_text: 'nowhere' }, 'not_found'), /\(There are more than 20 frames; only the first 20 were looked at\.\)/);
+  await close(tab);
+});
+
+test('a PDF that has not loaded in its frame yet, and one from a data: address, are not an empty frame', async () => {
+  const pdf = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
+  let send = null;
+  routes.set('/slow.pdf', (req, res) => { send = () => { res.setHeader('content-type', 'application/pdf'); res.end(pdf); }; });
+  let tab = await open(page('<p>words</p><iframe id="f" width="300" height="200"></iframe><iframe src="about:blank" width="50" height="50"></iframe>'));
+  await inPage(tab, `document.querySelector('#f').src = '/slow.pdf'; 1`);
+  let t = await until('read_page', { tab }, (x) => /slow\.pdf/.test(x));
+  assert.match(content(t), /── a frame → \/slow\.pdf \(300×200\): nothing has loaded in it yet; it seems to be a PDF, whose text cctether can't read\. Scroll to it \(it may load only then\), and take a screenshot to see it\. ──\n\n── a frame → [^\n]* ──\n\(no visible text\)$/);
+  assert.match(await fails('read_page', { tab, from_text: 'total' }, 'not_found'), /\(What seems to be a PDF on the page can't be searched/);
+  assert.match(await ok('read_page', { tab, mode: 'interactive' }), /iframe [^\n]*\(seems to be a PDF that hasn't loaded yet\)/);
+  for (let i = 0; !send && i < 200; i++) await sleep(25);
+  send();
+  // (Chrome ends the debugger session as the PDF loads, so a call at that moment may fail.)
+  for (let i = 0; i < 50 && !/it shows a PDF/.test(t); i++) {
+    await sleep(100);
+    const r = await call('read_page', { tab });
+    if (r.ok) t = r.r.content[0].text;
+  }
+  assert.match(content(t), /── a frame → \/slow\.pdf \(300×200\): it shows a PDF, /);
+  await close(tab);
+  const data = `data:application/pdf;base64,${Buffer.from(pdf).toString('base64')}`;
+  tab = await open(page(`<iframe src="${data}" width="300" height="200"></iframe><embed src="${data}" width="300" height="200">`));
+  t = await ok('read_page', { tab });
+  assert.match(t, /There seem to be 2 PDFs in the page/);
+  assert.equal(content(t).match(/→ a data: address \(300×200\): it seems to be a PDF, whose text cctether can't read\. Take a screenshot to see it; to see more of it, scroll with a point \(x, y\) on it\. ──/g).length, 2);
+  await close(tab);
+});

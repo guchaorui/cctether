@@ -4,7 +4,7 @@
 import { TOOLS, mcpToolList, toolTimeoutMs } from './tools.js';
 import { validate } from './schema.js';
 import { expandEvalFile } from './evalfile.js';
-import { readUploads, UploadError } from './uploads.js';
+import { readUploads, expandTypeFile, UploadError } from './uploads.js';
 import { hideAndLimit } from './logins.js';
 import { looksOnly, retryAdvice, TRY_AGAIN } from './retry.js';
 
@@ -50,7 +50,7 @@ export const isSessionId = (v) => typeof v === 'string' && /^[A-Za-z0-9-]{8,64}$
  * @param {(msg: string) => void} [opts.log]
  * @param {string} [opts.unavailable]  if set, every tool call fails with this message (used by the shim's fallback)
  * @param {string} [opts.scriptsDir]  where evaluate's `file` is read from (SPEC §5.2); none: no `file`
- * @param {string} [opts.uploadsDir]  where upload_file reads files from (SPEC §5.2); none: no uploads
+ * @param {string} [opts.uploadsDir]  where upload_file, and type's `file`, are read from (SPEC §5.2); none: neither
  * @param {{ busy: boolean }} [opts.uploads]  shared by all sessions of a service: one upload at a time
  * @param {string} [opts.sessionId]  goes to the extension with every call; never logged
  * @param {Map<string, number>} [opts.lastCalls]  shared by all sessions of a service: when each last called the browser
@@ -144,9 +144,9 @@ export function createMcpSession({
   /**
    * upload_file (SPEC §5.2): the service reads the files and sends their contents, in fragments,
    * to the connection it checked; one upload at a time for the whole service. A cancellation
-   * from the client stops it if the files haven't reached the page yet.
+   * from the client stops it if the files haven't reached the page yet. before, sent: see sendCall.
    */
-  async function uploadFile(tool, args, requestId) {
+  async function uploadFile(tool, args, requestId, { before, sent }) {
     const conn = browser?.browser ?? null;
     if (!conn) return { result: notConnected() };
     // Checked before any file is read.
@@ -171,12 +171,15 @@ export function createMcpSession({
         log(`upload_file: reading the files failed: ${e.code ?? e.message}`);
         return { result: errorResult(`Nothing was uploaded: the files couldn't be read (${e.code || 'error'}).`) };
       }
+      if (before) await before;
       if (cancel.signal.aborted) return { result: errorResult('Cancelled. Nothing was uploaded.') };
-      const sent = { ...args, files: files.map((f) => ({ name: f.name, type: f.type, data: f.bytes.toString('base64') })) };
+      const withData = { ...args, files: files.map((f) => ({ name: f.name, type: f.type, data: f.bytes.toString('base64') })) };
       files = null;
       let r;
       try {
-        r = await toBrowser('upload_file', sent, { connection: conn, fragments: true, signal: cancel.signal });
+        const answer = toBrowser('upload_file', withData, { connection: conn, fragments: true, signal: cancel.signal });
+        sent();
+        r = await answer;
       } catch (e) {
         if (e.code === 'cancelled') return { result: errorResult(`Cancelled. Nothing was uploaded: ${e.message}`) };
         if (e.code === 'no_browser') return { result: notConnected() };
@@ -196,6 +199,21 @@ export function createMcpSession({
     }
   }
 
+  /** The turn of the last call that is still reading its files: later calls stay behind it. */
+  let turn = null;
+  function takeTurn() {
+    const before = turn;
+    let done;
+    const mine = new Promise((r) => { done = r; });
+    turn = mine;
+    const release = () => {
+      if (turn === mine) turn = null;
+      done();
+    };
+    // A call that is refused at once must not let the next ones past those before it.
+    return () => { if (before) before.then(release); else release(); };
+  }
+
   async function callTool(params, requestId) {
     // Before anything else: the service that is gone may have been newer, with other tools and arguments.
     if (unavailable) return { result: errorResult(unavailable) };
@@ -205,12 +223,29 @@ export function createMcpSession({
     let args = params.arguments ?? {};
     const invalid = validate(tool.inputSchema, args);
     if (invalid) return { result: errorResult(`Invalid arguments: ${invalid}.`) };
-    if (name === 'upload_file') return uploadFile(tool, args, requestId);
+    // The service reads `file` and sends the script as `expression`, the text as `text` (SPEC §5.2);
+    // for upload_file it reads the files. That takes a moment. The calls sent after it wait for it:
+    // one that chose another current tab meanwhile would have the text typed there. (All others go
+    // out at once, in the order they came.)
+    const takes = { evaluate: 'expression', type: 'text', upload_file: 'files' }[name];
+    const reads = !!takes && (name === 'upload_file' || 'file' in args || !(takes in args));
+    const before = turn;
+    const sent = reads ? takeTurn() : () => {};
+    try {
+      if (name === 'upload_file') return await uploadFile(tool, args, requestId, { before, sent });
+      return await sendCall(tool, name, args, { reads, before, sent });
+    } finally {
+      sent();
+    }
+  }
+
+  /** callTool's second half. before: what to wait for first; sent(): this call is out, the next ones may follow. */
+  async function sendCall(tool, name, args, { reads, before, sent }) {
     let pinned; // for `file`: the browser connection when the call came, the only one it may go to
-    if (name === 'evaluate') {
-      // The service reads `file` and sends the script as `expression` (SPEC §5.2).
-      if ('file' in args) pinned = browser?.browser ?? null;
-      const ex = await expandEvalFile(args, scriptsDir);
+    if ('file' in args && reads) pinned = browser?.browser ?? null;
+    if (before) await before;
+    if (reads) {
+      const ex = await (name === 'type' ? expandTypeFile(args, uploadsDir) : expandEvalFile(args, scriptsDir));
       if (ex.error) return { result: errorResult(ex.error) };
       args = ex.args;
       const bad = validate(tool.inputSchema, args);
@@ -226,7 +261,9 @@ export function createMcpSession({
     const unclear = unclearTab(tool, args);
     if (unclear) return { result: errorResult(unclear) };
     try {
-      const r = await toBrowser(name, args, pinned !== undefined ? { connection: pinned } : undefined);
+      const answer = toBrowser(name, args, pinned !== undefined ? { connection: pinned } : undefined);
+      sent();
+      const r = await answer;
       if (!r.ok && isUnknownToolAnswer(r.error)) return { result: errorResult(outdatedExtension(name)) };
       if (!r.ok && r.error?.code === 'bad_args') return { result: errorResult(withVersionNote(r.error.message)) };
       if (!r.ok) return { result: errorResult(withRetryAdvice(r.error, name, args)) };
@@ -236,7 +273,7 @@ export function createMcpSession({
       const advice = nothingRan(e) ? TRY_AGAIN : retryAdvice(name, args);
       if (e.code === 'timeout') return { result: errorResult(`${e.message}${nothingRan(e) ? '' : ' The page may be busy or frozen.'} ${advice}`) };
       if (e.code === 'disconnected') return { result: errorResult(`${e.message} It may reconnect in a few seconds. ${advice}`) };
-      if (e.code === 'too_large') return { result: errorResult(`${e.message} Nothing was sent; the connection is fine. Send less (e.g. a shorter script).`) };
+      if (e.code === 'too_large') return { result: errorResult(`${e.message} Nothing was sent; the connection is fine. Send less (e.g. a shorter script or text).`) };
       log(`tool ${name} failed: ${e.message}`);
       return { result: errorResult(`cctether error: ${e.message}`) };
     }

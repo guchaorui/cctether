@@ -138,6 +138,125 @@ export function imageSize(base64) {
   return null;
 }
 
+const isSpace = (c) => (c < 128 ? c === 32 || (c >= 9 && c <= 13)
+  : c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff);
+const isUnseen = (c) => c === 0xad || (c >= 0x200b && c <= 0x200d) || c === 0x2060; // soft hyphen, zero-width characters
+const ENTITY = /&(?:amp|lt|gt|quot|nbsp);/y;
+const ENTITIES = { '&amp;': 38, '&lt;': 60, '&gt;': 62, '&quot;': 34, '&nbsp;': 0xa0 };
+
+/**
+ * `text` made comparable: { s, at } (at[i]: where s[i] comes from). Any run of white space is one
+ * space. loose: no white space or unseen characters at all, small letters, accents stored apart.
+ * written: undo how read_page's list ('interactive': \" and \\) or HTML ('html': &amp; …) writes
+ * characters. (No regular expression made from what is looked for: with all this in it, some texts
+ * would take forever.)
+ */
+function comparable(text, { loose, written }) {
+  let units = new Uint16Array(text.length + 16);
+  let at = new Int32Array(text.length + 16);
+  let n = 0;
+  const put = (c, i) => {
+    if (n === units.length) {
+      const [u, a] = [units, at];
+      (units = new Uint16Array(n * 2)).set(u);
+      (at = new Int32Array(n * 2)).set(a);
+    }
+    units[n] = c;
+    at[n++] = i;
+  };
+  const folded = new Map();
+  let space = false;
+  for (let i = 0, len; i < text.length; i += len) {
+    let c = text.charCodeAt(i);
+    len = 1;
+    if (written === 'html' && c === 38) {
+      ENTITY.lastIndex = i;
+      const e = ENTITY.exec(text)?.[0];
+      if (e) [c, len] = [ENTITIES[e], e.length];
+    } else if (written === 'interactive' && c === 92) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 34 || next === 92) [c, len] = [next, 2];
+    }
+    if (isSpace(c)) {
+      if (!loose && !space) put(32, i);
+      space = true;
+      continue;
+    }
+    space = false;
+    if (!loose || (c >= 0x3400 && c <= 0x9fff)) put(c, i);
+    else if (c < 128) put(c >= 65 && c <= 90 ? c + 32 : c, i);
+    else if (!isUnseen(c)) {
+      const ch = String.fromCodePoint(text.codePointAt(i));
+      len = ch.length;
+      let f = folded.get(ch);
+      if (f === undefined) folded.set(ch, f = ch.toLowerCase().normalize('NFD'));
+      for (let k = 0; k < f.length; k++) put(f.charCodeAt(k), i);
+    }
+  }
+  return { s: new TextDecoder('utf-16le', { ignoreBOM: true }).decode(units.subarray(0, n)), at };
+}
+
+/**
+ * Where `wanted` begins in `text`: { at: [offsets], loose }. As written first, but any white space is
+ * like any other. If it is nowhere, again without regard to capitals and white space (on a screenshot,
+ * "共有 12 条" and "共有12条" look the same) and to how accents are stored: loose.
+ * skip: [from, to) of what doesn't count, none overlapping another. mode: read_page's.
+ */
+export function placesOf(text, wanted, skip = [], mode = 'text') {
+  const not = [...skip].sort((a, b) => a[0] - b[0]);
+  if (!wanted.isWellFormed()) return { at: [], loose: true }; // (half a character)
+  for (const loose of [false, true]) {
+    const needle = comparable(wanted.trim(), { loose }).s;
+    if (!needle) continue;
+    // As the page shows it; then as the list or the HTML writes it (copied from there).
+    for (const written of mode === 'text' ? [null] : [mode, null]) {
+      const { s, at } = comparable(text, { loose, written });
+      const found = [];
+      let k = 0;
+      for (let i = s.indexOf(needle), next; i !== -1; i = s.indexOf(needle, next)) {
+        const [from, to] = [at[i], at[i + needle.length - 1] + 1];
+        next = i + 1; // (one that doesn't count may overlap one that does)
+        while (k < not.length && not[k][1] <= from) k++;
+        if (k < not.length && not[k][0] < to) continue;
+        // With accents apart, "e" is also the beginning of "é".
+        if (loose && /^\p{M}/u.test(s.slice(i + needle.length, i + needle.length + 2))) continue;
+        found.push(from);
+        next = i + needle.length;
+      }
+      if (found.length) return { at: found, loose };
+    }
+  }
+  return { at: [], loose: true };
+}
+
+// Where a web address can have a login, as the service finds it (LOGIN_RE in server/src/logins.js, explained there).
+const LOGIN_PART = /((?<![a-z0-9+.-])(?:https?|wss?|ftp):|:[\\/]+|(?:^|(?<=[\s"'(<=,[]))[\\/]{2,})(?=((?:[!$-.0-9;=@-[\]-~]|:(?![\\/]))+))\2/gi;
+/** Can this character be in an address up to the end of its login (slashes and all)? */
+const beforeHost = (c) => c > 32 && c < 127 && c !== 34 && c !== 35 && c !== 60 && c !== 62 && c !== 63; // not " # < > ?
+
+/**
+ * If offset i is inside the user name and password of a web address (or right before them): where
+ * that address starts, else i. The service hides them, but only if it sees the start of the address.
+ */
+export function beforeLogin(text, i) {
+  let from = i;
+  while (from > 0 && beforeHost(text.charCodeAt(from - 1))) from--;
+  let to = i;
+  while (to < text.length && beforeHost(text.charCodeAt(to))) to++;
+  const base = Math.max(0, from - 1); // (what stands before it counts, too)
+  for (const m of text.slice(base, to).matchAll(LOGIN_PART)) {
+    const start = base + m.index;
+    if (start >= i) break;
+    const end = start + m[0].length;
+    const login = text[end] === '…' ? m[2].length : m[2].lastIndexOf('@'); // (how much of it)
+    if (login <= 0 || i >= end - m[2].length + login) continue;
+    let scheme = start;
+    while (scheme > from && /[a-z0-9+.-]/i.test(text[scheme - 1])) scheme--;
+    return scheme;
+  }
+  return i;
+}
+
 /** Split long text for paging: returns the slice plus a continuation note (or ''). */
 export function page(text, offset = 0, maxChars = 20000) {
   const total = text.length;

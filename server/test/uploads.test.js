@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, linkSync, rmSync, r
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { readUploads, ensureUploadsDir, uploadsDir, UploadError, UPLOAD_MAX_BYTES, mimeType, badName, parseUidMap, idView, ownerKind, uploadsDirStatus } from '../src/uploads.js';
+import { readUploads, ensureUploadsDir, uploadsDir, UploadError, UPLOAD_MAX_BYTES, mimeType, badName, parseUidMap, idView, ownerKind, uploadsDirStatus, readUploadText, expandTypeFile, TEXT_MAX_CHARS } from '../src/uploads.js';
 
 // A private config directory with its uploads directory, a secret next to it, and a directory elsewhere.
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'cct-up-')));
@@ -340,4 +340,54 @@ test('uploads: uploadsDirStatus says why, with the directory, for setup and chec
   const o = await uploadsDirStatus(up, { view: { partial: true, rootMapped: false, overflow: null } });
   assert.equal(o.code, 'above_owner');
   assert.equal(o.path, '/');
+});
+
+test('uploads: text for type — as it is in the file, without one line break at its end', async () => {
+  const of = async (data, name = 'text.txt') => { put(join(dir, name), data); return readUploadText(name, dir); };
+  assert.equal(await of('one\n  two\n'), 'one\n  two');
+  assert.equal(await of('ls -l\r\n'), 'ls -l');
+  assert.equal(await of('a\r'), 'a');
+  assert.equal(await of('two at the end\n\n'), 'two at the end\n');
+  assert.equal(await of('none, and spaces  '), 'none, and spaces  ');
+  assert.equal(await of('\ufeff你好 😀\r\nb', '说明.md'), '你好 😀\r\nb');
+  // The longest there may be, also in characters of 3 bytes, with all that is left out.
+  assert.equal(await of(`\ufeff${'中'.repeat(TEXT_MAX_CHARS)}\r\n`), '中'.repeat(TEXT_MAX_CHARS));
+  assert.equal(await of(`${'a'.repeat(TEXT_MAX_CHARS)}\n`), 'a'.repeat(TEXT_MAX_CHARS));
+  const no = async (data, re) => assert.rejects(of(data, 'no.txt'), (e) => {
+    assert.ok(e instanceof UploadError, e.stack);
+    assert.match(e.message, re);
+    return true;
+  });
+  await no('a'.repeat(TEXT_MAX_CHARS + 1), /^"no\.txt" is too long: `file` takes at most 100000 characters/);
+  await no('中'.repeat(TEXT_MAX_CHARS + 1), /too long/);
+  await no('', /is empty/);
+  await no('\n', /is empty/);
+  await no(Buffer.from([0x61, 0xff, 0xfe]), /is not UTF-8 text/);
+  await no('SECRET\0x', /^"no\.txt" is not a text file \(it has NUL characters in it\)\.$/);
+  // The rules are upload_file's own.
+  symlinkSync(join(config, 'config.json'), join(dir, 'text-link.json'));
+  linkSync(join(outside, 'x.pdf'), join(dir, 'text-hard.pdf'));
+  for (const [name, re] of [['../config/config.json', /is a path/], ['.hidden', /starts with "\."/], ['text-link.json', /is a link/], ['text-hard.pdf', /other hard links/], ['absent.txt', /There is no file "absent\.txt"/]]) {
+    const { error } = await expandTypeFile({ file: name }, dir);
+    assert.match(error, /^Nothing was typed: /);
+    assert.match(error, re);
+    assert.doesNotMatch(error, /secret|outside|upload_file/);
+  }
+  chmodSync(dir, 0o755);
+  try {
+    assert.match((await expandTypeFile({ file: 'text.txt' }, dir)).error, /not a private directory of this user/);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+});
+
+test('uploads: type takes text or file, and only text goes to the extension', async () => {
+  put(join(dir, 'reply.txt'), 'Dear all,\nyes.\n');
+  assert.deepEqual(await expandTypeFile({ file: 'reply.txt', selector: '#a', submit: true }, dir), { args: { selector: '#a', submit: true, text: 'Dear all,\nyes.' } });
+  const plain = { text: '', clear: true };
+  assert.deepEqual(await expandTypeFile(plain, dir), { args: plain });
+  assert.match((await expandTypeFile({ text: 'a', file: 'reply.txt' }, dir)).error, /not both/);
+  assert.equal((await expandTypeFile({ clear: true }, dir)).error, 'Pass `text` (what to type) or `file`.');
+  assert.equal((await expandTypeFile({}, null)).error, 'Pass `text` (what to type).');
+  assert.match((await expandTypeFile({ file: 'reply.txt' }, null)).error, /not available here/);
 });

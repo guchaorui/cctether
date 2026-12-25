@@ -163,12 +163,47 @@ export function cctetherPageLib() {
 
   const isFrameEl = (el) => !!el && el.nodeType === 1 && (el.localName === 'iframe' || el.localName === 'frame');
 
-  /** The document shown in a frame element, if cctether can reach it; else null. */
+  /** Is this document a PDF? All there is to see of it is drawn by Chrome's viewer. */
+  const pdfDoc = (d) => d?.contentType === 'application/pdf';
+
+  /** Does its address (path .pdf, or data:) or its type say that this <iframe>, <embed> or <object> is a PDF? */
+  function namedPdf(el) {
+    if (!isFrameEl(el) && /^\s*application\/pdf\s*(;|$)/i.test(el.getAttribute('type') ?? '')) return true;
+    if (el.hasAttribute('srcdoc')) return false;
+    const raw = el.getAttribute(el.localName === 'object' ? 'data' : 'src');
+    if (!raw) return false;
+    if (/^\s*data:/i.test(raw)) return /^\s*data:application\/pdf[;,]/i.test(raw);
+    try { return /\.pdf$/i.test(new URL(raw, el.ownerDocument.baseURI).pathname); } catch { return false; }
+  }
+  /** Is d, in el, only what a frame has before anything has loaded in it, and a PDF is to come? (Of another site's, too.) */
+  const awaitsPdf = (el, d) => d.URL === 'about:blank' && !d.body?.firstChild && namedPdf(el);
+
+  /** The document shown in a frame element, if cctether can reach it and it isn't a PDF (or about to be one); else null. */
   function frameDoc(fe) {
     try {
       const d = fe.contentDocument;
-      return d && d.documentElement ? d : null;
+      return d && d.documentElement && !pdfDoc(d) && !awaitsPdf(fe, d) ? d : null;
     } catch { return null; }
+  }
+
+  /**
+   * Does this <iframe>, <embed> or <object> show a PDF? 'yes'; 'seems' if only its address or type
+   * says so (of another site's, or an <embed>, nothing else can be known); 'later' if that says so,
+   * but nothing has loaded yet; or ''.
+   */
+  function showsPdf(el) {
+    const tag = el?.localName;
+    if (!isFrameEl(el) && tag !== 'embed' && tag !== 'object') return '';
+    let d = null;
+    try { d = el.contentDocument; } catch { /* another site's */ }
+    if (d) return pdfDoc(d) ? 'yes' : awaitsPdf(el, d) ? 'later' : '';
+    // An <object> that couldn't load shows what is inside it instead.
+    if (tag === 'object' && el.firstChild) {
+      const inside = el.ownerDocument.createRange();
+      inside.selectNodeContents(el);
+      if (inside.getClientRects().length) return '';
+    }
+    return namedPdf(el) ? 'seems' : '';
   }
 
   /** The frame element a document other than the page's is shown in, else null. */
@@ -187,14 +222,15 @@ export function cctetherPageLib() {
     return true;
   }
 
-  /** Frame elements inside root (a document, shadow root or element), open shadow roots too. */
+  /** Frame elements, and other elements that show a PDF, inside root (a document, shadow root or element), open shadow roots too. */
   function frameEls(root) {
     const out = [];
     let n = 0;
     const walk = (r) => {
       for (const el of r.querySelectorAll('*')) {
         if (++n > 50000) return;
-        if (isFrameEl(el)) out.push(el);
+        const tag = el.localName; // (asked of every element: the cheap question first)
+        if (isFrameEl(el) || ((tag === 'embed' || tag === 'object') && showsPdf(el))) out.push(el);
         if (el.shadowRoot) walk(el.shadowRoot);
       }
     };
@@ -204,19 +240,22 @@ export function cctetherPageLib() {
 
   /**
    * Rendered frames (at least 4×4 px) in document order, each followed by those inside it:
-   * [{ el, doc (null: cctether can't reach it) }]. At most MAX_FRAMES, MAX_DEPTH deep.
+   * [{ el, doc (null: cctether can't reach it), pdf (see showsPdf; an <embed> or <object> is only
+   * here if it is one) }]. At most MAX_FRAMES (those that are not frame elements don't count), MAX_DEPTH deep.
    */
   function frames() {
     if (cache.frames) return cache.frames;
     const out = [];
+    let n = 0;
     const walk = (root, depth) => {
       for (const fe of frameEls(root)) {
-        if (out.length >= MAX_FRAMES) { cache.capped = true; return; }
+        if (isFrameEl(fe) && n >= MAX_FRAMES) { cache.capped = true; continue; }
         if (!rendered(fe)) continue;
         const r = fe.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) continue;
+        if (isFrameEl(fe)) n++;
         const doc = frameDoc(fe);
-        out.push({ el: fe, doc });
+        out.push({ el: fe, doc, pdf: doc ? '' : showsPdf(fe) });
         if (doc && depth < MAX_DEPTH) walk(doc, depth + 1);
       }
     };
@@ -228,10 +267,21 @@ export function cctetherPageLib() {
   const allDocs = () => [document, ...frameDocs()];
   const reachable = (fe) => frames().some((f) => f.el === fe && f.doc);
 
+  /**
+   * How many frames cctether can't look into: { blind, pdfs, guess } (those that show a PDF are only
+   * in the second; guess: of some of them only the address or the type says so).
+   */
+  function unseen(within = null) {
+    const list = frames().filter((f) => !f.doc && (!within || composedContains(within, f.el)));
+    const pdfs = list.filter((f) => f.pdf);
+    return { blind: list.length - pdfs.length, pdfs: pdfs.length, guess: pdfs.some((f) => f.pdf !== 'yes') };
+  }
+
   /** ' (N frames … can't be searched)' when the page has frames cctether can't look into. */
   function blindNote() {
-    const n = frames().filter((f) => !f.doc).length;
-    return n ? ` (${n === 1 ? 'One frame' : `${n} frames`} on the page can't be searched: another site's, or sandboxed.)` : '';
+    const { blind, pdfs, guess } = unseen();
+    return (blind ? ` (${blind === 1 ? 'One frame' : `${blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '')
+      + (pdfs ? ` (${guess ? 'What seems to be ' : ''}${pdfs > 1 ? `${pdfs} PDFs` : guess ? 'a PDF' : 'A PDF'} on the page can't be searched: take a screenshot to see ${pdfs === 1 ? 'it' : 'them'}.)` : '');
   }
 
   /** 'frame "Workload"' (or 'a frame'): how results name a frame. */
@@ -252,7 +302,7 @@ export function cctetherPageLib() {
    */
   function frameSrc(fe) {
     if (fe.hasAttribute('srcdoc')) return { text: 'inline content (srcdoc)', open: null };
-    const raw = (fe.getAttribute('src') || '').trim();
+    const raw = (fe.getAttribute(fe.localName === 'object' ? 'data' : 'src') || '').trim();
     if (!raw) return { text: '', open: null };
     let u;
     try { u = new URL(raw, fe.ownerDocument.baseURI); } catch { return { text: 'an invalid address', open: null }; }
@@ -1294,41 +1344,46 @@ export function cctetherPageLib() {
    * it stands in for el (a visible <label> for a hidden radio or checkbox).
    */
   function line(el, kind, at = el) {
+    const quoted = (t, max) => theirs(JSON.stringify(clip(t, max)));
     const parts = [`[${ref(at)}] ${kind}`];
     const name = accName(el);
-    if (name) parts.push(JSON.stringify(clip(name, 80)));
+    if (name) parts.push(quoted(name, 80));
     const tag = el.localName;
     if (kind === 'combobox' && tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
       // What it displays, which may be a placeholder: hence "shows", not "=".
       const shown = norm(textOf(el));
-      if (shown && shown !== norm(name)) parts.push(`shows ${JSON.stringify(clip(shown, 80))}`);
+      if (shown && shown !== norm(name)) parts.push(`shows ${quoted(shown, 80)}`);
     }
     if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(`type=${el.type}`);
     if (kind === 'link' || (tag === 'a' && el.hasAttribute('href'))) {
       const h = shortHref(el);
-      if (h) parts.push(`→ ${h}`);
+      if (h) parts.push(`→ ${theirs(h)}`);
     }
     if (tag === 'select') {
       const s = selectedLabels(el);
-      if (el.multiple) parts.push(`multiple = ${JSON.stringify(s.map((x) => clip(x, 40)))}`);
-      else if (s.length) parts.push(`= ${JSON.stringify(clip(s[0], 60))}`);
+      if (el.multiple) parts.push(`multiple = ${theirs(JSON.stringify(s.map((x) => clip(x, 40))))}`);
+      else if (s.length) parts.push(`= ${quoted(s[0], 60)}`);
     } else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
       if (el.indeterminate) parts.push('mixed');
       else if (el.checked) parts.push('checked');
     } else if (tag === 'input' || tag === 'textarea') {
       if (holdsPassword(el)) {
-        if (el.value) parts.push(`value=(${el.value.length} characters, hidden)`);
+        if (el.value) parts.push(`value=${said(`(${el.value.length} characters, hidden)`)}`);
       } else if (el.type !== 'button' && el.type !== 'submit' && el.type !== 'reset' && el.type !== 'image' && el.value) {
-        parts.push(`value=${JSON.stringify(clip(el.value, 80))}`);
+        parts.push(`value=${quoted(el.value, 80)}`);
       }
     } else if (kind === 'textbox' && el.isContentEditable) {
       const v = norm(ownText(el));
-      parts.push(v ? `editable value=${JSON.stringify(clip(v, 80))}` : 'editable');
+      parts.push(v ? `editable value=${quoted(v, 80)}` : 'editable');
     } else if (kind === 'iframe') {
       // Only frames cctether can't look into are listed (the others are entered).
-      const src = frameSrc(el).text;
-      if (src) parts.push(`→ ${src}`);
-      parts.push(frameDoc(el) ? '(not searched: too many frames)' : "(cctether can't see inside: another site's, or sandboxed)");
+      const { text: src, open } = frameSrc(el);
+      if (src) parts.push(`→ ${open ? theirs(src) : said(src)}`);
+      const pdf = showsPdf(el);
+      parts.push(said(frameDoc(el) ? '(not searched: too many frames)'
+        : pdf === 'later' ? '(seems to be a PDF that hasn\'t loaded yet)'
+          : pdf ? `(${pdf === 'yes' ? 'a PDF' : 'seems to be a PDF'}: cctether can't read its text, take a screenshot)`
+            : "(cctether can't see inside: another site's, or sandboxed)"));
     }
     const ac = el.getAttribute('aria-checked');
     if (ac === 'true' && !(tag === 'input')) parts.push('checked');
@@ -1353,28 +1408,65 @@ export function cctetherPageLib() {
     return String(t).replace(/\r\n?/g, '\n').replace(/[ \t ]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  // In a text made of the page's words and cctether's, marks tell them apart until it is complete
+  // (random, so that no page can have them in it). unmark() takes them out and says where they were:
+  // own, what cctether says; rest, what is marked neither as that nor as the page's.
+  const MARK = `\uE000${Math.random().toString(36).slice(2)}`;
+  const said = (t) => `${MARK}a${t}${MARK}z`;
+  const theirs = (t) => `${MARK}b${t}${MARK}z`;
+  function unmark(marked) {
+    const [first, ...pieces] = marked.split(MARK);
+    const [own, rest] = [[], []];
+    const out = [first];
+    let at = first.length;
+    if (at) rest.push([0, at]);
+    for (const p of pieces) {
+      const to = at + p.length - 1;
+      if (to > at && p[0] !== 'b') (p[0] === 'a' ? own : rest).push([at, to]);
+      out.push(p.slice(1));
+      at = to;
+    }
+    return { text: out.join(''), own, rest };
+  }
+
+  /**
+   * What the page shows, then each frame inside it, in order: its text, or why it can't be read.
+   * For read_page's from_text, [from, to) each: own, where in `text` cctether itself speaks; heads,
+   * the lines that name a frame (some of that is the page's, some cctether's).
+   */
   function readText(o) {
     const root = rootOf(o.selector);
     if (root.__error) return root;
     let text = tidy(textIn(root));
-    // Then each frame inside it, in order: its text, or why it can't be read.
-    const parts = [];
+    const own = [];
+    const heads = [];
+    const say = (t) => { own.push([text.length, text.length + t.length]); text += t; };
     let n = 0;
-    let blind = 0;
     for (const f of frames()) {
       if (!composedContains(root, f.el)) continue;
+      if (!text) say('(no visible text in the page itself)');
+      const line = isFrameEl(f.el) ? frameLine(f.el) : frameLine(f.el).replace(/^(a )?frame/, `<${f.el.localName}>`);
+      text += `\n\n── ${line}`;
+      heads.push([text.length - line.length - 3, text.length]);
       if (f.doc) {
         n++;
         const body = f.doc.body || f.doc.documentElement;
-        parts.push(`── ${frameLine(f.el)} ──\n${tidy(textIn(body)) || (isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)')}`);
+        text += ' ──\n';
+        const inner = tidy(textIn(body));
+        if (inner) text += inner;
+        else say(isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)');
+      } else if (f.pdf === 'later') {
+        say(": nothing has loaded in it yet; it seems to be a PDF, whose text cctether can't read. Scroll to it (it may load only then), and take a screenshot to see it. ──");
+      } else if (f.pdf) {
+        const alone = f.pdf === 'yes' ? ', also not in a tab of its own' : '';
+        const page = f.pdf !== 'yes' && frameSrc(f.el).open ? ' If that shows an ordinary page after all, open_tab can open its address.' : '';
+        say(`: it ${alone ? 'shows' : 'seems to be'} a PDF, whose text cctether can't read${alone}. Take a screenshot to see it; to see more of it, scroll with a point (x, y) on it.${page} ──`);
       } else {
-        blind++;
         const { open } = frameSrc(f.el);
-        parts.push(`── ${frameLine(f.el)}: cctether can't read inside it (another site's, or sandboxed).${open ? ' Its declared address can be opened on its own with open_tab, but it may not work the same there.' : ''} ──`);
+        say(`: cctether can't read inside it (another site's, or sandboxed).${open ? ' Its declared address can be opened on its own with open_tab, but it may not work the same there.' : ''} ──`);
       }
     }
-    if (parts.length) text = [text || '(no visible text in the page itself)', ...parts].join('\n\n');
-    return { title: document.title, url: location.href, text, frames: n, blind, capped: !!cache.capped, hidden: isHidden(root) };
+    return { title: document.title, url: location.href, text, own, heads, frames: n, ...unseen(root), capped: !!cache.capped, hidden: isHidden(root) };
   }
 
   /**
@@ -1541,14 +1633,15 @@ export function cctetherPageLib() {
       }
       const d = order[i].at.ownerDocument;
       if (d !== prev) {
-        lines.push(d === document ? '── back in the page ──' : `── in ${frameName(hostFrame(d))} ──`);
+        lines.push(d === document ? said('── back in the page ──') : `── in ${frameName(hostFrame(d))} ──`);
         prev = d;
       }
       lines.push(line(order[i].el, order[i].kind, order[i].at));
     }
+    const { text, own, rest } = unmark(lines.join('\n'));
     return {
-      title: document.title, url: location.href, lines, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
-      frames: entered, blind: frames().filter((f) => !f.doc && composedContains(root, f.el)).length, hidden: !items.length && isHidden(root),
+      title: document.title, url: location.href, lines: text ? text.split('\n') : [], own, heads: rest, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
+      frames: entered, ...unseen(root), capped: !!cache.capped, hidden: !items.length && isHidden(root),
     };
   }
 
@@ -1568,7 +1661,7 @@ export function cctetherPageLib() {
     for (const [i, e] of everything([clone, ...clone.querySelectorAll('*')]).entries()) {
       if ((e.localName === 'script' || e.localName === 'style') && e.textContent.length) {
         const n = e.textContent.length;
-        e.textContent = `/* ${n} chars removed */`;
+        e.textContent = said(`/* ${n} chars removed */`);
         if (e.localName === 'script') scripts++; else styles++;
       }
       // React and others copy what is typed into the value attribute, passwords too (also of a
@@ -1576,12 +1669,12 @@ export function cctetherPageLib() {
       const secret = !!real[i] && holdsPassword(real[i]); // (asked of every one, so that it is known later)
       if (e.getAttribute('value') && secret) {
         const n = e.getAttribute('value').length;
-        e.setAttribute('value', `[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`);
+        e.setAttribute('value', said(`[hidden by cctether, ${n} character${n === 1 ? '' : 's'}]`));
       }
-      if (e.localName === 'textarea' && e.textContent && secret) e.textContent = '[hidden by cctether]';
+      if (e.localName === 'textarea' && e.textContent && secret) e.textContent = said('[hidden by cctether]');
       for (const a of [...(e.attributes || [])]) {
         if (a.value.length > 300) {
-          e.setAttribute(a.name, `${a.value.slice(0, 200)}…(${a.value.length} chars)`);
+          e.setAttribute(a.name, `${a.value.slice(0, 200)}${said(`…(${a.value.length} chars)`)}`);
           attrs++;
         }
       }
@@ -1590,7 +1683,8 @@ export function cctetherPageLib() {
     const inner = frames().filter((f) => f.doc && composedContains(root, f.el)).length;
     // Nor are shadow trees.
     const shadows = [root, ...root.querySelectorAll('*')].filter((e) => e.shadowRoot).length;
-    return { title: document.title, url: location.href, html: clone.outerHTML, scripts, styles, attrs, frames: inner, shadows };
+    const { text, own } = unmark(clone.outerHTML);
+    return { title: document.title, url: location.href, html: text, own, scripts, styles, attrs, frames: inner, shadows, ...unseen(root), capped: !!cache.capped };
   }
 
   // ---- find ------------------------------------------------------------------------------------
@@ -1622,10 +1716,12 @@ export function cctetherPageLib() {
       const attrs = [];
       for (const a of FIND_ATTRS) {
         let v = el.getAttribute(a);
-        if (a === 'src' && isFrameEl(el) && v != null) v = frameSrc(el).text;
+        if (a === 'src' && v != null && (isFrameEl(el) || showsPdf(el))) v = frameSrc(el).text;
         if (v != null && v !== '') attrs.push(`${a}=${JSON.stringify(clip(v, a === 'href' || a === 'src' ? 120 : 60))}`);
       }
-      if (isFrameEl(el)) attrs.push(frameDoc(el) ? 'same-origin (searched too)' : "cross-origin or sandboxed (can't be searched)");
+      const pdf = showsPdf(el);
+      if (pdf) attrs.push(`${pdf === 'yes' ? 'shows a PDF' : 'seems to be a PDF'} (${pdf === 'later' ? 'not loaded yet' : "can't be searched"})`);
+      else if (isFrameEl(el)) attrs.push(frameDoc(el) ? 'same-origin (searched too)' : "cross-origin or sandboxed (can't be searched)");
       const v = valueText(el);
       if ((el.localName === 'input' || el.localName === 'textarea') && v) attrs.push(`value=${JSON.stringify(clip(v, 80))}`);
       if (el.localName === 'select') attrs.push(`value=${JSON.stringify(clip(selectedLabels(el).join(', '), 80))}`);
@@ -2093,8 +2189,8 @@ export function cctetherPageLib() {
     }
     return true;
   }
-  /** For foreignDrawn: the number of the frame that el is, if cctether can't look into it (else el would be something in it). */
-  const foreignFrame = (el) => (isFrameEl(el) ? ref(el) : 0);
+  /** For foreignDrawn: the number of the frame (or PDF) that el is, if cctether can't look into it (else el would be something in it). */
+  const foreignFrame = (el) => (isFrameEl(el) || showsPdf(el) ? ref(el) : 0);
 
   /** The next frame, or 200 ms without one. By then a page's scripts have done what they do when the mouse arrives. */
   const nextFrame = () => new Promise((r) => {
@@ -2872,7 +2968,7 @@ export function cctetherPageLib() {
     const key = nextMark++;
     shotMarks.set(key, { marks, shown, controls, bars: page ? barsShown(fixed) : null });
     while (shotMarks.size > 25) shotMarks.delete(shotMarks.keys().next().value);
-    return { key, frames: frames().map((f) => ({ ...frameRecord(f), top: onTop(f.el) })) };
+    return { key, frames: frames().filter((f) => isFrameEl(f.el)).map((f) => ({ ...frameRecord(f), top: onTop(f.el) })) };
   }
 
   /**
@@ -3032,7 +3128,7 @@ export function cctetherPageLib() {
   }
 
   /** The focused element is a frame cctether can't look into (e.g. another site's card field). */
-  const blindFocus = (a) => isFrameEl(a) && !frameDoc(a);
+  const blindFocus = (a) => (isFrameEl(a) && !frameDoc(a)) || !!showsPdf(a);
   /** Nothing has the focus. (The body can be what is edited: many editors are such a page in a frame.) */
   const nowhere = (a) => !a || (isRootEl(a) && !a.isContentEditable);
 
@@ -3051,7 +3147,7 @@ export function cctetherPageLib() {
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
     if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
-      return ERR('no_element', `${labelIn(el)} is a frame cctether can't see into (another site's, or sandboxed), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
+      return ERR('no_element', `${labelIn(el)} is a frame cctether can't see into (another site's, sandboxed, or a PDF), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
     }
     try { el.focus({ preventScroll: true }); } catch { /* not focusable */ }
     const a = deepActive();
@@ -4118,13 +4214,11 @@ export function cctetherPageLib() {
         }
       }
     }
-    return { found, desc, pdf: isPdf(), t0: performance.timeOrigin, blind: frames().filter((f) => !f.doc).length };
+    return { found, desc, pdf: isPdf(), t0: performance.timeOrigin, ...unseen() };
   }
 
-  /** Does the tab show a PDF? All there is to see of it is drawn by Chrome's viewer. */
-  function isPdf() {
-    return document.contentType === 'application/pdf';
-  }
+  /** Does the tab show a PDF? */
+  const isPdf = () => pdfDoc(document);
 
   // ---- scrolling -------------------------------------------------------------------------------
   const SCROLLS_AUTO = /(auto|scroll|overlay)/;

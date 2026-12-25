@@ -42,6 +42,13 @@ function checkPointer(a) {
 
 const dragEnd = { ref: A.ref, selector: A.selector, text: A.text, x: A.x, y: A.y };
 
+/** read_page: where to start is said in one way. */
+function checkFrom(a) {
+  if (a.from_text == null) return;
+  if (!a.from_text.trim()) throw new ToolError('bad_args', '`from_text` is only white space.');
+  if (a.offset != null) throw new ToolError('bad_args', 'Pass `from_text` or `offset`, not both: `from_text` finds where to start; to go on from there, pass only the `offset` it gave.');
+}
+
 /** drag's two ends: each an element or a point; `to` may also be an offset (dx, dy) from `from`. */
 function checkDrag(a) {
   const bad = (m) => { throw new ToolError('bad_args', m); };
@@ -93,9 +100,10 @@ const TOOLS = {
   read_page: {
     kind: 'page', looks: true,
     args: {
-      mode: oneOf('text', 'interactive', 'html'), selector: A.selector, offset: int(0),
+      mode: oneOf('text', 'interactive', 'html'), selector: A.selector, from_text: str(1, 200), offset: int(0),
       max_chars: int(500, 100000), tab: A.tab,
     },
+    check: checkFrom,
     run: readPage,
   },
   find: {
@@ -191,7 +199,7 @@ const TOOLS = {
   network_requests: {
     kind: 'page', looks: unlessCleared, records: true,
     args: {
-      id: int(1), body: bool(), pattern: str(0, 500),
+      id: int(1), body: oneOf(true, false, 'only'), pattern: str(0, 500),
       type: oneOf('document', 'xhr', 'fetch', 'script', 'stylesheet', 'image', 'font', 'media', 'websocket', 'other'),
       failed: bool(), limit: int(1, 500), clear: bool(), tab: A.tab,
     },
