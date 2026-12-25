@@ -8,9 +8,9 @@
 > - 从第二节「`click` 没法说『这一行的 Edit』」那一条读起：起因、现在的代码做到哪、方案要回答的问题都在那里。
 > - 顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
-> - **另外等着的**：0.12.0 的商店包由主人上传（`cctether-extension-0.12.0-store.zip`）。过审以后在主人的真 Mac 上试一遍，要看什么写在下面那一段的最后一条。
+> - 0.12.0 已经全部收尾：商店 2026-12-25 过审，主人的真 Mac 上也试过了，没有等着的事。
 
-> **2026-12-25 下午：0.12.0，三个小功能和两处说清楚**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。插件和服务都改了。规则在 SPEC §5.2「从某段文字读起、只要正文、`type` 读文件，和两处说清楚」，实验在 §11 第 25 条，经过在 §13 v0.33。
+> **2026-12-25 下午：0.12.0，三个小功能和两处说清楚**（已发布：npm、GitHub Release、主人的服务器；商店当天过审，主人的 Mac 已自动更新）。插件和服务都改了。规则在 SPEC §5.2「从某段文字读起、只要正文、`type` 读文件，和两处说清楚」，实验在 §11 第 25 条，经过在 §13 v0.33。
 > - **做了什么**：`read_page` 的 `from_text`；`network_requests` 的 `body: "only"`；`type` 的 `file`（从 `uploads/` 读）；`evaluate` 重名报错时说怎么办；框里的 PDF 说清楚是 PDF。
 > - **以后改这块要记住**：
 >   - **`from_text` 的查找不用正则**（`tools/util.js` 的 `comparable`、`placesOf`）：两边整理成统一写法再直接找。用正则试过，零宽字符、反斜杠、`&nbsp;` 都能让它卡死插件。
@@ -19,7 +19,11 @@
 >   - **`beforeLogin` 里找网址的规则是照 `server/src/logins.js` 抄的**，改一边要改另一边。
 >   - `frames()` 里现在也有 PDF 的 `embed`、`object`（`doc` 是 null，带 `pdf`）；只要真的框时用 `isFrameEl` 筛一下。
 > - **旧插件配新服务**：`type` 的 `file` 马上能用；`from_text`、`body: "only"` 会报参数错，并说插件比服务旧。2026-12-25 在主人的真 Mac 上（插件还是 0.11.1）试过 `type` 的 `file`（多行、缩进、中文、表情都对）和 `from_text` 的报错，都符合。
-> - **过审以后要在真 Mac 上看的**：随便开一个长网页，用 `from_text` 从中间读起；一个嵌着 PDF 的网页，看是不是说「这是 PDF」，在 PDF 上滚一下，截图看动没动。
+> - **2026-12-25 过审后在主人的真 Mac 上试过，都正常**（Chrome 158，插件 0.12.0）：
+>   - `from_text`：在 MDN 的一篇长文里从一个小标题读起，那几个字先在目录里出现，它说明是 3 处里的第 1 处，并给了另外两处的位置；照着位置读到了正文。网页上没有的字，报错说得清楚。
+>   - `body: "only"`：只有正文，没有请求头和 cookie。
+>   - 框里的 PDF（别的网站的）：文字模式和清单都说「像是 PDF，读不了文字，请截图」；在它上面滚动，PDF 翻到了第 2 页，结果里说「可能有反应，截图看」。
+>   - `evaluate` 撞上网页自己的名字：说了什么都没运行、放进 `{ … }`；照着改就跑通了。
 
 > **2026-12-25 下午：0.11.1，拖动停在半路时的两件事**（已发布：npm、GitHub Release、主人的服务器；商店当天过审，主人的 Mac 已自动更新）。只改了插件。规则在 SPEC §5.2「拖拽 `drag`」和 §6.2，实验在 §11 第 24 条，经过在 §13 v0.32。
 > - **拖到一半按暂停，主人自己的鼠标在那个页面上马上能用**（主人 2026-12-25 定：给「暂停以后什么都不发」开一个例外，只发一条「取消拖动」）。
@@ -138,9 +142,9 @@
 | 仓库 `main` | 0.12.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
 | npm（`cctether`） | 0.12.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
 | GitHub Release | v0.12.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
-| Chrome 应用商店 | 0.11.1 | 2026-12-25 过审。0.12.0 的包等主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| Chrome 应用商店 | 0.12.0 | 2026-12-25 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
 | 主人的服务器 | 0.12.0 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
-| 主人的 Mac | 商店版 0.11.1 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
+| 主人的 Mac | 商店版 0.12.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
 - **测试**：0.12.0 时服务端 311 个，端到端 378 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
