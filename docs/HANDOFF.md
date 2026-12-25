@@ -1,23 +1,22 @@
 # 交接
 
-> 2026-12-24 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
+> 2026-12-25 更新。新窗口读 `CLAUDE.md`、`CLAUDE.local.md`（这两个会自动加载）、`docs/SPEC.md` 和本文第零、一节，就能接上。
 
 ## 零、现在到哪了（先看这里）
 
-> **2026-12-24：给 0.10.2 做了一次全面检查，只查没改代码。下一步：主人定修哪些，然后一起修、一起发**（主人 2026-12-24：「到时候一起修吧」）。
-> - **先看**开发机本地的 `audit-2026-12/清单.md`（不进仓库；大白话，65 条，按轻重排，写了建议修不修、改动多大）。证据和修法按名字查同目录的 `verdicts.md`；复现脚本、报告、试验用的补丁也在里面。清单末尾「修的时候要注意」列了哪几个补丁不能照搬。
-> - **怎么查的**：9 个检查员分头找，每条都实际跑代码复现；另外 9 个专门去推翻；GPT 看过一遍；在主人的 Mac 上实测了几条；统计了主人过去的真实使用记录（1662 次调用，出错约 3%，几乎都是正常提示）。
-> - **功能方面最要紧的**：网页缩放不是 100% 时，截图截的位置不对，按图点会点偏（SPEC 902 行说「照常能用」是错的）；网页上的代码编辑器里 `type` 带 `clear` 没有清掉旧内容，却说清掉了（主人的 Mac 上复现）；打开 PDF 要等到超时（主人的 Mac 上复现）；日期框输不进去；只有图标的按钮没有名字。
-> - **只在测试 Chrome 里有的**：后台标签页滚动滚两倍、等不到动画的结果。主人的 Mac 上没有（见「坑」→「测试」）。
-> - 下面这件 nvm 的事放进同一批做。
-
-> **原定的下一步（主人 2026-11-28 定）：做「用 nvm 装 Node 的人，在没加载 nvm 的环境里 Claude Code 起不来 cctether」**（第二节第 1 条第一小条）。照全局 CLAUDE.md 的流程：先改 SPEC、方案给 GPT 挑刺、做、测、复审、发布。已知的情况和思路：
-> - 现象：setup 注册给 Claude Code 的是 `[<npm 全局 bin>/cctether, 'mcp']`（`server/src/system.js` 的 `mcpCommand`），靠脚本第一行 `#!/usr/bin/env node` 找 node。nvm 的 node 只在交互 shell 里（`.bashrc` 加载 nvm 以后）才在 PATH 上。2026-11-27 在干净的 Ubuntu 上实测：`ssh 服务器 '~/.nvm/versions/node/v26.13.1/bin/cctether version'` 报 `env: 'node': No such file or directory`。会碰上的场合：`ssh 服务器 'claude -p …'`、定时任务、systemd 里跑 Claude、项目的 `.nvmrc` 把 node 切到 22 以下的旧版本。
-> - systemd 服务单元写的是 node 的完整路径（`process.execPath`），所以「环境里找不到 node」影响不到它。但是**换了 Node 版本以后**，它还指着旧版本的那个目录：照 README 升级，重启的还是旧的一份；旧 Node 删掉以后就起不来。`check` 给的建议也没用，只有重跑 `cctether setup` 能修好（2026-12-24 实测）。这次一起处理。
-> - **fnm 的坑**（2026-12-24 用真的 fnm 实测）：它给每个终端建一个临时目录放在 PATH 上（`…/fnm_multishells/<pid>_<时间>/bin`）。在 PATH 上找「node 和 cctether 在同一个目录」会找到这个临时目录，重启以后就没了。要先看 `process.execPath` 旁边有没有 `cctether`，有就用那一个。
-> - 思路（还没定，要先给 GPT 挑刺）：`node` 和 `cctether` 在同一个 bin 目录里时（nvm、官方压缩包、`/usr/bin`、Homebrew 的 `/opt/homebrew/bin`），注册成 `[<那个目录>/node, <cctether>, 'mcp']`；用那个目录里的 `node` 而不是 `process.execPath`，因为 Homebrew 的 `process.execPath` 是带版本号的 Cellar 路径，升级就失效。不在同一个目录时（比如 `npm config set prefix ~/.local` 配系统 node）照旧。
-> - 要注意：已经注册过的用户重跑 setup，现有注册和新的不一样，会被问要不要替换（`--yes` 时不替换，只提示）；`cctether check` 也许可以顺便查出「注册的命令在没有 nvm 的环境里起不来」。用 nvm 时每换一个 Node 版本，全局装的 cctether 和注册的路径都跟着那个版本目录走，这一点改不了，文档里可以提醒。
-> - 测试：setup 的单元测试（`server/test/setup.test.js` 里有假的 `self`、假的 npm 前缀），以及在开发机上用 `env -i PATH=/usr/bin:/bin` 起注册的命令，确认能跑。
+> **2026-12-25：0.11.0，修一次全面检查查出来的问题**（已发布：npm、GitHub Release、主人的服务器；商店的包 2026-12-25 交给主人上传，过审以前主人的 Mac 上还是 0.10.2 的插件，配新的服务照常能用）。主人 2026-12-23 让给 0.10.2 做一次全面检查、不做新功能；查出 65 条，主人看完清单说「按建议来」，一起修、一起发。规则在 SPEC §5.2「全面检查以后改的规则」、§4.4、§4.5、§6.2、§7、§8，经过在 §13 v0.31。新窗口从这一段开始：
+> - **改代码之前要知道的几条线**（插件，`extension/background/`）：
+>   - **鼠标和键盘只有一个出口**：`TabSession.input(deadline, events, …)`（`debugger.js`）。一次交一组事件（按下和松开放在同一组），它保证要么一个不发、要么收好尾；弹框开着、时间到了就不开始。按下之前的最后一次核对用 `s.lastLook(deadline, look)` 包起来：它保证看完到按下之间不会再插进别的等待（比如正好要核对标签页还在不在组里）。
+>   - **截图和改视口只能在 `shot` 这条队里做**（`inTurn(s, 'shot', …)`）：Chrome 截页面的一部分时会临时改标签页的大小，截完再改回去，中间谁插一脚，用户的标签页就停在错的大小上。`takePicture`、`fitTab`（`tools/page.js`）管这件事，摘调试器也会等它（最多 10 秒）。凡是要改大小、要再截一张的，先 `pictureOver`；没能改回来的记在 `s.unsettled`，下一次截图接着改。截「超出窗口的部分」时 Chrome 还会先把页面改成 1×1 像素，`keepSize`（`page-scripts.js`）让页面在那一刻保持原来的大小：不能去掉，去掉以后维基百科的长条目会把内存吃光。想在开发机上试这类页面，用 `systemd-run --user --scope -p MemoryMax=2G` 包起来。
+>   - **长图**（`scrollerShot`）：不跟着滚的东西由 `page-scripts.js` 的 `putAside` 用停住的动画藏起来或放回原位，截完 `asideOver` 取消；这期间点击、打字排队等（它也占着 `input` 那条队），别的读页面的函数执行时临时放回来。
+>   - **点击**：`clickPoint`（选位置）→ 鼠标移上去 → `clickCheck`（再看一眼）→ 按下，都在 `page-scripts.js` 的「clicks on an element」一段；按坐标点的是 `at` → 鼠标移上去 → `atCheck`。原则是「按下去归哪个控件」必须等于 Claude 要点的那个。每张截图会记下当时窗口里看得见哪些控件（`shotState` 的 `shown`），按图点的时候用它判断「这个按钮 Claude 见过没有」。
+>   - **一个元素被哪些框切掉、归哪些框滚**：一律走 `holders()`（按包含块找，靠定位跑到框外面的不算），上面是 `scrollers()` 和 `cutters()`。不要再自己顺着父元素往上找。
+>   - **打开网页**：`navWatch`（`debugger.js`）记一次跳转走到哪了，`arrivedSummary`（`tools/browser.js`）保证地址、标题、状态码说的是同一个网页。调试器会漏报（提前渲染好的网页、PDF、受限页面），所以两处都会再问一次标签页。
+>   - **暂停、把标签页拿走**：直接动标签页之前调 `stillAllowed`；等待里会吞错误的地方，等完调 `stopIfTaken`。
+>   - **每个会话自己的当前标签页**：会话号由 `cctether mcp` 生成，跟着每次调用到插件（`tabs.js` 里记）。旧插件不认会话号，服务端改成要求写明 `tab`。
+>   - 服务端：`shim.js` 是一台状态机（连着、重连、断开），每个请求只答一次；`retry.js` 决定「没等到结果」时说什么。
+> - **测试**：端到端从 5 个文件变成 11 个（新的：`sessions`、`keyboard`、`mouse`、`pictures`、`loading`、`reading`、`ui`、`harness`），在主人的 Mac 上一起跑约 3 分半（`mac-test`，做法在 `CLAUDE.md`「命令」）；开发机上要 25 分钟以上，机器忙时会误报。`sessions.test.mjs` 里的 `stopEverywhere` 很好用：把一次调用在它发出的每一条命令那里都停一遍，看暂停以后还有没有东西发出去。
+> - **还要在主人的真 Mac 上看的**（商店过审、插件更新以后，请主人配合）：① 网页按 ⌘+ 放大以后截图、按图上的点点击；② 后台标签页里截又宽又扁的一条（表格的一行），标签页不该跳到前台；③ Chrome 整个被终端窗口盖住时，截图、滚动、点击还正不正常（开发机上造不出这种情况，实测过网页和调试器都说不出自己有没有被盖住）。
 
 > **2026-12-22：0.10.2，能读开放的 shadow DOM 了**（已发布：npm、GitHub Release、主人的服务器；商店 2026-12-23 过审）。起因：另一个项目的 Claude 读 linen.ai 的评测页，两次 `read_page` 都是「no visible text」，最后靠截图看数字。规则在 SPEC §5.2「读进 shadow DOM」，实验在 §11 第 22 条，经过在 §13 v0.30。
 > - **原因**：取文字用的是浏览器的 `innerText`，它不进 shadow DOM，也看不到经 `<slot>` 插进组件的字。所以 `wait_for` 等不到屏幕上有的字，组件里的按钮在清单里没有名字。
@@ -109,19 +108,17 @@
 
 做完以后测试全过。GPT 复审提了 7 条，都改了，又核验了四轮才没有必须改的（细节在 SPEC §13 v0.15）。复审还顺带堵上了一个所有工具都有的时间差：标签页在「确认在组里」和「挂上调试器」之间被拖出组，原来会被操作一小会儿。**2026-11-26 商店 0.5.0 过审**，商店里的包和发布的逐个文件核对过。随后在主人的真 Mac 上用公开演示网站（MUI、Angular Material）试了新功能：截图编号点击、按文字点击、元素清单分组、整页截图的提示都正常；试出三处要改（自定义下拉框要等弹出动画放完再点、选完要等菜单关上；Angular 下拉框「显示的文字」算进了选项；截滚动区域时外面浮着的 cookie 提示框被截进每一段），**改成了 0.5.1**（SPEC §13 v0.16），测试全过，GPT 复审的 4 条都改了、核验过。**0.5.1 2026-11-26 已发布**（npm、GitHub Release、主人的服务器），商店版当天过审，主人的 Mac 已自动更新，三处修正在真 Mac 上复测过，都好了（SPEC §11 第 13 条）。除此之外没有做到一半的事。
 
-已知还没解决的问题：有界面模式下有一条旧测试偶尔失败，原因还没查清（见「坑」→「测试」）。
-
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.10.2 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.10.2 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.10.2 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-24 核对过） |
-| Chrome 应用商店 | 0.10.2 | 2026-12-23 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.10.2 | 2026-12-22 从 npm 装的，2026-12-24 `cctether check` 全过 |
+| 仓库 `main` | 0.11.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.11.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.11.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
+| Chrome 应用商店 | 0.10.2 | 2026-12-23 过审。0.11.0 的包 2026-12-25 交给主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.11.0 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
 | 主人的 Mac | 商店版 0.10.2 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：0.10.2 时服务端 177 个，端到端 102 个（有 1 个平时跳过）。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.11.0 时服务端 297 个，端到端 360 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
@@ -152,7 +149,7 @@
 **先把「别人能不能装上」验证了。** 项目是给别人用的，这一段却测得最少：
 
 1. ~~在一台干净的机器上从头装一遍~~：2026-11-27 做完（Ubuntu 24.04，SPEC §11 第 18 条），测出来的问题在 0.8.1 修了。剩下没改的两条：
-   - **用 nvm 装 Node 的人**：注册给 Claude Code 的命令是 `…/bin/cctether mcp`，靠第一行 `#!/usr/bin/env node` 找 node。从交互终端起的 Claude Code 没问题；在没加载 nvm 的环境里（`ssh 服务器 'claude -p …'`、定时任务、项目里 `.nvmrc` 切到旧 Node）会起不来或用错 Node。可以考虑：`node` 和 `cctether` 在同一个 bin 目录时，注册成 `<那个目录>/node <cctether> mcp`（Homebrew 的也是稳定的链接路径）。要注意已经注册过的用户重跑 setup 会被问要不要替换。
+   - ~~用 nvm 装 Node 的人，在没加载 nvm 的环境里 Claude Code 起不来 cctether~~：0.11.0 做了，规则在 SPEC §8.1（登记的命令里写上 node 的完整路径；fnm、Volta、Homebrew 各怎么认；换了 Node 版本以后 `check` 会说、重跑 `cctether setup` 能修好）。
    - ~~上传目录往上有同组可写的文件夹~~：0.8.3 做了，安装向导和 `check` 主动发现、向导问了才改（SPEC §8.1 第 6 步）。规则本身不要放宽：两种放宽 GPT 都否了，理由在 SPEC §5.2「同组可写的文件夹」。
    - ~~`cctether check` 看不出上传能不能用~~：0.8.3 一起做了（服务的管理命令 `uploads`）。
    - Mac、WSL 当服务端仍没测（下面第 2、3 条）。HTTPS 连法在干净机器上没测（要域名和开 80/443）。
@@ -182,34 +179,53 @@
 
 - **响应体翻页**：现在只给前 2 万字，没法看后面（`read_page` 有 offset 翻页，这里没有）。没人提过。
 
-- **`content-visibility: auto` 的内容在屏幕外时读不到**（2026-12-22 做 0.10.2 时发现，原来就有）：有些长页面让浏览器先不画屏幕外的部分，`innerText` 对那部分返回空，`read_page` 会少一截，也不提示。滚到那里再读就有。要修的话，可以在 `textOf` 里对这种容器一直拼到文字节点，难点是怎么便宜地找出它们（计算样式要逐个元素问）。
+- ~~`content-visibility: auto` 的内容在屏幕外时读不到~~：0.11.0 做了。原来的记录：（2026-12-22 做 0.10.2 时发现，原来就有）：有些长页面让浏览器先不画屏幕外的部分，`innerText` 对那部分返回空，`read_page` 会少一截，也不提示。滚到那里再读就有。要修的话，可以在 `textOf` 里对这种容器一直拼到文字节点，难点是怎么便宜地找出它们（计算样式要逐个元素问）。
 
 **2026-12-24 的反馈（另一个项目的 Claude，主人转来；第一条放进 0.11.0，其余三条 0.11.0 发布以后再做）：**
 
-- ~~`type` 往网页终端里打字，说打了 363 个字，终端只收到回车~~（谷歌云的 Cloud Shell）：主人 2026-12-24 说放进 0.11.0。原因查清了：终端开着「屏幕阅读器支持」时只认真实按键，见 SPEC §5.2「往网页终端里打字」和 §11 第 23 条。
+- ~~`type` 往网页终端里打字，说打了 363 个字，终端只收到回车~~（谷歌云的 Cloud Shell）：0.11.0 做了。原因：终端开着「屏幕阅读器支持」时只认真实按键，见 SPEC §5.2「往网页终端里打字」和 §11 第 23 条。
 - **`network_requests` 没法只要正文**：想看一条 95 个字的返回内容，连带给了全部请求头和 59 条 cookie。现在只有反过来的 `body: false`（只要头）。可以考虑加一个「只要正文」的选法。
 - **`read_page`、`find`、`screenshot` 没法遮住页面上的机密**：页面上有明文令牌时，那个 Claude 只好自己写脚本、遮着读。可以考虑：读之前指明哪些元素要遮（截图上盖住、文字换成长度），或者自动认出常见样子的密钥。要先想清楚：认不全时不能让人以为一定遮住了。
 - **`click` 没法说「这一行的 Edit」**：表格里每行都有一个 Edit，得先用脚本给按钮做记号。`selector` 加 `text` 只在匹配选择器的元素本身里比文字，CSS 又不能按文字选行。可以考虑：加一个「在含某段文字的那一行（列表项、卡片）里找」的参数；或者先做便宜的一步，文字有好几个匹配时，候选里带上各自那一行的文字，Claude 就能直接用编号点。
 
 **同一天稍后又来的两条（同一个 Claude；主人定：编辑器直接在网页里的放进 0.11.0，其余 0.11.0 发布以后和上面三条一起做）：**
 
-- **`type` 往网页代码编辑器里打多行代码，全打歪了**（0.11.0 先做编辑器直接在网页里的，规则见 SPEC §5.2；**嵌在别的网站 iframe 里的还没做，那个 Claude 遇到的就是这种**）：编辑器是嵌在别的网站小窗（跨站 iframe）里的 VS Code 那种（Monaco）。它把塞进去的文字当成一个键一个键敲的：每次换行自动加缩进，左括号自动补右括号。那个 Claude 只好打成一行，再用编辑器的替换功能换回换行。
+- **`type` 往网页代码编辑器里打多行代码，全打歪了**（编辑器直接在网页里的，0.11.0 做了，规则见 SPEC §5.2；**嵌在别的网站 iframe 里的还没做，那个 Claude 遇到的就是这种**）：编辑器是嵌在别的网站小窗（跨站 iframe）里的 VS Code 那种（Monaco）。它把塞进去的文字当成一个键一个键敲的：每次换行自动加缩进，左括号自动补右括号。那个 Claude 只好打成一行，再用编辑器的替换功能换回换行。
   - 实验（无界面 Chrome 156，13 行带缩进的 JavaScript）：Monaco 的两种输入方式都坏，332 个字变成 742 个，末尾还多出一个 `}`，代码是真的坏了，不只是歪；CodeMirror 5、6 和 Ace 一字不差。
   - 改成「粘贴」就一字不差：在编辑器里拿着焦点的元素上发一个带文字的 `paste` 事件，不碰用户的剪贴板；从 cctether 自己的隔离环境里发也行。五种编辑器都对。
   - 编辑器在别的网站的 iframe 里时，cctether 现在看不进去，要先用 `Target.setAutoAttach`（`flatten: true`）临时连上那个 iframe，在里面发，实测五种都对，不到 0.3 秒。`Target.attachToTarget` 插件不让用。子会话要 Chrome 125，插件现在最低是 120，旧版本要有退路。用别的办法（输入法那条路）不可靠：有的编辑器会贴两遍。
   - 顺带：Monaco 新的输入方式（EditContext）下，结果说「不是文本框，文字可能没进去」，不对。
 - **`type` 不能像 `evaluate` 那样读文件**：5000 多字的代码完整打了两遍。可以考虑：加 `file`，从上传目录 `uploads/` 读（那里放的本来就是要交给网页的东西；`scripts/` 里的是要执行的，不混用），UTF-8 文字，上限和 `text` 一样是 10 万字。只改服务端，读出来当 `text` 发，旧插件也能用。
 
-**同一天又来的一条（又一个对话里的 Claude，主人转来；主人说先记着，还没定什么时候做）：**
+**同一天又来的一条（又一个对话里的 Claude，主人转来；主人 2026-12-25 定：放进 0.11.0）：**
 
 - **截整页长图时，固定在屏幕上的东西重复出现**：图上，cookie 提示条和右下角的客服按钮各出现了 4 次，左边两个栏目标题也各出现了 2 次，结果里一个字没提。
   - 那一页本身不滚动，滚动的是里面的一个大容器，所以整页图是边滚边截、4 张拼起来的（`screenshot` 带 `selector` 加 `full_page`，`tools/page.js` 的 `scrollerShot`）。普通网页一次截成，不会这样。
   - 原因：`page-scripts.js` 的 `edgeBars` 只认两种东西：容器里紧贴着上边或下边的条，和容器外面盖上来的东西。提示条、客服按钮在容器**里面**，又离边上有一点空，两种都不算，于是每张都拍进去了，也没有说明。重复的栏目标题是 `position: sticky` 的，拼接处前后两张各拍到一次。
   - 可以考虑：容器里 `position: fixed` 的东西也算盖住内容，被它挡住的那一块从相邻的一张里取（相邻两张多重叠一点），它自己只在最后一张里留一次；做不到的至少在结果里说「这几样会重复出现」。
 
+**2026-12-25 的反馈（主人转来，先记着，0.11.0 发布以后再做）：**
+
+- **`read_page` 不能从某段文字开始读**：只想读搜索结果那一段，不知道它在网页里叫什么（写不出 `selector`），只好猜 `offset` 从第几个字读起，每次都多读一大截页脚。想要的是「从『共有』这两个字开始读」。
+  - 可以考虑：加一个参数，写一段文字，从它第一次出现的地方开始给（`text` 模式）；结果里说明是从第几个字开始的，后面照旧用 `offset` 接着读；找不到就直说，不要从头给。同一段文字出现好几次时说有几处。
+  - 应该不难：文字是整页取好以后才按 `offset` 切的（`tools/page.js` 的 `readPage`），在切之前找一下就行，页面那边不用动。
+  - 「多读了页脚」是另一半：现在只能用 `max_chars` 限长度。可以一起想要不要「读到某段文字为止」。
+
+**0.11.0 检查时发现、没修的小事**（都少见，或者 0.10.2 就这样；前两条要主人定）：
+
+- **拖到一半按暂停，鼠标在那个页面上不能用**，直到 Claude 下一次操作那个标签页、或者刷新页面。要在暂停的那一刻就放开，得在暂停以后再给它发一条命令（`Input.cancelDragging`），这和「暂停以后什么都不发」（SPEC §6）冲突。试过，页面只会收到一个 `dragend`。
+- **卡片上盖着一个透明的链接、鼠标移上去才显出来时**，按截图上的点点会被拒绝一次，按编号点就行。放宽就要改「没见过的控件不按」这条规矩。
+- 鼠标移上去就重新生成、而且名字或大小变了一点的控件（星级评分、补全列表），按点点会被拒一次。
+- 元素中间被 `overflow: clip` 或 `contain: paint` 切掉时点不准；带 `overflow-clip-margin` 的框、伸出 `<svg>` 的图形截图少一圈或多一点。
+- 用滚轮翻页的整屏幻灯片，结果说「已经到底了」，其实翻了一页。
+- 弹框开着的时候暂停再恢复，cctether 不记得有弹框，下一次调用要等 10 秒，只能猜。
+- 在滚动条占地方的电脑上（Linux、Windows），卫报网站带着同意弹窗截完整页图，页面能横着滚 15 像素。原因没找到。
+- 两层模态对话框叠着，要截长图的框在下面那层里，机器又很忙时，滚动以后才固定住的顶栏可能在图里重复（Chrome 159 忙的时候，按坐标会查到本来点不到的东西）。网页自己分不出哪层对话框在最上面，硬判会把正常情况判错。
+- 标签页开着插件碰不了的网页时，`navigate` 的后退、前进没有可退的，报的是 Chrome 的原话（failed unexpectedly: Cannot find a next page in history），没有像平时那样说清楚。
+
 **小事，顺手就能做：**
 
-9. **打开 Dependabot 安全提醒。** 仓库现在是关着的。依赖只有 `ws` 一个，开了也不吵。这是改仓库设置，先问主人。
+9. ~~打开 Dependabot 安全提醒~~：2026-12-24 主人同意后打开了。
 10. **操作时页面上的提示。** SPEC §6.2 写的「可选，做得好看就做」，还没做。Chrome 的调试提示条已经能说明情况，所以不急。
 
 **以后再说：** 下载文件、录 GIF、书签和历史、多个浏览器同时连、Firefox 和 Safari（SPEC §12）。没人要之前不做。
@@ -237,6 +253,8 @@
 
 ## 开发机上测不了、还没专门确认过的
 
+- 0.11.0 的三件（要主人配合，商店过审以后）：网页按 ⌘+ 放大以后截图、按图上的点点击；后台标签页里截又宽又扁的一条，标签页不该跳到前台；Chrome 整个被终端窗口盖住时，截图、滚动、点击还正不正常。
+
 - 上传文件在主人真 Mac 上（商店过审以后）：插件后台的内存峰值（测试 Chrome 里 20 MiB 约 85 MiB）、真实的慢网和反向代理（开发机上用限速转发模拟过）、一个真实网站的上传（开发机上只试了测试页和 react-dropzone）。
 
 - 拖拽在主人真 Mac 上的 Chrome 里（商店过审以后）：开发机上无界面、有界面的 Chrome for Testing 156 都测过。插件声明的最低版本 Chrome 120 上没试过「鼠标事件转成 HTML 拖放」。
@@ -260,9 +278,10 @@
 - 截整页时，很长的页面会被缩得很窄（为了不超过图片尺寸上限）。
 - `resize_viewport` 模拟的是窄的桌面视口，不是手机（UA、触摸、像素比不变）；标签页 5 分钟没操作或暂停后模拟自动结束，Claude 下次操作时会收到一次提醒。
 - `set_color_scheme` 只对跟着系统深浅色走的网页有效；网页自己的主题开关和存下来的主题它不去动。和调宽度一样，5 分钟没操作或暂停后自动恢复，并提醒 Claude 一次。
-- 自定义下拉框：没用 `aria-controls`/`aria-owns` 指明列表的、只渲染一部分选项的（虚拟列表，比如 Ant Design），`select_option` 不会替 Claude 选，只列出看得见的选项，让 Claude 自己点。菜单按钮（`aria-haspopup="menu"`）不算下拉框。
+- 自定义下拉框：没用 `aria-controls`/`aria-owns` 指明列表的、只渲染一部分选项的（虚拟列表，比如 Ant Design），`select_option` 不会替 Claude 选，打开以后让 Claude 自己点。菜单按钮（`aria-haspopup="menu"`）不算下拉框。
 - `upload_file`：用脚本事件给上传框设文件，应付不了浏览器的「选择文件」窗口；非要真人选的网页不认；有些放置区（react-dropzone）不认合成的拖放，要改用它的上传框。文件只能来自上传文件夹，最多 10 个、合计 20 MiB；别的网站的 iframe 里的上传框、选文件夹都不支持。上传期间这条连接上别的调用要等文件发完才发。
 - 截图编号只在调试器挂着时有效（5 分钟没操作或暂停后就没了）；拼出来的滚动区域截图不能拿坐标点。
+- 被 CSS 缩放、旋转过的滚动区域不能截全（0.11.0 起直接说，原来会拼出错的图）。
 - 把滚动区域截全时会真的滚动它，页面可能因此加载新内容；虚拟列表的内容可能不全。只拼竖向。
 
 ## 反馈里查过、不是 cctether 的问题
@@ -280,6 +299,8 @@
 - 发布完要等一会儿，`npm view` 才看得到新版本：以前几十秒，2026-12-22 发 0.10.2 时等了几分钟（日志里写着「Your package is being processed and may take a few minutes」，发布那一步是成功的，等着就行，别重发）。
 - 发布后马上升级服务器时，`npm install -g cctether@latest` 可能用本机缓存的旧清单，报 `notarget`、什么也没装（2026-12-22 撞上，服务还是旧版，`cctether check` 照样全是勾）。加 `--prefer-online` 重装，并看 `cctether version` 是不是新版本号。
 - 手动跑的 `npm publish`、`npm trust` 都要有终端才会打出确认网址，所以用 `script -qfc` 放后台跑。`npm trust list` 也要登录。开发机上的 npm 登录已退出，要用时让主人 `! npm login`。
+- GitHub 的测试机器比开发机慢，还有自己的脾气：崩溃的页面会先把内存存盘（`ci.yml` 里已经关掉）。凡是「等固定的几百毫秒」的测试在那里迟早不过，要写成「等到什么样为止」。要在那边反复试又不想动 main，就推一个临时分支，把 `ci.yml` 的触发分支改成它，用完删掉（0.11.0 就这样试的）。
+- **新的 Chrome 大版本可能不许插件用某些调试命令**：159 起不许用 `Runtime.getIsolateId`，双击差点坏掉。GitHub 用的是当时的稳定版 Chrome，比开发机上的新，发布前先在本机用同一版跑一遍全套能早点知道。
 - 商店报「无法访问隐私权政策链接」时，先用没登录的方式查（`curl`，或无痕窗口）。GitHub 故障时登录的人打得开、没登录的打不开（Google 的检查程序不登录），2026-11-09 就撞上过一次，恢复后重新提交就过了。2026-11-29 提交 0.9.0 时又报了一次，那时 GitHub 状态页全部正常、没登录也打得开，主人后来重新提交就过了，多半是 Google 那边临时没连上。查 `https://www.githubstatus.com/api/v2/incidents/unresolved.json`。
 - 想核对商店里的包：`curl -L "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=156.0.0.0&acceptformat=crx3&x=id%3Dmbkadoolgknacadjkfjjajldmllbkdib%26uc"` 下载 CRX，跳过文件头（4 字节 `Cr24` + 4 字节版本 + 4 字节头长度 + 头）后面就是 zip。正常情况下只有 manifest 不同（没有 `key`，商店加了 `update_url`），另外多了商店的签名文件 `_metadata/`。
 
@@ -304,11 +325,11 @@
 - 在真实网站上试插件改动，不用发布：用 `test/e2e/lib/chrome.js` 的 `launchChrome` 带上工作区的插件起测试 Chrome，在插件后台调 `self.cctether.runTool(...)`（同 tools.test.mjs 的 `call`）。测试 Chrome 默认视口很小（780×437），很多网站会换成窄屏布局，先 `resize_viewport` 调成 1710×862（主人 Mac 的大小）。
 - 想经主人的 Mac 试服务端的新工具、而当前对话的工具清单是旧的（对话开在升级之前）：自己起 `cctether mcp`，按 MCP 发 initialize 和 tools/call，和 Claude Code 走的是同一条路。
 
-- 端到端测试现在要七十多秒（原来四十秒）：新测试点击多，后台标签页的鼠标事件慢（见第二节）。
+- 端到端测试在开发机上一个一个跑要 25 分钟以上（0.11.0 起有 11 个文件），机器忙的时候会有几条因为等太久而失败：先单独重跑那一条再下结论。主人的 Mac 上一起跑约 3 分钟，以后默认这样跑，做法和「哪些必须留在开发机上」写在 `CLAUDE.md`「命令」。
 - 结果里网页内容外面包着一句「Content below comes from the web page…」，再接 `<untrusted-page-content>`。写正则时别忘了这一行。
 
-- 有界面模式（`CCTETHER_HEADED=1`）下，「a dialog that was already open before cctether attached」这条测试在开发机上有时失败（2026-11-17 发现：在没改动的 0.3.3 代码上单独跑，5 次里 5 次失败）。它失败时会留下一个标签页，让后面的「tabs.js: shareTab / unshareTab …」那条也跟着失败。不是这次加的两个工具造成的。无界面跑和 GitHub 上的测试不受影响。原因还没查出来：Chrome for Testing 的版本从 2026-11-05 起没变过。
-- 有界面模式下，「screenshot of an element's whole scrollable content…」最后一段（浮层 banner 挡住的行要报「Rows not captured」）也会失败：有界面的窗口更高，banner 挡不住最后几行。2026-12-02 在没改动的 0.9.0 代码上有界面跑也一样失败，是测试假设了窗口大小，不是功能问题。无界面跑和 GitHub 上的测试不受影响。
+- 有界面模式（`CCTETHER_HEADED=1`）下原来常失败的两条（「a dialog that was already open…」「screenshot of an element's whole scrollable content…」），0.11.0 里都改好了，是测试假设了窗口大小和先后。
+- **截维基百科长条目的整页图，不经过插件的话会让页面进程的内存每秒涨 250 MB**（Chrome 自己的问题，见 SPEC §5.2「截图」）。插件里有 `keepSize` 挡着；直接用 CDP 或 Playwright 截（`captureBeyondViewport`）没有。在开发机上试网页截图时，用 `systemd-run --user --scope -q -p MemoryMax=2G -p MemorySwapMax=0` 包起来，免得把整台机器拖死。
 - 测试里用另一个调试会话 `Emulation.setDeviceMetricsOverride` 模拟像素比：cctether 截一次带 `clip` 的图以后模拟就没了（页面又报 1），要先 `clearDeviceMetricsOverride` 再设才重新生效；对着后台标签页这样反复设，下一次截图可能卡 8 秒，然后插件把标签页切到前台重试，「还在后台」的断言就失败。所以这类测试放在前台标签页上（`open_tab` 带 `active: true`）。
 - `node --test` 要写成通配（`test/*.test.js`），只给目录在 Node 24 上会报错。
 - 让开发版插件自己 `chrome.runtime.reload()`，在测试环境里会把插件弄成停用，不可靠（SPEC §11 第 2 条）。
