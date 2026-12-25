@@ -229,6 +229,8 @@ async function call(tool, args = {}, ago = 0) {
     .then((r) => ({ text: r.content.filter((c) => c.type === 'text').map((c) => c.text).join('\\n') }), (e) => ({ code: e.code, text: e.message }))`);
   return { ok: !r.code, code: null, ...r };
 }
+/** Until it is faded in: the last bit of the way its opacity reads as 1 already. */
+const fadedIn = async (el) => { while (!await inPage(`getComputedStyle(${el}).opacity === '1' && !${el}.getAnimations().length`)) await sleep(20); };
 async function ok(tool, args, ago) {
   const r = await call(tool, args, ago);
   assert.ok(r.ok, `${tool} ${js(args)} failed: ${r.code}: ${r.text}`);
@@ -342,6 +344,7 @@ test('a click at a point is not taken by a control that only comes up there with
     assert.match(await ok('click', { ref: refIn(one) }).catch((e) => (path === '/hover-script' ? 'Clicked button "Delete" at' : Promise.reject(e))), /^Clicked button "Delete" at/);
     await got();
     await ok('hover', at);
+    if (path === '/hover-fade') await fadedIn('document.querySelector(".acts")');
     const shot = Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
     assert.match(await ok('click', { ...at, screenshot: shot }), /of screenshot \d+\), on button "Delete"\.$/, path);
     assert.deepEqual(await got(), ['del'], path);
@@ -441,7 +444,7 @@ test('a point of a picture that shows a control is meant for it, also when that 
   const picture = async () => Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
   const hidden = async () => { while (await inPage('getComputedStyle(bar).opacity') !== '0') await sleep(50); };
   // (What is only just being faded in doesn't count as shown.)
-  const shown = async () => { while (!await inPage("getComputedStyle(bar).opacity === '1' && !bar.getAnimations().length")) await sleep(20); };
+  const shown = () => fadedIn('bar');
   const before = await picture();
   await ok('hover', at);
   await shown();
@@ -495,7 +498,7 @@ test('a control that another session has seen on a screenshot has not been shown
   const at = await middle('#del');
   const refused = /button "Delete" \(ref \d+\) came up there with the mouse/;
   assert.match(await as('one', 'click', at), refused);
-  while (await inPage('getComputedStyle(del.parentNode).opacity') !== '1') await sleep(100);
+  await fadedIn('del.parentNode');
   assert.match(await as('two', 'screenshot', {}), /screenshot \d+/);
   assert.match(await as('one', 'click', at), refused);
   assert.deepEqual(await got(), []);
@@ -514,7 +517,7 @@ test('a screenshot taken while a control is only just being faded in has not sho
   await ok('screenshot');
   assert.match(await fails('click', at, 'no_element'), /came up there with the mouse/);
   assert.deepEqual(await got(), []);
-  while (await inPage('getComputedStyle(del.parentNode).opacity') !== '1') await sleep(100);
+  await fadedIn('del.parentNode');
   await ok('screenshot');
   assert.match(await ok('click', at), /, on button "Delete"\.$/);
   assert.deepEqual(await got(), ['del']);
