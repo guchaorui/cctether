@@ -4,12 +4,21 @@
 
 ## 零、现在到哪了（先看这里）
 
-> **下一步（主人 2026-12-25 同意的顺序；在新窗口里做，从这里开始读）**：0.11.1 已经收尾，只差商店过审（主人上传）。
-> 1. **先做三个小功能，做完一起发 0.12.0**，每条的细节都在第二节的反馈里：`read_page` 能从某段文字开始读；`network_requests` 能只要正文；`type` 能从文件读内容。都要先写 SPEC §5.2，再动代码；方案先找 GPT 挑刺。插件和服务端都会改，商店要传新包。
-> 2. **之后再做，都要先想方案**：点「这一行的 Edit」；遮住页面上的机密；嵌在别的网站框里的代码编辑器。
-> 3. 2026-12-25 中午来的两条（`evaluate` 重名报错、框里的 PDF）还没排，Claude 建议把便宜的一步（报错和结果里说清楚怎么办）跟着 0.12.0 一起做，主人还没定。
+> **下一步**：0.12.0 已经收尾，只差商店过审（主人上传 `cctether-extension-0.12.0-store.zip`）。过审以后在主人的真 Mac 上试一遍（下面那一段的最后一条）。
+> - **之后可以做的，都要先想方案、由主人定**（细节在第二节）：点「这一行的 Edit」；遮住页面上的机密；嵌在别的网站框里的代码编辑器。
 
-> **2026-12-25 下午：0.11.1，拖动停在半路时的两件事**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传，过审以前主人的 Mac 上还是 0.11.0 的插件，配新的服务照常能用）。只改了插件。规则在 SPEC §5.2「拖拽 `drag`」和 §6.2，实验在 §11 第 24 条，经过在 §13 v0.32。
+> **2026-12-25 下午：0.12.0，三个小功能和两处说清楚**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。插件和服务都改了。规则在 SPEC §5.2「从某段文字读起、只要正文、`type` 读文件，和两处说清楚」，实验在 §11 第 25 条，经过在 §13 v0.33。
+> - **做了什么**：`read_page` 的 `from_text`；`network_requests` 的 `body: "only"`；`type` 的 `file`（从 `uploads/` 读）；`evaluate` 重名报错时说怎么办；框里的 PDF 说清楚是 PDF。
+> - **以后改这块要记住**：
+>   - **`from_text` 的查找不用正则**（`tools/util.js` 的 `comparable`、`placesOf`）：两边整理成统一写法再直接找。用正则试过，零宽字符、反斜杠、`&nbsp;` 都能让它卡死插件。
+>   - **哪些字是 cctether 写的，由页面库拼文字时打记号**（`page-scripts.js` 的 `said`、`theirs`、`unmark`）。清单、HTML、正文里加新的说明，要用 `said` 包起来，不然会被当成网页的字找到。
+>   - **服务端读文件的调用要占位置**（`server/src/mcp.js` 的 `takeTurn`）：`type`、`evaluate` 的 `file` 和 `upload_file` 读文件时，后面收到的调用排队。以后再有要先等一下才发的工具，也要占位置，不然后面的调用会先换掉当前标签页。
+>   - **`beforeLogin` 里找网址的规则是照 `server/src/logins.js` 抄的**，改一边要改另一边。
+>   - `frames()` 里现在也有 PDF 的 `embed`、`object`（`doc` 是 null，带 `pdf`）；只要真的框时用 `isFrameEl` 筛一下。
+> - **旧插件配新服务**：`type` 的 `file` 马上能用；`from_text`、`body: "only"` 会报参数错，并说插件比服务旧。2026-12-25 在主人的真 Mac 上（插件还是 0.11.1）试过 `type` 的 `file`（多行、缩进、中文、表情都对）和 `from_text` 的报错，都符合。
+> - **过审以后要在真 Mac 上看的**：随便开一个长网页，用 `from_text` 从中间读起；一个嵌着 PDF 的网页，看是不是说「这是 PDF」，在 PDF 上滚一下，截图看动没动。
+
+> **2026-12-25 下午：0.11.1，拖动停在半路时的两件事**（已发布：npm、GitHub Release、主人的服务器；商店当天过审，主人的 Mac 已自动更新）。只改了插件。规则在 SPEC §5.2「拖拽 `drag`」和 §6.2，实验在 §11 第 24 条，经过在 §13 v0.32。
 > - **拖到一半按暂停，主人自己的鼠标在那个页面上马上能用**（主人 2026-12-25 定：给「暂停以后什么都不发」开一个例外，只发一条「取消拖动」）。
 > - **修了一个会让整个 Chrome 崩溃的毛病**，0.7.0 加了 `drag` 起就有：拖动时网页卡住 10 秒以上，cctether 去取消拖动，Chrome 就崩。少见，可是一崩就是整个浏览器。是 Chrome 自己的毛病（160 才修好），绕开的办法是：**先断开调试、再连上去取消**。
 > - **以后改这块要记住**：不许用 `Input.cancelDragging`，也不许在拖的那个连接里发 `dragCancel`。要取消，就断开连接（`detach` 会自己收拾），或者调 `TabSession.freeMouse()`。
@@ -123,15 +132,15 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.11.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.11.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.11.1 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
-| Chrome 应用商店 | 0.11.0 | 2026-12-25 过审。0.11.1 的包等主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.11.1 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
-| 主人的 Mac | 商店版 0.11.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
+| 仓库 `main` | 0.12.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.12.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.12.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
+| Chrome 应用商店 | 0.11.1 | 2026-12-25 过审。0.12.0 的包等主人上传。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.12.0 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
+| 主人的 Mac | 商店版 0.11.1 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：0.11.1 时服务端 297 个，端到端 368 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.12.0 时服务端 311 个，端到端 378 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
