@@ -718,7 +718,8 @@ test('a service that hangs up at once: no wild loop, and every request is answer
 
 test('whatever happens in whatever order: one answer for each request, and none sent twice', async (t) => {
   const kinds = { service: 0, down: 0, lost: 0, dropped: 0 }; // how the requests ended
-  for (const seed of [1, 2, 3, 4, 5, 6]) {
+  // (How often each comes depends on how fast the computer is: on with it until there are enough.)
+  for (let seed = 1; seed <= 6 || (seed <= 40 && Object.values(kinds).some((n) => n < 5)); seed++) {
     let state = seed;
     const rnd = () => { state = (state * 1103515245 + 12345) % 2147483648; return state / 2147483648; };
     const sockets = [];

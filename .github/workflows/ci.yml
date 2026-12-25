@@ -55,6 +55,8 @@ jobs:
           "$RUNNER_TEMP/chrome-linux64/chrome" --version
       - name: Let Chrome use its sandbox (Ubuntu 24.04 restricts user namespaces)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Let a crashed page go at once (its memory would be written to a file first, which takes seconds)
+        run: sudo sysctl -w kernel.core_pattern=core
       - run: node --test test/e2e/*.test.mjs
 
   package:

@@ -647,8 +647,9 @@ test('typing stopped at any moment, into each thing that takes it in its own way
   await stopEverywhere('type', 'blink', { skip, acts: /callFunctionOn/, args: args('day.value = "2026-01-01"', { selector: '#day', text: '2026-02-02', clear: true }) });
 
   // A code editor in a tab in the background, reached by a click: cleared by keys, filled by a paste.
+  // (What it would only draw with the next frame is put there at once: frames are rare in the background.)
   tab = await newTab('/code-editor.html?ec');
-  const code = await stopEverywhere('type', 'blink', { skip, acts: /Input|callFunctionOn/, args: args('doc = "old"; draw()', { selector: '#ed', text: 'a {\n  b\n}', clear: true }) });
+  const code = await stopEverywhere('type', 'blink', { skip, acts: /Input|callFunctionOn/, args: args('doc = "old"; document.querySelector(".view-lines").innerHTML = "<div class=view-line>old</div>"', { selector: '#ed', text: 'a {\n  b\n}', clear: true }) });
   for (const m of [/mousePressed/, /startScreencast/, /rawKeyDown/]) assert.ok(code.some((x) => m.test(x)), `${m} in ${code.join(', ')}`);
 
   // A terminal: what it says was sent is what arrived, also when it stopped in the middle.
