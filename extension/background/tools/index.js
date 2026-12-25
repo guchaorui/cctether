@@ -310,7 +310,8 @@ async function runPageTool(def, args, ctx) {
   const gone = async (t) => {
     while (s?.scopeCheck) await s.scopeCheck; // (it has begun, and takes a moment)
     // (Without a session nobody else has looked since: what t says can be old by now.)
-    for (let n; !s && n !== scopeEventCount();) {
+    for (let n, i = 0; !s && !paused() && n !== scopeEventCount(); i++) {
+      if (i === 5 || (i && Date.now() > deadline)) throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tab.id} is still shared. Try again in a moment.`);
       n = scopeEventCount();
       t = await tabSummary(tab.id);
     }

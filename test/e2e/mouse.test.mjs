@@ -440,9 +440,11 @@ test('a point of a picture that shows a control is meant for it, also when that 
   const at = await middle('#full');
   const picture = async () => Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
   const hidden = async () => { while (await inPage('getComputedStyle(bar).opacity') !== '0') await sleep(50); };
+  // (What is only just being faded in doesn't count as shown.)
+  const shown = async () => { while (!await inPage("getComputedStyle(bar).opacity === '1' && !bar.getAnimations().length")) await sleep(20); };
   const before = await picture();
   await ok('hover', at);
-  await sleep(200);
+  await shown();
   const shows = await picture();
   await hidden();
   assert.match(await fails('click', { ...at, screenshot: before }, 'no_element'), /button "Full screen" \(ref \d+\) came up there with the mouse/);
@@ -455,7 +457,7 @@ test('a point of a picture that shows a control is meant for it, also when that 
   // Refused, looked again, and repeated without the number of the picture. (Other controls than that one still are refused.)
   await hidden();
   await fails('click', at, 'no_element');
-  await sleep(200); // (what is only just being faded in doesn't count as shown)
+  await shown();
   await picture();
   await hidden();
   assert.match(await ok('click', at), /^Clicked at \(\d+, \d+\), on button "Full screen"\.$/);

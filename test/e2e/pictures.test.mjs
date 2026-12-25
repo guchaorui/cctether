@@ -786,6 +786,14 @@ test('all of what scrolls in a box, in one picture: what stays in place meanwhil
   assert.doesNotMatch(over.text, /Rows not captured/, 'the page is shorter once its header floats');
   near(await blocksOf(over.image.data, 0.95, [0, 0, 255]), [0], 'the header');
   assert.equal((await blocksOf(over.image.data, 0.1, [0, 170, 0])).length, 6, 'the headings, not dimmed by the dialog');
+  // Chrome 159, when it is busy, now and then still finds something by a point there that is put aside.
+  await sw.evaluate(`(() => { const s = self.cctether.existingSession(${tab}); return s.send('Runtime.evaluate', { contextId: s.worldCtx, expression: \`{
+    const real = document.elementsFromPoint;
+    document.elementsFromPoint = (x, y) => { const r = cookie.getBoundingClientRect(); const hits = real.call(document, x, y);
+      return y >= r.top && y <= r.bottom && cookie.getAnimations().length ? [...hits.slice(0, -1), cookie, ...hits.slice(-1)] : hits; }; }\` }); })()`);
+  const found = await whole();
+  assert.equal(found.text.replace(/screenshot \d+/, ''), over.text.replace(/screenshot \d+/, ''));
+  near(await blocksOf(found.image.data, 0.95, [0, 0, 255]), [0], 'the header, also then');
   assert.equal(await page.evaluate('getComputedStyle(ask).opacity + getComputedStyle(ask, "::backdrop").opacity + document.getAnimations().length'), '110');
   await closeTabs(tab);
 });

@@ -1429,6 +1429,16 @@ test('stopped while it is found out why a call failed: the answer says nothing o
       await (how === 'pause' ? setPaused(false) : share(tab));
     }
   }
+  // Groups that change all the time: it is not looked at for ever, and then nothing is told either.
+  await sw.evaluate(`(() => { const { get } = chrome.tabs; self.getAgain = () => { chrome.tabs.get = get; };
+    chrome.tabs.get = async (id) => { const t = await get.call(chrome.tabs, id); if (id === ${tab}) { const g = await chrome.tabs.group({ tabIds: [${other}] }); await chrome.tabs.group({ tabIds: [${other}], groupId: t.groupId }); await new Promise((r) => setTimeout(r, 30)); } return t; };
+    return 1; })()`);
+  const t0 = Date.now();
+  r = await call('find', { tab, selector: '#go' }, S(12));
+  const took = Date.now() - t0;
+  await sw.evaluate('self.getAgain(), 1');
+  assert.ok(took < 5000, `${took} ms: ${r.text}`);
+  assert.doesNotMatch(r.text, /version/);
   await ok('close_tab', { tab: other }, S(12));
   await ok('close_tab', { tab }, S(12));
 });
@@ -1436,8 +1446,8 @@ test('stopped while it is found out why a call failed: the answer says nothing o
 test('a double click: the page says nothing between the two, so the second is not made', async () => {
   const tab = await newTab('/form?twice', { active: true });
   await ok('find', { tab, selector: '#go' }, S(12));
-  await hold('debugger.sendCommand Runtime.getIsolateId');
-  await shorterWaits((ms) => (ms > 5000 && ms <= 10_000 ? 300 : ms));
+  await hold('debugger.sendCommand Runtime.evaluate');
+  await shorterWaits((ms) => (ms > 5000 && ms <= 10_000 ? 2000 : ms));
   const r = await call('click', { tab, selector: '#go', click_count: 2 }, S(12));
   assert.equal(r.code, 'timeout', r.text);
   assert.match(r.text, /did not answer within .*\. 1 of 2 clicks was sent, the rest was not\. What was sent may still take effect/);
@@ -1648,14 +1658,15 @@ test('it is not known which frame is the page\'s, and one inside it goes to the 
   await ok('navigate', { tab, action: 'back' }, S(12));
   await inPage(tab, `new Promise((r) => { const f = self.twin = document.createElement('iframe'); f.onload = () => r(1); f.src = location.href; document.body.append(f); })`);
   assert.equal(await inPage(tab, 'self.twin.contentWindow.location.href'), url);
-  for (const guess of ['s.mainFrameId', "'another'"]) {
-    // Chrome gets the command only some time later, and the frame inside is there by then.
+  for (const [guess, slow] of [['s.mainFrameId', 'Page.navigateToHistoryEntry'], ["'another'", 'Page.navigateToHistoryEntry'], ["'another'", 'Page.getFrameTree']]) {
+    // Chrome gets the command only some time later, and the frame inside is there by then. Or it is only told late
+    // which frame is the page's.
     await sw.evaluate(`(() => {
       const s = self.cctether.existingSession(${tab});
       Object.assign(s, { likelyFrame: ${guess}, mainFrameId: null });
       const send = chrome.debugger.sendCommand;
       chrome.debugger.sendCommand = async function (target, method, ...a) {
-        if (method === 'Page.navigateToHistoryEntry') { self.asked = true; await new Promise((r) => setTimeout(r, 2500)); }
+        if (method === '${slow}') { self.asked = true; await new Promise((r) => setTimeout(r, 2500)); }
         return send.call(chrome.debugger, target, method, ...a);
       };
       self.asked = false;
@@ -1664,11 +1675,11 @@ test('it is not known which frame is the page\'s, and one inside it goes to the 
     })()`);
     const running = ok('navigate', { tab, action: 'forward', timeout_ms: 12_000 }, S(12)).then(async (r) => [r, await inPage(tab, 'location.hash')]);
     await until(() => sw.evaluate('self.asked'), 'the command');
-    await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#there'), 1");
+    if (slow !== 'Page.getFrameTree') await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#there'), 1");
     const [r, hash] = await running;
     await sw.evaluate('self.sendAgain(), 1');
-    assert.match(r, /^Went to \S+#there within the same page/, guess);
-    assert.equal(hash, '#there', `${guess}: the page itself is not there yet`);
+    assert.match(r, /^Went to \S+#there within the same page/, `${guess}, ${slow}`);
+    assert.equal(hash, '#there', `${guess}, ${slow}: the page itself is not there yet`);
     await inPage(tab, "self.twin.contentWindow.history.replaceState(null, '', '#'), 1");
     await ok('navigate', { tab, action: 'back' }, S(12));
   }

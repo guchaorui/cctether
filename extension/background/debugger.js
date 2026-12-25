@@ -479,8 +479,15 @@ class TabSession {
         const [method, params] = event;
         // Did the click before this one lead to another page? Chrome tells of that right before or right after
         // it has answered the click, but before the page answers anything else. (No answer: then it isn't known.)
+        // Asked in cctether's own world of that page, which goes with it. (Chrome 159 and later refuse some
+        // simpler questions to extensions, like Runtime.getIsolateId.)
         if (params.type === 'mousePressed' && params.clickCount > 1 && !together && !left && !this.dialog && !unanswered) {
-          const said = this.send('Runtime.getIsolateId', {}, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
+          const ask = { expression: '1', ...(this.worldCtx != null && { contextId: this.worldCtx }) };
+          const said = this.send('Runtime.evaluate', ask, { timeoutMs: Math.max(1, Math.min(maxMs, deadline + 1000 - Date.now())) }).catch((e) => {
+            if (e instanceof CdpError && /context|navigated/i.test(e.message)) {
+              left = true;
+              return;
+            }
             if (!e.noAnswer) throw e;
             if (this.dialog) return;
             const [n, all] = [params.clickCount - 1, Math.max(...events.map(([, p]) => p.clickCount ?? 0))];
@@ -617,6 +624,7 @@ class TabSession {
     let timer = null;
     let turn = 0; // of askTab(); another one if something has happened since
     let live = true; // until stop()
+    let checking = 0; // whose the news is that has just come (see navigatedWithinDocument)
     const answer = (id) => answers.get(id) ?? answers.set(id, {}).get(id);
     /** The news now is this: what the tab was to be asked about is over, or was the one before. */
     const news = (by, id) => {
@@ -660,6 +668,10 @@ class TabSession {
         const tab = await chrome.tabs.get(this.tabId).catch(() => null);
         if (turn !== mine) return;
         timer = null;
+        if (checking) {
+          askTab(ended, sure);
+          return;
+        }
         const loaded = tab?.status !== 'loading';
         const coming = comingsOf(this.tabId);
         const there = st.pending && coming > st.pendingFrom && (st.expected || this.closed || unsure || (!ended && (st.begun || loaded)));
@@ -776,11 +788,13 @@ class TabSession {
           }
           // The guess can be wrong. By now the page can say which frame is its own.
           if (unsure && st.expected && p.url === goal && !this.mainFrameId) {
-            this.refreshFrame().then(() => {
+            checking++;
+            this.refreshFrame().catch(() => {}).then(() => {
+              checking--;
               if (!live || !st.expected || !this.isMain(p.frameId)) return;
               within(p.url);
               look();
-            }, () => {});
+            });
           }
           return;
         case 'Page.domContentEventFired':
