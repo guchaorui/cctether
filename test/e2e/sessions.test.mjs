@@ -926,15 +926,19 @@ test('a call that changes the tab without the debugger, stopped at any moment', 
   assert.equal(await tabUrl(id), 'about:blank');
 });
 
-test('a screenshot that would bring the tab to the front, stopped at any moment', async () => {
+test('a screenshot that would bring the tab to the front, stopped at any moment', async (t) => {
   // As if Chrome painted nothing for a tab in the background: the picture comes once it is in front.
   await sw.evaluate(`self.realSend = chrome.debugger.sendCommand;
     chrome.debugger.sendCommand = (t, method, ...a) => (method === 'Page.captureScreenshot' && !self.trace.calls.includes('tabs.update')
       ? (async () => {
+        const { calls } = self.trace; // (of this call: one that was stopped must not go on in the next)
+        const picture = self.realSend(t, method, ...a); // (noted when it is asked for, not once it comes)
+        picture.catch(() => {});
         self.waiting = true;
-        while (!self.trace.calls.includes('tabs.update')) await new Promise((r) => { setTimeout(r, 10); });
-        return self.realSend(t, method, ...a);
+        while (!calls.includes('tabs.update') && chrome.debugger.sendCommand !== self.realSend) await new Promise((r) => { setTimeout(r, 10); });
+        return picture;
       })() : self.realSend(t, method, ...a)); true`);
+  t.after(() => sw.evaluate('chrome.debugger.sendCommand = self.realSend, true')); // or the tests after it fail too
   const tab = await newTab('/form');
   // While it is still waiting for the first image.
   await shorterWaits((ms) => (ms === 8000 ? 300 : ms));
@@ -954,7 +958,6 @@ test('a screenshot that would bring the tab to the front, stopped at any moment'
   };
   const moments = await stopEverywhere('screenshot', 'blink', { args, acts: /^tabs\.update$/, skip: /^debugger/, looks: true });
   assert.ok(moments.includes('tabs.update'), moments.join(', '));
-  await sw.evaluate('chrome.debugger.sendCommand = self.realSend, true');
 });
 
 test('while it is being checked whether a tab is still shared, nothing is sent to it; the check of one tab does not wait for another', async () => {
