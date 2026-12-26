@@ -8,8 +8,17 @@
 > - 从第二节「`click` 没法说『这一行的 Edit』」那一条读起：起因、现在的代码做到哪、方案要回答的问题都在那里。
 > - 顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
-> - 0.12.0 已经全部收尾：商店 2026-12-25 过审，主人的真 Mac 上也试过了，没有等着的事。
-> - **2026-12-26 又来了三条反馈**，都查过原因，方案 GPT 挑过刺，**等主人定做不做、排在前面还是后面**，还没写代码：见第二节「2026-12-26 的反馈」。
+> - 等着的事：0.13.0 的商店包等主人上传；`wait_for` 那条反馈的方案等主人定（第二节「2026-12-26 傍晚的反馈」）。
+
+> **2026-12-26：0.13.0，用过不止一页就要写明是哪一页，`find` 按网址找时的提示**（已发布：npm、GitHub Release、主人的服务器；商店的新包等主人上传，过审前主人的 Mac 上还是 0.12.0，新规则没生效）。规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」，实验在 §11 第 26 条，经过在 §13 v0.34。新东西都在插件里，服务端只改了工具说明。
+> - **起因**：主对话和它派出去的几个 agent 同时用浏览器，主对话漏写了一次 `tab`，落到了别的 agent 的页上。分不出调用是哪个 agent 发的。
+> - **以后改这块要记住**（都在 `extension/background/tabs.js`）：
+>   - 每个会话记着 `used`（用过哪些页，只增不减，用的时候再看哪些还共享着）；正在选页的调用先记在 `choosing` 里，**要在第一个 `await` 之前记**，选好了或失败了再撤。以后有新的会换当前页的工具，也要这样。
+>   - 按调用到来那一刻算（`inUse` 一次取齐当前页和别的页），后来别的调用选了另一页不影响它。不要改成执行前再查一遍，会误拒。
+>   - 拿标签页编号比较之前，先想到 Chrome 可能换过编号（`idNow`、`replacedBy`）。
+>   - 写端到端测试时：同一个会话用过两页以后，每次都要写 `tab`。
+> - **发布时出过的错**：GitHub 上的测试没过，标签却推了（只打印了结论，没核对），赶在发布前取消，npm 上没出去。第三节第 2 步的命令现在会自己核对。没过的是测试自己的计时毛病，0.12.0 也有（`c76dc5d` 修了），所以没换版本号，重跑了那次发布。标签 `v0.13.0` 在修正之前的那个提交上，插件和服务端的代码一样。
+> - **过审后要在真 Mac 上看的**：几个 agent 同时用时漏写 `tab` 会不会被拦；在谷歌结果页上 `find` 的提示对不对（别把账号信息记下来）。
 
 > **2026-12-25 下午：0.12.0，三个小功能和两处说清楚**（已发布：npm、GitHub Release、主人的服务器；商店当天过审，主人的 Mac 已自动更新）。插件和服务都改了。规则在 SPEC §5.2「从某段文字读起、只要正文、`type` 读文件，和两处说清楚」，实验在 §11 第 25 条，经过在 §13 v0.33。
 > - **做了什么**：`read_page` 的 `from_text`；`network_requests` 的 `body: "only"`；`type` 的 `file`（从 `uploads/` 读）；`evaluate` 重名报错时说怎么办；框里的 PDF 说清楚是 PDF。
@@ -140,15 +149,15 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.12.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.12.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.12.0 | 附插件 zip、npm 包和校验和；两个插件 zip 和本地打的一致（2026-12-25 核对过） |
+| 仓库 `main` | 0.13.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.13.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.13.0 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-26 核对过） |
 | Chrome 应用商店 | 0.12.0 | 2026-12-25 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.12.0 | 2026-12-25 从 npm 装的，`cctether check` 全过 |
+| 主人的服务器 | 0.13.0 | 2026-12-26 从 npm 装的，`cctether check` 全过 |
 | 主人的 Mac | 商店版 0.12.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：0.12.0 时服务端 311 个，端到端 378 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.13.0 时服务端 311 个，端到端 382 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
@@ -253,18 +262,25 @@
 - ~~`evaluate` 重名就报错，不知道怎么办~~：只做了把话说清楚（整段放进 `{ … }`）。没改成每次放在单独的一层里执行：上一次的变量下一次还能用，可能有人正靠它。
 - ~~嵌在框里的 PDF 读不到，也不说是 PDF~~：只做了说清楚。真要读 PDF 的文字，插件零依赖做不了；放在服务端要加解析 PDF 的包，还要想清楚带登录的文件怎么拿，主人没说要。
 
-**2026-12-26 的反馈（另一个项目的 Claude，主人转来；原因都查了，方案等主人定，还没写代码）：**
+**2026-12-26 的反馈（另一个项目的 Claude，主人转来，0.13.0 做了前两条，规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」）：**
 
-- **几个 agent 同时用浏览器，漏写 `tab` 的那次落到了别人的标签页**。主对话开了一页，不写 `tab` 用了几次；几秒里子 agent 写明 `tab` 用了别的页，当前标签页跟着换了，主对话下一次不写 `tab` 的 `evaluate` 就落在那边。
-  - 分不出是谁：实测 Claude Code 2.1.358 发来的 `tools/call`，`_meta` 里只有 `claudecode/toolUseId` 和 `progressToken`，没有 agent 的标识。服务给客户端的说明里早有「各自写明 `tab`」，光靠提醒不够。
-  - **方案**：没写 `tab` 时，这个会话 30 分钟内还用过别的、现在仍共享着的标签页，就不做，列出是哪几页，让它从现在起每次都写明。只看不动的工具也一样。一直只用一页的会话和以前一样。
-  - 用三周的真实记录回放（24 个会话，2120 次调用，229 次没写 `tab`）：会拒绝 6 次。4 次在出事的那个会话里（1 次真落错，3 次碰巧没错），2 次是只有一个 agent、刚 `open_tab` 完的误伤。
-  - **放在插件里做**（`tabs.js` 的 `current`、`resolveTab`），不放服务端。原来想放服务端（不用等商店审核），GPT 指出服务端只能猜：不写 `tab` 时插件自己选中的页它不知道；`open_tab` 还没返回，当前页就已经换了；服务重启记录就没了；要从结果文字里取编号。插件本来就知道这些。
-  - 写的时候要管到（GPT 提的）：不写 `tab` 的使用也要刷新那一页的时间；开始选页就记，不等做完；自己关掉当前页以后，还用过别的页的，下一次要写明 `tab`，不能退回去挑前台那页；`mute_tab` 不算换页，选页以前就失败的不算；记录跟着 `chrome.storage.session` 存，Chrome 换编号时跟着换。
-- **`find` 按网址找链接，先返回了右上角的账号按钮**：选择器是 `a[href*="某网站"]`，在谷歌结果页上，账号按钮的退出链接 `?` 后面带着当前网页的网址，所以也对上了。匹配没错；账号名和邮箱在它的 `aria-label` 里，`find` 照例列出来。
-  - **方案**：列出的链接只在 `?` 或 `#` 后面含那段字时，结果里说是哪几个编号，建议用 `a[href^="https://某网站/"]`。只认简单的 `href*=`，写法复杂的不提示；用完整的 `href` 判断（结果里的截到 120 字）。要写 CSS 解析才做得到的就不做。
-  - 不单独遮账号信息：`read_page` 和截图一样看得到，只遮 `find` 会让人以为遮住了。归到上面「遮住页面上的机密」一起想。
-- **谷歌趋势的折线图截出来是空白**：没复现，不改代码。那次在打开约 6 秒时截了一张，之前约 2 秒读到的文字里也没有图表数据（画好以后是有的），多半是网页还没画完。2026-12-26 在主人的真 Mac 上用同一个网址、后台标签页重开，图是完整的。再遇到时，在同一次加载里隔几秒连着截，才分得清是没画还是没拍到。
+- ~~几个 agent 同时用浏览器，漏写 `tab` 的那次落到了别人的标签页~~：用过不止一页，就要写明 `tab`。
+- ~~`find` 按网址找链接，先返回了右上角的账号按钮~~：结果里会指出哪些链接只在参数里提到那个网站。账号信息没有单独遮：`read_page` 和截图一样看得到，归到上面「遮住页面上的机密」一起想。
+- **谷歌趋势的折线图截出来是空白**：没复现，没改。多半是截早了，经过在 SPEC §11 第 26 条。再遇到时，在同一次加载里隔几秒连着截，才分得清是没画还是没拍到。
+
+**2026-12-26 傍晚的反馈（同一个项目的 Claude，主人转来；原因查了，方案改过一稿，等主人定，还没写代码）：**
+
+- **`wait_for` 说等到了，截图上却还没变**，建议它说明找到的字看不看得见。
+  - **原因不是看不看得见，是截图拍早了**：两个调用写在同一条消息里，都标了只读，Claude Code 就同时跑。`wait_for` 等了 11 秒才等到，截图在第 3 秒就拍完了，两个结果一起交回去。`wait_for` 没说错。
+  - 最近三周 54 次等待里，有 13 次旁边的截图（11）或读页面（2）比等待早 0.3 秒以上拿到，最多早 30 秒。两次发出最多隔 3.4 秒。
+  - **方案（只改服务端 `server/src/mcp.js`，不用传商店）**：等待还没结果时，5 秒内跟着来的 `screenshot`、`read_page`、`find`，如果和它写的是同一个 `tab`（或者两边都没写），就等它有了结果（等到、超时、出错都算）再发给插件，结果里注明是在等待之后做的。
+  - **GPT 挑刺后改的，做的时候别丢**：
+    - 几个 `wait_for` 之间不排队，不然短暂出现的字会错过，时间也会叠加。
+    - **只在两边的 `tab` 一样时才排**。扣住一个写明了别的页的读取，插件就不知道这个会话用了第二页，后面没写 `tab` 的点击会绕过 0.13.0 的保护。
+    - 和 `takeTurn` 分开：调用到来时、第一个 `await` 之前就记下要等哪几个，后来的等待不算进去；排队的读取也不占 `takeTurn` 的位置。
+    - 取消等待就马上放行；取消排队的读取就不再发出去；排队期间换了浏览器连接就报错；会话关了就丢掉没发的。
+    - 看控制台和网络请求的不排：等不到的时候正要靠它们查原因。
+  - 不做「看不看得见」：治不了这次的问题，字在画面外或被弹窗盖住时还会误导。
 
 **0.12.0 审查时发现、没修的小事**（以前就这样）：
 
@@ -293,8 +309,14 @@
 ## 三、发新版本的步骤
 
 1. `server/package.json`、`server/package-lock.json`、`extension/manifest.json` 的版本号一起加；测试全过；提交、push。
-2. 确认这件事已经做完（测试全过、GPT 复审过、GitHub 上的测试过）。主人 2026-11-26 起授权做完就直接发，不用再问。推标签：`git tag -a v<版本号> -m "cctether <版本号>" && git push origin v<版本号>`。这一推就会发布：GitHub Actions 跑全部测试，通过后用可信发布发到 npm（不用登录，也不用点确认），再建 Release 草稿。
-3. 核对：`SHA256SUMS` 和本地 `node scripts/pack-extension.mjs`、`--flat` 打出来的一样，npm 包的 sha1 和 `npm view cctether@<版本号> dist.shasum` 一样。写说明，发布：`gh release edit v<版本号> --notes-file ... --draft=false --latest`。
+2. 确认这件事已经做完（测试全过、GPT 复审过、GitHub 上的测试过）。主人 2026-11-26 起授权做完就直接发，不用再问。推标签（**让命令自己核对 GitHub 上的结论**，没通过就停；2026-12-26 只把结论打印出来、没核对，测试没过也推了 `v0.13.0`，赶在发布前取消了）：
+   ```
+   v=<版本号>; c=$(git rev-parse HEAD)
+   [ "$(gh run list --workflow ci.yml --commit "$c" --limit 1 --json conclusion -q '.[0].conclusion')" = success ] \
+     && git tag -a "v$v" -m "cctether $v" "$c" && git push origin "v$v" || echo "没有推标签"
+   ```
+   这一推就会发布：GitHub Actions 跑全部测试，通过后用可信发布发到 npm（不用登录，也不用点确认），再建 Release 草稿。
+3. 核对（在标签那个提交上打：zip 里记着最后一次提交的时间，后面又提交过就对不上）：`SHA256SUMS` 和本地 `node scripts/pack-extension.mjs`、`--flat` 打出来的一样，npm 包的 sha1 和 `npm view cctether@<版本号> dist.shasum` 一样。写说明，发布：`gh release edit v<版本号> --notes-file ... --draft=false --latest`。
 4. 插件代码改了的话：让主人照 `store/README.zh-CN.md` 末尾上传新的 `-store.zip`、提交审核。只改了服务端就不用，商店版可以落后。
 5. 升级主人的服务器（`npm install -g cctether@latest && systemctl --user restart cctether`），跑 `cctether check`。要回退：把 `latest` 换成旧版本号，再重启。
 
