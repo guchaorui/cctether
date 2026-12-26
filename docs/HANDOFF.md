@@ -8,7 +8,7 @@
 > - 从第二节「`click` 没法说『这一行的 Edit』」那一条读起：起因、现在的代码做到哪、方案要回答的问题都在那里。
 > - 顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
-> - 等着的事：商店的 0.13.1 主人 2026-12-26 已提交，在等过审（插件和 0.13.0 一样）。主人说过审了，就在真 Mac 上看下面 0.13.0 那段「过审后要在真 Mac 上看的」两条，再把第零节表格里商店和 Mac 的版本改过来。
+> - 0.13.0 和 0.13.1 已经全部收尾：商店 2026-12-26 过审，主人的真 Mac 上也试过了，没有等着的事。
 
 > **2026-12-26 晚上：0.13.1，和 `wait_for` 一起发出的截图、读取，等它有了结果再做**（已发布：npm、GitHub Release、主人的服务器；当天在主人的真 Mac 上试过，等了 12 秒，截图是等到之后的样子）。只改服务端。规则在 SPEC §5.2「紧跟着 `wait_for` 来的截图和读取」，经过在 §13 v0.35，测试在 `server/test/after-wait.test.js`。
 > - **起因**：`wait_for` 说等到了，截图却还没变。两个都标了只读，Claude Code 同时跑，截图在等到之前 8 秒就拍完了。
@@ -17,7 +17,7 @@
 >   - 要等哪几个，在第一个 `await` 之前记下；取消、断开、当前页可能换了，在马上要发送时才判断。
 > - **没查清的小事**：`daemon.test.js` 的「survives a service restart」在开发机负载 14 时没过一次，之后 8 次都过。多半是 `status` 最多等 3 秒超时了，没复现，没改。
 
-> **2026-12-26：0.13.0，用过不止一页就要写明是哪一页，`find` 按网址找时的提示**（已发布：npm、GitHub Release、主人的服务器；商店随 0.13.1 一起传，过审前主人的 Mac 上还是 0.12.0，新规则没生效）。规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」，实验在 §11 第 26 条，经过在 §13 v0.34。新东西都在插件里，服务端只改了工具说明。
+> **2026-12-26：0.13.0，用过不止一页就要写明是哪一页，`find` 按网址找时的提示**（已发布：npm、GitHub Release、主人的服务器；商店随 0.13.1 一起过审）。规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」，实验在 §11 第 26 条，经过在 §13 v0.34。新东西都在插件里，服务端只改了工具说明。
 > - **起因**：主对话和它派出去的几个 agent 同时用浏览器，主对话漏写了一次 `tab`，落到了别的 agent 的页上。分不出调用是哪个 agent 发的。
 > - **以后改这块要记住**（都在 `extension/background/tabs.js`）：
 >   - 每个会话记着 `used`（用过哪些页，只增不减，用的时候再看哪些还共享着）；正在选页的调用先记在 `choosing` 里，**要在第一个 `await` 之前记**，选好了或失败了再撤。以后有新的会换当前页的工具，也要这样。
@@ -25,7 +25,7 @@
 >   - 拿标签页编号比较之前，先想到 Chrome 可能换过编号（`idNow`、`replacedBy`）。
 >   - 写端到端测试时：同一个会话用过两页以后，每次都要写 `tab`。
 > - **发布时出过的错**：GitHub 上的测试没过，标签却推了（只打印了结论，没核对），赶在发布前取消，npm 上没出去。第三节第 2 步的命令现在会自己核对。没过的是测试自己的计时毛病，0.12.0 也有（`c76dc5d` 修了），所以没换版本号，重跑了那次发布。标签 `v0.13.0` 在修正之前的那个提交上，插件和服务端的代码一样。
-> - **过审后要在真 Mac 上看的**：几个 agent 同时用时漏写 `tab` 会不会被拦；在谷歌结果页上 `find` 的提示对不对（别把账号信息记下来）。
+> - **2026-12-26 过审后在主人的真 Mac 上试过，都对**：同一个对话开两页，漏写 `tab` 的被拦下并列出是哪两页，关掉一页后又可以不写；谷歌结果页上 `find` 指出了只在参数里提到的链接，照提示的写法找到了真正的链接。账号按钮是用脚本单独核对的（排第一，也只在参数里提到），没有让 `find` 列出它，免得读出账号信息。没有真的派几个 agent 一起试：它们共用一个会话，对插件来说和一个对话用两页是一样的。
 
 > **2026-12-25 下午：0.12.0，三个小功能和两处说清楚**（已发布：npm、GitHub Release、主人的服务器；商店当天过审，主人的 Mac 已自动更新）。插件和服务都改了。规则在 SPEC §5.2「从某段文字读起、只要正文、`type` 读文件，和两处说清楚」，实验在 §11 第 25 条，经过在 §13 v0.33。
 > - **做了什么**：`read_page` 的 `from_text`；`network_requests` 的 `body: "only"`；`type` 的 `file`（从 `uploads/` 读）；`evaluate` 重名报错时说怎么办；框里的 PDF 说清楚是 PDF。
@@ -159,9 +159,9 @@
 | 仓库 `main` | 0.13.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
 | npm（`cctether`） | 0.13.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
 | GitHub Release | v0.13.1 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-26 核对过） |
-| Chrome 应用商店 | 0.12.0 | 2026-12-25 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| Chrome 应用商店 | 0.13.1 | 2026-12-26 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
 | 主人的服务器 | 0.13.1 | 2026-12-26 从 npm 装的，`cctether check` 全过 |
-| 主人的 Mac | 商店版 0.12.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
+| 主人的 Mac | 商店版 0.13.1 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
 - **测试**：0.13.1 时服务端 325 个，端到端 383 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
