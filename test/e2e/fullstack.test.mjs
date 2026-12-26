@@ -118,6 +118,9 @@ before(async () => {
         <button id="go" onclick="document.getElementById('out').textContent = 'Hello ' + document.getElementById('email').value; console.log('clicked go')">Go</button>
         <p id="out"></p>
         <script>console.warn('form page loaded')</script>`);
+    } else if (req.url.startsWith('/slow')) {
+      res.end(`<!doctype html><title>Slow page</title><h1 id="state">Testing</h1>
+        <script>setTimeout(() => { document.getElementById('state').textContent = 'Request sent'; }, 2500);</script>`);
     } else if (req.url.startsWith('/upload')) {
       res.end(`<!doctype html><title>Upload page</title>
         <input type="file" id="f" multiple>
@@ -356,6 +359,20 @@ test('type file: a text from the uploads directory gets into the field, over the
   const no = await mcp.call('type', { tab, selector: '#long', file: '../config.json' });
   assert.match(text(no), /^Nothing was typed: .*is a path/);
   assert.match(text(await mcp.call('type', { tab, selector: '#long' })), /^Pass `text` \(what to type\) or `file`\./);
+  await mcp.call('close_tab', { tab });
+});
+
+test('what is read along with a wait_for shows the page as it is after it', async () => {
+  // As Claude Code sends them for two calls in one message: the second without waiting for the first.
+  const tab = Number(text(await mcp.call('open_tab', { url: `${base}/slow` })).match(/tab (\d+)/)[1]);
+  const [waited, read, shot] = await Promise.all([
+    mcp.call('wait_for', { tab, text: 'Request sent' }), mcp.call('read_page', { tab }), mcp.call('screenshot', { tab }),
+  ]);
+  assert.match(text(waited), /Found the text "Request sent" after/);
+  assert.match(text(read), /Request sent/);
+  assert.doesNotMatch(text(read), /Testing/);
+  for (const r of [read, shot]) assert.match(text(r), /once the wait_for sent just before it had ended/);
+  assert.equal(shot.content[0].type, 'image');
   await mcp.call('close_tab', { tab });
 });
 

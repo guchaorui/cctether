@@ -171,9 +171,10 @@ export class Gateway extends EventEmitter {
 
   /**
    * Run a tool in the browser. `session`: which client session it comes from, for the extension.
+   * `onSent`: called once the call goes out (at once, unless a large message is being sent).
    * @returns {Promise<{ ok: true, data: any } | { ok: false, error: { code: string, message: string } }>}
    */
-  call(tool, args, timeoutMs, { session, connection, fragments = false, signal } = {}) {
+  call(tool, args, timeoutMs, { session, connection, fragments = false, signal, onSent } = {}) {
     if (!this.#browser) {
       return Promise.reject(new GatewayError('no_browser', 'No browser is connected.'));
     }
@@ -181,7 +182,7 @@ export class Gateway extends EventEmitter {
     if (connection !== undefined && connection !== this.#browser) {
       return Promise.reject(new GatewayError('disconnected', 'The browser connection changed while cctether was preparing the call, so nothing was run.'));
     }
-    return this.#browser.call(tool, args, timeoutMs, { session, fragments, signal });
+    return this.#browser.call(tool, args, timeoutMs, { session, fragments, signal, onSent });
   }
 
   async close() {
@@ -412,7 +413,7 @@ export class BrowserConnection extends EventEmitter {
    * not sent (or, part sent, the connection is dropped); after, the extension is told, and the
    * answer says whether it stopped in time.
    */
-  call(tool, args, timeoutMs, { session, fragments = false, signal } = {}) {
+  call(tool, args, timeoutMs, { session, fragments = false, signal, onSent } = {}) {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       if (this.#closed || this.#leaving) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
@@ -469,7 +470,7 @@ export class BrowserConnection extends EventEmitter {
         try { this.#send({ t: 'cancel', id }); } catch { /* closed */ }
       }, { once: true });
       if (slices) this.#sendFragments(slices, sending);
-      else this.#queue(plain, false, id);
+      else this.#queue(plain, false, id, onSent);
     });
   }
 
@@ -510,12 +511,13 @@ export class BrowserConnection extends EventEmitter {
   }
 
   /** Seal and send now, or (while fragments go out, except a pong) once they are all sent. */
-  #queue(plain, urgent, id) {
+  #queue(plain, urgent, id, onSent) {
     if (this.#fragmenting && !urgent) {
-      this.#held.push({ plain, id });
+      this.#held.push({ plain, id, onSent });
       return;
     }
     this.#sealAndSend(plain);
+    onSent?.();
   }
 
   #sealAndSend(plain) {
@@ -549,7 +551,7 @@ export class BrowserConnection extends EventEmitter {
       if (this.#closed) return;
       // A call is sent only if its caller is still waiting for it.
       if (h.id !== undefined && !this.#pending.has(h.id)) continue;
-      this.#queue(h.plain, false);
+      this.#queue(h.plain, false, h.id, h.onSent);
     }
   }
 

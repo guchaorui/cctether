@@ -36,6 +36,17 @@ const RECONNECTING = [
  */
 const OTHER_SESSION_MS = 30 * 60_000;
 
+/**
+ * Claude Code runs calls of one message at the same time if they only look. A picture asked for
+ * along with a wait_for would then show the page as it was before what was waited for (SPEC §5.2).
+ */
+const AFTER_WAIT = new Set(['screenshot', 'read_page', 'find']);
+/** Calls of one message come this soon after each other; later ones are another agent's, say. */
+const WITH_WAIT_MS = 5000;
+const WAITED = '(This was done once the wait_for sent just before it had ended.)';
+
+const CANCELLED = 'Cancelled. Nothing was done.';
+
 /** The longest line the service reads. */
 export const MAX_LINE = 4 * 1024 * 1024;
 
@@ -138,8 +149,9 @@ export function createMcpSession({
     return r;
   }
 
-  /** Uploads in progress in this session, by JSON-RPC request id: the client may cancel them. */
-  const uploadsInFlight = new Map();
+  /** What to do if the client cancels a request that is under way, by its JSON-RPC id. */
+  const onCancel = new Map();
+  const cancelKey = (requestId) => (requestId === undefined ? null : JSON.stringify(requestId));
 
   /**
    * upload_file (SPEC §5.2): the service reads the files and sends their contents, in fragments,
@@ -159,8 +171,8 @@ export function createMcpSession({
     if (uploads.busy) return { result: errorResult('Another upload is in progress (one at a time). Try again when it is done.') };
     uploads.busy = true;
     const cancel = new AbortController();
-    const key = requestId === undefined ? null : JSON.stringify(requestId);
-    if (key) uploadsInFlight.set(key, cancel);
+    const key = cancelKey(requestId);
+    if (key) onCancel.set(key, () => cancel.abort());
     try {
       let files;
       try {
@@ -195,7 +207,7 @@ export function createMcpSession({
       return { result: { content: sanitizeContent(r.data?.content) } };
     } finally {
       uploads.busy = false;
-      if (key) uploadsInFlight.delete(key);
+      if (key) onCancel.delete(key);
     }
   }
 
@@ -212,6 +224,39 @@ export function createMcpSession({
     };
     // A call that is refused at once must not let the next ones past those before it.
     return () => { if (before) before.then(release); else release(); };
+  }
+
+  /** The wait_for calls under way: { tab, at, out (the extension has got it), over (a promise), end() }. */
+  const waits = new Set();
+  /** How many calls came that may have changed the session's current tab. */
+  let tabChoices = 0;
+  /** The calls that came right after a wait_for and are not answered yet (holdBack). */
+  const holds = new Set();
+
+  function startWait(tab) {
+    const w = { tab, at: now(), out: false };
+    w.over = new Promise((r) => { w.end = () => { waits.delete(w); r(); }; });
+    waits.add(w);
+    return w;
+  }
+
+  /**
+   * What to know about a call that came right after the waits `after`. stop(): it is not to be made
+   * any more. Until the extension has got it (out) that works, also while it waits behind a large
+   * upload: a screenshot nobody gets would count as having shown what is on it.
+   */
+  function holdBack(after, key) {
+    const h = { after, choices: tabChoices, out: false, cancelled: false, quit: new AbortController() };
+    h.stopped = new Promise((r) => {
+      h.stop = () => {
+        h.cancelled = true;
+        r();
+        if (!h.out) h.quit.abort();
+      };
+    });
+    if (key) onCancel.set(key, h.stop);
+    holds.add(h);
+    return h;
   }
 
   async function callTool(params, requestId) {
@@ -231,19 +276,50 @@ export function createMcpSession({
     const reads = !!takes && (name === 'upload_file' || 'file' in args || !(takes in args));
     const before = turn;
     const sent = reads ? takeTurn() : () => {};
+    // All of this before anything is awaited: what counts is what was there when the call came.
+    // (Only with the same `tab`: held back, a call that names another one would leave the
+    // extension not knowing that this session uses more than one.)
+    const after = AFTER_WAIT.has(name) ? [...waits].filter((w) => w.tab === args.tab && now() - w.at <= WITH_WAIT_MS) : [];
+    if (args.tab !== undefined || name === 'open_tab' || name === 'close_tab') tabChoices++;
+    const key = cancelKey(requestId);
+    const wait = name === 'wait_for' ? startWait(args.tab) : null;
+    if (wait && key) onCancel.set(key, wait.end);
+    const hold = after.length ? holdBack(after, key) : null;
     try {
       if (name === 'upload_file') return await uploadFile(tool, args, requestId, { before, sent });
-      return await sendCall(tool, name, args, { reads, before, sent });
+      return await sendCall(tool, name, args, { reads, before, wait, hold, sent });
     } finally {
       sent();
+      wait?.end();
+      holds.delete(hold);
+      if (key && (wait || hold)) onCancel.delete(key);
     }
   }
 
-  /** callTool's second half. before: what to wait for first; sent(): this call is out, the next ones may follow. */
-  async function sendCall(tool, name, args, { reads, before, sent }) {
-    let pinned; // for `file`: the browser connection when the call came, the only one it may go to
-    if ('file' in args && reads) pinned = browser?.browser ?? null;
+  /**
+   * callTool's second half. before: what to wait for first; wait: if this is a wait_for; hold: if
+   * it came right after one; sent(): this call is out, the next ones may follow.
+   */
+  async function sendCall(tool, name, args, { reads, before, wait, hold, sent }) {
+    let pinned; // the browser connection when the call came, the only one it may go to: for `file`, and if held back
+    if (('file' in args && reads) || hold) pinned = browser?.browser ?? null;
     if (before) await before;
+    let waited = false;
+    if (hold) {
+      // One the extension hasn't got yet (a large upload is going out) holds nothing back: should
+      // it never get there, a click without `tab` that came later would be there before this call,
+      // and the extension would not know yet that this session uses another tab.
+      const over = hold.after.filter((w) => w.out).map((w) => w.over);
+      if (over.length) {
+        await Promise.race([Promise.all(over), hold.stopped]);
+        waited = true;
+      }
+      // Only now, right before it is sent: all of this can happen while it is held back.
+      if (hold.cancelled) return { result: errorResult(CANCELLED) };
+      if (waited && args.tab === undefined && tabChoices !== hold.choices) {
+        return { result: errorResult('Not done: this came right after a wait_for, so it was kept until that had ended, and meanwhile another call of this session named, opened or closed a tab. Pass `tab` (ids from list_tabs).') };
+      }
+    }
     if (reads) {
       const ex = await (name === 'type' ? expandTypeFile(args, uploadsDir) : expandEvalFile(args, scriptsDir));
       if (ex.error) return { result: errorResult(ex.error) };
@@ -261,14 +337,20 @@ export function createMcpSession({
     const unclear = unclearTab(tool, args);
     if (unclear) return { result: errorResult(unclear) };
     try {
-      const answer = toBrowser(name, args, pinned !== undefined ? { connection: pinned } : undefined);
+      const answer = toBrowser(name, args, {
+        ...(pinned !== undefined && { connection: pinned }),
+        ...(hold && { signal: hold.quit.signal }),
+        ...((wait || hold) && { onSent: () => { (wait ?? hold).out = true; } }),
+      });
       sent();
       const r = await answer;
       if (!r.ok && isUnknownToolAnswer(r.error)) return { result: errorResult(outdatedExtension(name)) };
       if (!r.ok && r.error?.code === 'bad_args') return { result: errorResult(withVersionNote(r.error.message)) };
       if (!r.ok) return { result: errorResult(withRetryAdvice(r.error, name, args)) };
-      return { result: { content: sanitizeContent(r.data?.content) } };
+      const content = sanitizeContent(r.data?.content);
+      return { result: { content: waited ? [...content, { type: 'text', text: WAITED }] : content } };
     } catch (e) {
+      if (e.code === 'cancelled') return { result: errorResult(CANCELLED) };
       if (e.code === 'no_browser') return { result: notConnected() };
       const advice = nothingRan(e) ? TRY_AGAIN : retryAdvice(name, args);
       if (e.code === 'timeout') return { result: errorResult(`${e.message}${nothingRan(e) ? '' : ' The page may be busy or frozen.'} ${advice}`) };
@@ -306,9 +388,10 @@ export function createMcpSession({
         return r.error ? replyError(id, r.error.code, r.error.message) : reply(id, r.result);
       }
       case 'notifications/cancelled': {
-        // Only uploads act on it (the other tools run to the end, SPEC §5.2).
+        // Uploads act on it, a wait_for lets go of the calls behind it, and those are not made
+        // any more. (What the browser is doing already runs to the end, SPEC §5.2.)
         const rid = params?.requestId;
-        if (typeof rid === 'string' || typeof rid === 'number') uploadsInFlight.get(JSON.stringify(rid))?.abort();
+        if (typeof rid === 'string' || typeof rid === 'number') onCancel.get(JSON.stringify(rid))?.();
         return;
       }
       default:
@@ -318,6 +401,10 @@ export function createMcpSession({
   }
 
   return {
+    /** The client is gone: calls still held back are not made any more. */
+    close() {
+      for (const h of holds) h.stop();
+    },
     /** Handle one line of input. */
     async handleLine(line) {
       if (!line.trim()) return;

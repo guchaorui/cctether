@@ -309,7 +309,7 @@ export const TOOLS = [
   {
     name: 'wait_for',
     title: 'Wait for',
-    description: 'Wait until text appears on the page, or an element matching selector, or text inside such an element (selector + text). gone: true waits until it is not there. Says if it was there from the start.',
+    description: 'Wait until text appears on the page, or an element matching selector, or text inside such an element (selector + text). gone: true waits until it is not there. Says if it was there from the start. A screenshot, read_page or find sent along with it, for the same tab, is done once the wait has ended.',
     inputSchema: {
       type: 'object',
       properties: {

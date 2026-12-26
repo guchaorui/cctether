@@ -76,7 +76,7 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
           session.handleLine(line).catch((e) => log(`mcp error: ${e.message}`));
         }, { onOverflow: () => socket.destroy() });
         socket.on('data', feed);
-        socket.on('close', () => { sessions--; });
+        socket.on('close', () => { sessions--; session.close(); });
         if (rest) feed(rest);
       },
       async onAdmin(req) {

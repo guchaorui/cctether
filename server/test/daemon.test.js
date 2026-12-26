@@ -174,6 +174,40 @@ test('after hanging up on an over-long line, the service runs nothing else that 
   assert.deepEqual(calls, ['click']);
 });
 
+test('a client that goes away during a wait_for: the call held back behind it is not made any more', async (t) => {
+  const home = tempHome();
+  const port = await freePort();
+  await cli(home, 'init', '--port', String(port));
+  const mcp = mcpClient(home);
+  t.after(async () => { mcp.close(); await sleep(400); await cli(home, 'stop'); });
+  await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  const { url, key } = decodePairingCode((await cli(home, 'pair')).stdout.trim());
+  const calls = [];
+  const answers = [];
+  const ext = makeExtension({ url, key, onCall: (tool) => { calls.push(tool); return new Promise((r) => { answers.push(() => r({ ok: true, data: { content: [{ type: 'text', text: 'done' }] } })); }); } });
+  ext.start();
+  await ext.waitFor((s) => s.conn === 'connected');
+  t.after(() => ext.stop());
+  for (const goes of [true, false]) {
+    calls.length = answers.length = 0;
+    const s = await connectSocket(join(home, 'control.sock'));
+    t.after(() => s.destroy());
+    s.resume();
+    const line = (o) => s.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
+    s.write(JSON.stringify({ cctether: 1, mode: 'mcp' }) + '\n');
+    line({ id: 1, method: 'tools/call', params: { name: 'wait_for', arguments: { text: 'x', tab: 1 } } });
+    line({ id: 2, method: 'tools/call', params: { name: 'screenshot', arguments: { tab: 1 } } });
+    const deadline = Date.now() + 5000;
+    while (!answers.length && Date.now() < deadline) await sleep(20);
+    assert.deepEqual(calls, ['wait_for']);
+    if (goes) { s.destroy(); await sleep(200); }
+    answers[0]();
+    await sleep(300);
+    assert.deepEqual(calls, goes ? ['wait_for'] : ['wait_for', 'screenshot']);
+    answers[1]?.();
+  }
+});
+
 test('cctether mcp survives a service restart', async (t) => {
   const home = tempHome();
   const port = await freePort();
