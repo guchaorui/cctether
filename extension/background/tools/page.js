@@ -337,9 +337,19 @@ function frameNote(r) {
 
 // ---- find --------------------------------------------------------------------------------------
 
+/**
+ * The site a selector looks for in the addresses of links (a[href*="example.com"]), or null. Only
+ * where that is plain: one selector that ends with it, and what looks like a site's name.
+ */
+export function siteSought(selector) {
+  const part = /^[^,]*\[\s*href\s*\*=\s*(["'])([^"'\\]+)\1\s*i?\s*\]\s*$/i.exec(selector ?? '')?.[2];
+  return /^(?:(?:https?:)?\/\/)?((?:[a-z\d-]+\.)+[a-z]{2,}(?::\d+)?)\/?$/i.exec(part ?? '')?.[1].toLowerCase() ?? null;
+}
+
 export async function find({ s }, args) {
   if (args.selector == null && args.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.');
-  const r = await s.lib('find', [{ selector: args.selector, text: args.text, limit: args.limit ?? 20 }]);
+  const site = siteSought(args.selector);
+  const r = await s.lib('find', [{ selector: args.selector, text: args.text, limit: args.limit ?? 20, site }]);
   const what = args.text != null
     ? `text ${q(args.text, 200)}${args.selector != null ? ` among elements matching ${q(args.selector, 200)}` : ''}`
     : q(args.selector, 200);
@@ -356,8 +366,11 @@ export async function find({ s }, args) {
   const exact = r.exact != null ? `, ${r.exact} with exactly that text or name, listed first` : '';
   const head = `${r.count} element${r.count === 1 ? '' : 's'} match ${what}${exact}${r.count > r.items.length ? ` (showing the first ${r.items.length})` : ''}.`
     + (r.cut ? ` Only the first ${r.cut} elements that the selector finds were looked at: use a narrower one if it isn't here.` : '');
+  const aside = r.items.filter((it) => it.aside).map((it) => `[${it.ref}]`);
+  const note = aside.length ? `\nIn ${aside.slice(0, 10).join(', ')}${aside.length > 10 ? ` and ${aside.length - 10} more` : ''}, ${site} is only in the part of the address after ? or #: `
+    + `not a link straight to that site. To find those: a[href^="https://${site}/"] (without other subdomains of it).` : '';
   return {
-    content: [text(`${head}\n${untrusted(lines.join('\n'))}\nPositions are viewport CSS pixels (x, y, width×height), also for elements in frames. Pass a [number] as \`ref\` to other tools.`)],
+    content: [text(`${head}\n${untrusted(lines.join('\n'))}\nPositions are viewport CSS pixels (x, y, width×height), also for elements in frames. Pass a [number] as \`ref\` to other tools.${note}`)],
   };
 }
 

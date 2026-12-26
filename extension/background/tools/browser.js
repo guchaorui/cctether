@@ -3,7 +3,7 @@
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE, OTHER_PROGRAM } from './util.js';
 import {
-  sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, goneText, openSharedTab,
+  sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, chooses, usesSeveral, goneText, openSharedTab,
   isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
@@ -174,6 +174,9 @@ export async function listTabs(_args, { sessionId, paused }) {
   } else if (!tabs.some((t) => t.id === current)) {
     which = current == null ? 'you have no current tab yet, so pass `tab`'
       : `${goneText(current, await chrome.tabs.get(current).catch(() => null))}, so pass \`tab\``;
+  } else if (await usesSeveral(sessionId)) {
+    which = 'you have used more than one, so pass `tab` in every call';
+    current = null;
   }
   const lines = [];
   if (!tabs.length) {
@@ -208,12 +211,18 @@ export async function listTabs(_args, { sessionId, paused }) {
 export async function openTab(args, ctx) {
   const { paused, sessionId, deadline, since } = ctx;
   const url = normalizeUrl(args.url ?? 'about:blank');
-  if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
   const active = args.active === true;
   const muted = args.muted === true; // false or left out: Chrome's own sound settings apply, untouched
   const blank = url === 'about:blank';
-  const { id } = await openSharedTab('about:blank', active, ctx);
-  await setCurrentTab(id, ctx);
+  const chosen = chooses(sessionId); // before anything is awaited
+  let id;
+  try {
+    if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+    ({ id } = await openSharedTab('about:blank', active, ctx));
+    await setCurrentTab(id, ctx);
+  } finally {
+    chosen();
+  }
   if (muted) await muteNewTab(id, url, ctx);
   let s = null;
   let w = null;
@@ -269,9 +278,11 @@ export async function openTab(args, ctx) {
   }
   // A call that started later may have chosen another tab meanwhile.
   const current = (await currentTab(sessionId)) === id;
+  const several = await usesSeveral(sessionId);
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
     + `. ${loadNote(st, loaded, waited, t.url, existingSession(id)?.dialog)}`
-    + (current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
+    + (several ? `This session uses more than one tab: pass \`tab\`: ${id} in every call for this one.`
+      : current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
 }
 

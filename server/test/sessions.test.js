@@ -9,6 +9,7 @@ import { runDaemon } from '../src/daemon.js';
 import { loadConfig, paths } from '../src/config.js';
 import { connectSocket } from '../src/control.js';
 import { createMcpSession, isSessionId, lineSplitter, INSTRUCTIONS } from '../src/mcp.js';
+import { TOOLS } from '../src/tools.js';
 import { rawBrowser, until } from './helpers.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -254,6 +255,9 @@ test('a session that is long over leaves nothing behind in the service, whatever
   }
 });
 
-test('the client is told that its own agents share a current tab', () => {
-  assert.match(INSTRUCTIONS, /several agents of one session .* passes `tab`/);
+test('the client is told that its own agents share a current tab, and when `tab` is required', () => {
+  assert.match(INSTRUCTIONS, /Once this session has used more than one tab, pass `tab` in every call, also when several agents of one session .* share one current tab/);
+  const read = TOOLS.find((t) => t.name === 'read_page').inputSchema;
+  assert.match(read.properties.tab.description, /required once it has used more than one/);
+  assert.ok(!read.required?.includes('tab'), 'an only tab need not be named');
 });

@@ -230,22 +230,20 @@ test('each session has a current tab of its own', async () => {
   const two = await ok('list_tabs', {}, S(2));
   assert.deepEqual(marks(two), [b]);
   assert.match(two, /^Shared tabs \(2\); "current" is the tab used when you don't pass `tab`:/);
-  // Both may use one on purpose, by naming it. Muting a tab doesn't choose it.
-  assert.equal(await where(S(2), { tab: a }), 'a');
-  assert.equal(await where(S(2)), 'a');
-  await ok('mute_tab', { tab: b }, S(2));
-  assert.equal(await where(S(2)), 'a');
-  // Opening one does.
-  const opened = await ok('open_tab', { url: `${base}/plain?mine` }, S(2));
+  // Both may use one on purpose, by naming it.
+  assert.equal(await where(S('2b'), { tab: a }), 'a');
+  assert.equal(await where(S('2b')), 'a');
+  // Opening one chooses it.
+  const opened = await ok('open_tab', { url: `${base}/plain?mine` }, S(2.5));
   assert.match(opened, /It is now the current tab\.$/);
-  assert.equal(await where(S(2)), 'mine');
+  assert.equal(await where(S(2.5)), 'mine');
   assert.equal(await where(S(1)), 'a');
 
   // Which session used the browser last is kept too: at most 100 are, and after a restart of the
   // worker it must still be the right one that is forgotten.
   const lastKept = () => until(() => sw.evaluate(`chrome.storage.session.get('currentTabs').then((s) => s.currentTabs.at(-1)[0])`), 'the record');
   assert.equal(await lastKept(), S(1));
-  assert.equal(await where(S(2)), 'mine');
+  assert.equal(await where(S(2)), 'b');
   assert.equal(await lastKept(), S(2));
 
   // Chrome can give a tab another id: it is still the same tab. Also for a call that is just finding
@@ -306,7 +304,7 @@ test("a session whose tab is gone is told so, and never lands on another one", a
   assert.match(await ok('list_tabs', {}, S(1)), new RegExp(`^Shared tabs \\(2\\); your current tab \\(tab ${a}\\) was closed, so pass \`tab\`:`));
   assert.equal(await where(S(2)), 'b', 'the one that closed it keeps its own');
   assert.equal(await inPage(c, 'clicks'), 0);
-  // Naming a tab ends it.
+  // Naming a tab ends it. (The closed one no longer counts as one it uses.)
   assert.equal(await where(S(1), { tab: c }), 'c');
   assert.equal(await where(S(1)), 'c');
 
@@ -347,7 +345,12 @@ test('of calls that overlap, the one that started last says which tab is the cur
   assert.equal(await where(S(6), { tab: b }), 'b');
   await letGo();
   assert.match((await older).text, /\?a\n/, 'it read the tab it was meant for');
-  assert.equal(await where(S(6)), 'b');
+  // (Which tab is the current one shows once the session uses no other: `alone`.)
+  const alone = async (session, other) => {
+    await leaveGroup(other);
+    try { return await where(session); } finally { await share(other); }
+  };
+  assert.equal(await alone(S(6), a), 'b');
   // Opening a tab takes a moment; meanwhile the next call names another one.
   await hold('tabs\\.create');
   const opening = call('open_tab', { url: `${base}/plain?late` }, S(6));
@@ -356,17 +359,11 @@ test('of calls that overlap, the one that started last says which tab is the cur
   await letGo();
   const { text } = await opening;
   const opened = Number(text.match(/^Opened tab (\d+)/)[1]);
-  assert.match(text, new RegExp(`Another tab is the current one by now: pass \`tab\`: ${opened} to use this one\\.$`));
-  assert.equal(await where(S(6)), 'a');
-  // One that just uses the current tab doesn't choose it anew.
-  await hold('tabGroups\\.get');
-  const naming = call('read_page', { tab: b }, S(6));
-  await held();
-  assert.equal(await where(S(6)), 'a');
-  await letGo();
-  assert.ok((await naming).ok);
-  assert.equal(await where(S(6)), 'b');
+  assert.match(text, new RegExp(`This session uses more than one tab: pass \`tab\`: ${opened} in every call for this one\\.$`));
+  await closeTabs(opened);
+  assert.equal(await alone(S(6), b), 'a');
   // The session closes the tab itself while an older call that names it is still looking for it.
+  assert.equal(await where(S(6), { tab: b }), 'b');
   await hold('tabGroups\\.get');
   const slow = call('read_page', { tab: b }, S(6));
   await held();
@@ -374,6 +371,182 @@ test('of calls that overlap, the one that started last says which tab is the cur
   await letGo();
   assert.equal((await slow).code, 'no_tab');
   assert.match(await ok('list_tabs', {}, S(6)), /you have no current tab yet/, 'it closed that tab, so it is not told that it is gone');
+});
+
+test('a session that has used more than one tab must say which one it means, also to look', async () => {
+  const [a, b, c] = [await newTab('/form?a'), await newTab('/form?b'), await newTab('/form?c')];
+  await show(c);
+  const refused = async (tool, args, session, ...tabs) => {
+    const ids = tabs.toSorted((x, y) => x - y).map((t) => `tab ${t}`).join(', ');
+    assert.equal(await fails(tool, args, session, 'no_tab'), `Not done: this session uses more than one tab (${ids}), so cctether can't tell which one you mean. From now on, pass \`tab\` in every call (list_tabs shows what is in each).`);
+  };
+  // What happened: one agent opens a tab and goes on without naming it; another one of the same session names its own.
+  const opened = await ok('open_tab', { url: `${base}/form?mine` }, S('several'));
+  assert.match(opened, /It is now the current tab\.$/);
+  const mine = Number(opened.match(/^Opened tab (\d+)/)[1]);
+  assert.equal(await where(S('several')), 'mine');
+  await ok('evaluate', { expression: 'clicks = 1' }, S('several'));
+  assert.equal(await where(S('several'), { tab: b }), 'b');
+  for (const [tool, args] of [['evaluate', { expression: 'clicks = 100' }], ['read_page', {}], ['screenshot', {}], ['click', { selector: '#go' }], ['mute_tab', {}], ['read_page', {}]]) {
+    await refused(tool, args, S('several'), mine, b);
+  }
+  // Naming one works, and doesn't end it: the next one that doesn't may be the other agent's.
+  await ok('click', { tab: mine, selector: '#go' }, S('several'));
+  await refused('click', { selector: '#go' }, S('several'), mine, b);
+  assert.deepEqual([await inPage(mine, 'clicks'), await inPage(b, 'clicks'), await inPage(c, 'clicks')], [2, 0, 0]);
+  const list = await ok('list_tabs', {}, S('several'));
+  assert.match(list, /^Shared tabs \(4\); you have used more than one, so pass `tab` in every call:/);
+  assert.doesNotMatch(list, /\(current\b/);
+  assert.match(await ok('open_tab', {}, S('several')), /^Opened tab (\d+) .* This session uses more than one tab: pass `tab`: \1 in every call for this one\.$/);
+
+  // What doesn't count: a mute, a tab that can't be used, closing one. What does: a call that failed on the page.
+  await where(S('one'), { tab: a });
+  await ok('mute_tab', { tab: b }, S('one'));
+  await leaveGroup(c);
+  await fails('read_page', { tab: c }, S('one'), 'not_shared');
+  await fails('read_page', { tab: 1 }, S('one'), 'no_tab');
+  await share(c);
+  await ok('close_tab', { tab: mine }, S('one'));
+  assert.equal(await where(S('one')), 'a');
+  await fails('click', { tab: b, selector: '#nowhere' }, S('one'), 'no_element');
+  await refused('read_page', {}, S('one'), a, b);
+  // So does one that cctether chose for it: the tab in front.
+  await show(c);
+  assert.equal(await where(S('front')), 'c');
+  await where(S('front'), { tab: a });
+  await refused('read_page', {}, S('front'), a, c);
+
+  // Only tabs that are still shared count.
+  await leaveGroup(c);
+  assert.equal(await where(S('front')), 'a');
+  await share(c);
+  await refused('read_page', {}, S('front'), a, c);
+
+  // It closes the current one itself: not to the tab in front, as long as it has used another one.
+  await show(b);
+  await ok('close_tab', { tab: a }, S('front'));
+  assert.equal(await fails('read_page', {}, S('front'), 'no_tab'), `Not done: this session has no current tab, but uses another one (tab ${c}), so cctether can't tell which one you mean. From now on, pass \`tab\` in every call (list_tabs shows what is in each).`);
+  await show(c); // the one it uses is also the one in front
+  assert.equal(await where(S('front')), 'c');
+  await show(b);
+  assert.deepEqual([await inPage(b, 'clicks'), await inPage(c, 'clicks')], [0, 0]);
+});
+
+test('Chrome gives a tab another id: it still counts as used', async () => {
+  const [a, b, c] = [await newTab('/form?a'), await newTab('/form?b'), await newTab('/form?c')];
+  // The old id is no shared tab any more; what was b is c now.
+  const replace = () => sw.evaluate(`chrome.tabs.onReplaced.dispatch(${c}, ${b}), true`);
+  const both = new RegExp(`uses more than one tab \\(tab ${a}, tab ${c}\\)`);
+  for (const tab of [b, a]) await where(S('used'), { tab });
+  for (const tab of [b, a]) await where(S('during'), { tab });
+  await where(S('naming'), { tab: a });
+  // While a call that names it is still looking for it, and while one without a tab is finding out.
+  await hold('tabs\\.get');
+  const naming = call('read_page', { tab: b }, S('naming'));
+  await held();
+  const nameIt = await sw.evaluate('self.held = self.trace.release, true');
+  assert.ok(nameIt);
+  await hold('tabs\\.get');
+  const during = call('read_page', {}, S('during'));
+  await held();
+  await leaveGroup(b);
+  await replace();
+  assert.match(await fails('read_page', {}, S('naming'), 'no_tab'), both);
+  await letGo();
+  assert.match((await during).text, both);
+  await sw.evaluate('self.held(), true');
+  await naming;
+  assert.match(await fails('read_page', {}, S('used'), 'no_tab'), both);
+  // Twice: once before the look at the tabs, once after.
+  const [d, e] = [await newTab('/form?d'), await newTab('/form?e')];
+  for (const tab of [d, a]) await where(S('twice'), { tab });
+  await leaveGroup(d);
+  await hold('tabs\\.query');
+  const twice = call('read_page', {}, S('twice'));
+  await held();
+  await sw.evaluate(`chrome.tabs.onReplaced.dispatch(${e}, ${d}), chrome.tabs.onReplaced.dispatch(${e + 1000}, ${e}), true`);
+  await letGo();
+  assert.match((await twice).text, new RegExp(`uses more than one tab \\(tab ${a}, tab ${e}\\)`));
+  // A session with one tab, which a call names at that moment: it is not another one for that.
+  const [f, g] = [await newTab('/form?f'), await newTab('/form?g')];
+  await where(S('single'), { tab: f });
+  await hold('tabs\\.get');
+  const itself = call('read_page', { tab: f }, S('single'));
+  await held();
+  await sw.evaluate(`chrome.tabs.onReplaced.dispatch(${g}, ${f}), true`);
+  assert.equal(await where(S('single')), 'g');
+  assert.match(await ok('list_tabs', {}, S('single')), new RegExp(`- tab ${g}: .*\\(current\\b`));
+  await letGo();
+  await itself;
+});
+
+test('a call without a tab that comes while another one is choosing a tab', async () => {
+  const [a, b] = [await newTab('/form?a'), await newTab('/form?b')];
+  await where(S('choosing'), { tab: a });
+  // It has named the other tab, and cctether is still looking at it.
+  await hold('tabGroups\\.get');
+  const naming = call('read_page', { tab: b }, S('choosing'));
+  await held();
+  assert.match(await fails('evaluate', { expression: 'clicks = 100' }, S('choosing'), 'no_tab'), new RegExp(`uses more than one tab \\(tab ${a}, tab ${b}\\)`));
+  assert.equal(await where(S('another')).catch((e) => /2 tabs are shared/.test(e.message)), true, 'not a matter of other sessions');
+  await letGo();
+  assert.ok((await naming).ok);
+  // The other way round, it means the only tab there was when it came.
+  await where(S('earlier'), { tab: a });
+  await hold('tabs\\.get');
+  const unnamed = call('read_page', {}, S('earlier'));
+  await held();
+  assert.equal(await where(S('earlier'), { tab: b }), 'b');
+  await letGo();
+  assert.match((await unnamed).text, /\?a\n/);
+  // Both mean the same tab, the one in front: nothing to refuse.
+  await show(a);
+  await hold('tabs\\.get');
+  const same = call('read_page', { tab: a }, S('same'));
+  await held();
+  assert.equal(await where(S('same')), 'a');
+  await letGo();
+  assert.ok((await same).ok);
+  // It names one that is not shared: afterwards all is as before.
+  await where(S('failing'), { tab: a });
+  await leaveGroup(b);
+  await fails('read_page', { tab: b }, S('failing'), 'not_shared');
+  await share(b);
+  assert.equal(await where(S('failing')), 'a');
+  // It is opening one, for a session with a tab and for one without.
+  for (const [session, says] of [[S('failing'), new RegExp(`\\(tab ${a}, one that is just being opened\\)`)], [S('new'), /has no current tab, but uses another one \(one that is just being opened\)/]]) {
+    await hold('tabs\\.create');
+    const opening = call('open_tab', { url: `${base}/plain?new` }, session);
+    await held();
+    assert.match(await fails('read_page', {}, session, 'no_tab'), says);
+    await letGo();
+    assert.ok((await opening).ok);
+  }
+  assert.equal(await where(S('new')), 'new');
+  // For a local file Chrome is asked first whether cctether may.
+  await where(S('file'), { tab: a });
+  await sw.evaluate('(self.mayRead = chrome.extension.isAllowedFileSchemeAccess, chrome.extension.isAllowedFileSchemeAccess = () => new Promise((r) => { self.answerMay = r; }), true)');
+  try {
+    const file = call('open_tab', { url: 'file:///nowhere.html' }, S('file'));
+    await until(() => sw.evaluate('typeof self.answerMay === "function"'), 'Chrome to be asked');
+    assert.match(await fails('read_page', {}, S('file'), 'no_tab'), /one that is just being opened/);
+    await sw.evaluate('self.answerMay(false), true');
+    assert.equal((await file).code, 'restricted_url');
+  } finally {
+    await sw.evaluate('chrome.extension.isAllowedFileSchemeAccess = self.mayRead, true');
+  }
+  assert.equal(await where(S('file')), 'a');
+  // One that could not be opened leaves nothing behind.
+  await where(S('unopened'), { tab: a });
+  await hold('tabs\\.create');
+  const opening = call('open_tab', {}, S('unopened'));
+  await held();
+  await setPaused(true);
+  await letGo();
+  assert.equal((await opening).code, 'paused');
+  await setPaused(false);
+  assert.equal(await where(S('unopened')), 'a');
+  assert.deepEqual([await inPage(a, 'clicks'), await inPage(b, 'clicks')], [0, 0]);
 });
 
 test('over the real connection, a call says which session it comes from', async () => {
@@ -2440,6 +2613,17 @@ test('the worker crashes: its tabs are let go of, and sessions keep their curren
   await show(await ui.evaluate('chrome.tabs.getCurrent().then((t) => t.id)'));
   assert.match(await fails('read_page', {}, 'crash-session-2', 'no_tab'), /^2 tabs are shared and none of them is the current tab/);
   assert.deepEqual([await kept(1), await kept(3), await kept(4), await kept(101)], ['a', 'a', 'b', 'b']);
+  // Used both; used both and closed the one it used last.
+  const c = await newTab('/form?c');
+  for (const [session, tabs] of [['crash-both', [a, b]], ['crash-closed', [a, b, c]]]) for (const tab of tabs) await where(session, { tab });
+  await ok('close_tab', { tab: c }, 'crash-closed');
+  const several = async () => {
+    await show(a);
+    for (const session of ['crash-both', 'crash-closed']) {
+      assert.match(await fails('read_page', {}, session, 'no_tab'), new RegExp(`uses more than one tab \\(tab ${a}, tab ${b}\\)`), session);
+    }
+  };
+  await several();
 
   assert.deepEqual([await attached(a), await attached(b)], [true, true]);
   await crash(async () => {
@@ -2454,4 +2638,5 @@ test('the worker crashes: its tabs are let go of, and sessions keep their curren
   await crash(() => Promise.all([setPaused(true), setPaused(false)]));
   assert.equal(await sw.evaluate('self.cctether.getSettings().paused'), false);
   assert.deepEqual([await kept(1), await kept(3), await kept(4), await kept(101)], ['a', 'a', 'b', 'b']);
+  await several();
 });

@@ -1690,6 +1690,16 @@ export function cctetherPageLib() {
   // ---- find ------------------------------------------------------------------------------------
   const FIND_ATTRS = ['name', 'type', 'href', 'role', 'aria-label', 'placeholder', 'title', 'alt', 'for', 'src'];
 
+  /** Is this site (page.js siteSought) in the address of a link only as a parameter, and not where it leads? */
+  function onlyMentions(el, site) {
+    const href = el.getAttribute('href') ?? '';
+    if (href.split(/[?#]/)[0].toLowerCase().includes(site)) return false;
+    let to;
+    try { to = new URL(href, el.baseURI).hostname; } catch { return false; }
+    const [name] = site.split(':'); // whatever the port
+    return to !== name && !to.endsWith(`.${name}`);
+  }
+
   function find(o) {
     let list;
     let tiers = null;
@@ -1740,6 +1750,7 @@ export function cctetherPageLib() {
         ref: ref(el), tag, attrs, text, vis, frame: inFrame(el),
         rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
         contains: tiers ? tiers[i] === 2 : false,
+        aside: !!o.site && onlyMentions(el, o.site),
       });
     }
     return { count: list.length, cut: list.cut ?? 0, exact: tiers ? tiers.filter((t) => t < 2).length : null, items, blind: blindNote() };

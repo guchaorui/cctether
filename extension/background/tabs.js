@@ -90,16 +90,22 @@ async function getTab(tabId) {
 // Current tab: the one a call without `tab` uses, kept for each Claude Code session, so that two
 // sessions don't act in each other's tabs (SPEC §5.2). Calls from a service that doesn't say
 // which session they come from (before 0.11.0) share one entry, under ''.
+// The agents of one session can't be told apart: once it has used more than one tab, its calls must
+// say which (inUse, resolveTab).
 
-const CURRENT_KEY = 'currentTabs'; // chrome.storage.session: [[session id, tab id], …], as in `current`
+const CURRENT_KEY = 'currentTabs'; // chrome.storage.session: [[session id, tab id or null, [used tab ids]], …], as in `current`
 const MAX_SESSIONS = 100;
 /**
  * The one used longest ago first. order: that of the call that chose the tab. An entry outlives its
  * tab: the session is told that it is gone, rather than sent to another one. tabId null: it closed
- * its tab itself, so it has none; order is then that of the closing call.
- * @type {Map<string, { tabId: number | null, order: number }>}
+ * its tab itself, so it has none; order is then that of the closing call. used: every tab the session
+ * has used, also ones that are gone by now (only those still shared count).
+ * @type {Map<string, { tabId: number | null, order: number, used: Set<number> }>}
  */
 const current = new Map();
+/** Tabs that calls under way are just choosing, by session: a tab id, or OPENING for one that has none yet. */
+const choosing = new Map();
+const OPENING = 'opening';
 /** The session whose entry is the last one. */
 let latest = null;
 /** The new id of each tab that Chrome has given another one. */
@@ -111,34 +117,92 @@ async function loadCurrent() {
   let saved = null;
   try { saved = (await chrome.storage.session.get(CURRENT_KEY))?.[CURRENT_KEY]; } catch { /* start empty */ }
   if (!Array.isArray(saved)) return;
-  for (const e of saved) if (typeof e?.[0] === 'string' && Number.isInteger(e[1])) current.set(e[0], { tabId: e[1], order: 0 });
+  for (const e of saved) {
+    if (typeof e?.[0] !== 'string') continue;
+    current.set(e[0], { tabId: Number.isInteger(e[1]) ? e[1] : null, order: 0, used: new Set(Array.isArray(e[2]) ? e[2] : []) });
+  }
   latest = [...current.keys()].pop() ?? null;
 }
 
 function saveCurrent() {
-  const tabs = [...current].filter(([, e]) => e.tabId !== null).map(([id, e]) => [id, e.tabId]);
+  const tabs = [...current].filter(([, e]) => e.tabId !== null || e.used.size).map(([id, e]) => [id, e.tabId, [...e.used]]);
   chrome.storage.session.set({ [CURRENT_KEY]: tabs }).catch(() => {});
 }
 
-/** Write a session's entry as the one used last. Saved if that, or its tab, is news. */
-function putCurrent(id, entry) {
-  while (replacedBy.has(entry.tabId)) entry.tabId = replacedBy.get(entry.tabId);
+/** The id a tab has now, if Chrome has given it another one. */
+function idNow(tabId) {
+  while (replacedBy.has(tabId)) tabId = replacedBy.get(tabId);
+  return tabId;
+}
+
+/** Write a session's entry as the one used last. Saved if that, or a tab in it, is news. Returns it. */
+function putCurrent(id, { tabId, order, used }) {
+  const entry = { tabId: idNow(tabId), order, used: new Set([...used].map(idNow)) };
   const was = current.get(id);
   current.delete(id);
   current.set(id, entry);
   if (current.size > MAX_SESSIONS) current.delete(current.keys().next().value);
-  if (was?.tabId !== entry.tabId || latest !== id) saveCurrent();
+  if (was?.tabId !== entry.tabId || latest !== id || [...entry.used].some((t) => !was.used.has(t))) saveCurrent();
   latest = id;
+  return entry;
 }
 
 /** The tab the session's calls use when they don't pass `tab`, or null. It may be gone by now. */
 export async function currentTab(sessionId) {
+  return (await inUse(sessionId)).tabId;
+}
+
+/** The session's current tab (or null), and the others it has used or is just choosing: both as of one moment. */
+async function inUse(sessionId) {
   await currentLoaded;
   const id = sessionId ?? '';
-  const e = current.get(id);
-  if (!e) return null;
-  putCurrent(id, e);
-  return e.tabId;
+  let e = current.get(id);
+  if (e) e = putCurrent(id, e);
+  const tabId = e?.tabId ?? null;
+  const others = new Set([...(e?.used ?? []), ...(choosing.get(id) ?? []).map(idNow)]);
+  others.delete(tabId);
+  return { tabId, others };
+}
+
+/** Those of `others` that count: shared now, or just being opened. */
+async function stillThere(others) {
+  if (!others.size) return [];
+  const shared = new Set((await sharedTabs()).map((t) => t.id));
+  const there = new Set();
+  for (let t of others) {
+    // (Chrome may have given a tab another id since, or during the look, or both.)
+    while (!shared.has(t) && replacedBy.has(t)) t = replacedBy.get(t);
+    if (t === OPENING || shared.has(t)) there.add(t);
+  }
+  return [...there];
+}
+
+/** Has the session used other shared tabs besides its current one? Then a call without `tab` is refused. */
+export async function usesSeveral(sessionId) {
+  return sessionId != null && (await stillThere((await inUse(sessionId)).others)).length > 0;
+}
+
+/**
+ * A call of the session begins to choose a tab: it counts as used from now on, before it is found
+ * (or opened: no tabId). Returns what to call once it is the current one, or won't be.
+ */
+export function chooses(sessionId, tabId = OPENING) {
+  const id = sessionId ?? '';
+  if (!choosing.has(id)) choosing.set(id, []);
+  const list = choosing.get(id);
+  list.push(tabId);
+  return () => {
+    list.splice(list.indexOf(tabId), 1);
+    if (!list.length && choosing.get(id) === list) choosing.delete(id);
+  };
+}
+
+/** cur: the session's current tab, or null; more: the others it uses (stillThere). */
+function severalError(cur, more) {
+  const ids = [cur, ...more].filter(Number.isInteger).sort((a, b) => a - b).map((t) => `tab ${t}`);
+  if (more.includes(OPENING)) ids.push('one that is just being opened');
+  return new ToolError('no_tab', `Not done: this session ${ids.length > 1 ? 'uses more than one tab' : 'has no current tab, but uses another one'} (${ids.join(', ')}), so cctether can't tell which one you mean. `
+    + 'From now on, pass `tab` in every call (list_tabs shows what is in each).');
 }
 
 /**
@@ -148,8 +212,13 @@ export async function currentTab(sessionId) {
 export async function setCurrentTab(tabId, { sessionId = null, order = 0 } = {}) {
   await currentLoaded;
   const id = sessionId ?? '';
-  if (current.get(id)?.order > order) return false;
-  putCurrent(id, { tabId, order });
+  const e = current.get(id);
+  const used = [...(e?.used ?? []), tabId];
+  if (e?.order > order) {
+    putCurrent(id, { ...e, used });
+    return false;
+  }
+  putCurrent(id, { tabId, order, used });
   return true;
 }
 
@@ -161,13 +230,15 @@ export async function clearCurrentTab(tabId, { sessionId = null, order = 0 } = {
   await currentLoaded;
   const id = sessionId ?? '';
   const e = current.get(id);
-  if (e?.tabId === tabId) putCurrent(id, { tabId: null, order: Math.max(e.order, order) });
+  if (e?.tabId === tabId) putCurrent(id, { ...e, tabId: null, order: Math.max(e.order, order) });
 }
 
 /**
  * Resolve the `tab` argument of a tool (SPEC §5.2 参数约定). Returns a chrome.tabs.Tab that is
  * shared. Throws ToolError no_tab / not_shared / bad_args. looks: the tool only looks at the page,
- * so a session without a current tab may start with the tab the user has in front.
+ * so a session without a current tab may start with the tab the user has in front. A session that
+ * has used other tabs too must say which one, also to look: it may be several agents. What counts is
+ * what it had used when the call came: a tab that another call chooses after that changes nothing.
  */
 export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}) {
   if (tabArg !== undefined && tabArg !== null) {
@@ -180,11 +251,15 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
     }
     return tab;
   }
-  const cur = await currentTab(sessionId);
+  const { tabId: cur, others } = await inUse(sessionId);
   if (sessionId != null && cur != null) {
     let tab = null;
     try { tab = await chrome.tabs.get(cur); } catch { /* closed */ }
-    if (tab && await isShared(tab)) return tab;
+    if (tab && await isShared(tab)) {
+      const more = await stillThere(others);
+      if (more.length) throw severalError(cur, more);
+      return tab;
+    }
     // Never quietly another tab instead: what this call is about is not there.
     throw new ToolError(tab ? 'not_shared' : 'no_tab', `Not done: ${goneText(cur, tab)}. Call list_tabs, then pass \`tab\`.`);
   }
@@ -201,9 +276,13 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
   }
   let win = null;
   try { win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); } catch { /* none */ }
-  const active = win && shared.find((t) => t.active && t.windowId === win.id);
-  if (active) return active;
-  if (shared.length === 1) return shared[0];
+  const first = (win && shared.find((t) => t.active && t.windowId === win.id)) || (shared.length === 1 ? shared[0] : null);
+  if (first) {
+    // Not if it has used, or is just choosing, another one.
+    const more = sessionId == null ? [] : await stillThere(others);
+    if (more.some((t) => t !== first.id)) throw severalError(null, more);
+    return first;
+  }
   throw new ToolError('no_tab', `${shared.length} tabs are shared and none of them is the current tab. Call list_tabs and pass \`tab\`.`);
 }
 
@@ -400,7 +479,10 @@ chrome.tabs.onReplaced.addListener((tabId, oldId) => {
   replacedBy.set(oldId, tabId);
   replacedBy.delete(tabId);
   currentLoaded.then(() => {
-    for (const e of current.values()) if (e.tabId === oldId) e.tabId = tabId;
+    for (const e of current.values()) {
+      if (e.tabId === oldId) e.tabId = tabId;
+      if (e.used.delete(oldId)) e.used.add(tabId);
+    }
     saveCurrent();
   });
 });

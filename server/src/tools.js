@@ -2,7 +2,7 @@
 // arguments (extension/background/tools/). Keep names short and descriptions tight: every MCP
 // session pays for these tokens.
 
-const tab = { type: 'integer', description: 'Tab id from list_tabs. Default: the one this session used last.' };
+const tab = { type: 'integer', description: 'Tab id from open_tab or list_tabs. Default: the tab this session uses; required once it has used more than one.' };
 const ref = { type: 'integer', minimum: 1, description: 'Element number from read_page (interactive mode) or find. Invalid after navigation.' };
 const selector = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first visible match, else the first match; in same-origin iframes if the page itself has no match).' };
 const selectorFirst = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first match, visible or not).' };

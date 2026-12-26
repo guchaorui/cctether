@@ -250,7 +250,11 @@ test('logins in web addresses never reach Claude: tabs, requests, redirects, con
   const opened = await run('open_tab', { url: top });
   assert.ok(opened.includes(`http://${L}@${host}/creds/top`), opened);
   const tab = Number(opened.match(/tab (\d+)/)[1]);
-  const ev = await run('evaluate', { expression: `(async () => {
+  // (The tests before this one used another tab, in the same session: it has to say which.)
+  const unsaid = await mcp.call('evaluate', { expression: '1' });
+  assert.equal(unsaid.isError, true);
+  assert.match(text(unsaid), new RegExp(`^Not done: this session uses more than one tab \\(.*\\btab ${tab}\\b.*\\), so cctether can't tell which one you mean\\. From now on, pass \`tab\` in every call`));
+  const ev = await run('evaluate', { tab, expression: `(async () => {
     const xhr = (url, ...login) => new Promise((done) => { const x = new XMLHttpRequest(); x.open('GET', url, true, ...login); x.onloadend = () => done(x.status); x.send(); });
     await xhr('/creds/xhr', 'USERXHR', 'PWXHR');
     for (const k of ['abs', 'rel', 'odd', 'three', 'back']) await xhr('/creds/redir-' + k);

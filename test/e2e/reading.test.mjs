@@ -729,6 +729,46 @@ test('find says when it has not looked at everything, and a <details> says wheth
   await close(tab);
 });
 
+test('find by the address of a link: one that has the site only as a parameter is pointed out', async () => {
+  // As on a page of search results: the account button comes first, its link holds the address of the page.
+  const long = 'x'.repeat(200);
+  const tab = await open(page(`<a id="account" href="https://accounts.test/out?pad=${long}&continue=https://www.search.test/?q=site:shop.test" aria-label="Account: Some One">S</a>
+    <a id="direct" href="https://shop.test/a?from=search">Shop</a> <a id="www" href="https://www.SHOP.test/">Shop www</a> <a id="path" href="https://copies.test/shop.test/a">Copy</a>
+    <a id="hash" href="#shop.test">Jump</a> <a id="own" href="/go?to=shop.test">Go</a> <a id="none" href="https://other.test/">Other</a>`));
+  const find = (args) => ok('find', { tab, ...args });
+  const note = (text) => text.split('</untrusted-page-content>')[1].split('\n').find((l) => l.startsWith('In ')) ?? null;
+  const refs = (text, ...ids) => ids.map((id) => `[${new RegExp(`^\\[(\\d+)\\] a#${id} `, 'm').exec(text)[1]}]`).join(', ');
+  const says = (text, site, ...ids) => assert.equal(note(text), `In ${refs(text, ...ids)}, ${site} is only in the part of the address after ? or #: not a link straight to that site. To find those: a[href^="https://${site}/"] (without other subdomains of it).`);
+  // The matches, and their order, are those of the selector all the same.
+  const all = await find({ selector: 'a[href*="shop.test"]' });
+  assert.match(all, /^5 elements match/);
+  assert.match(all, /\n\[\d+\] a#account /);
+  says(all, 'shop.test', 'account', 'hash', 'own');
+  for (const selector of ["body a[href*='https://shop.test/']", 'a:not([rel])[ href *= "SHOP.test" i ]', '[href*="//shop.test"]']) {
+    const text = await find({ selector });
+    if (/#(account|hash|own) /.test(text)) says(text, 'shop.test', ...['account', 'hash', 'own'].filter((id) => text.includes(`a#${id} `)));
+    else assert.equal(note(text), null, selector);
+  }
+  says(await find({ selector: 'a[href*="shop.test"]', text: 'Go' }), 'shop.test', 'own');
+  // With the limit: only of those it lists. And the suggested selector gives what it says.
+  says(await find({ selector: 'a[href*="shop.test"]', limit: 2 }), 'shop.test', 'account');
+  assert.match(await find({ selector: 'a[href^="https://shop.test/"]' }), /^1 element matches|^1 element match/);
+  // Where a link leads counts, not how its address is written: on the site itself, also relative ones.
+  const there = await open(page(`<base href="https://www.shop.test/x/"><a id="rel" href="cart?from=shop.test">Cart</a> <a id="jump" href="#shop.test">Jump</a>
+    <a id="away" href="//other.test/?from=shop.test">Away</a> <a id="bad" href="https://[?shop.test">Bad</a>`));
+  const text = await ok('find', { tab: there, selector: 'a[href*="shop.test"]' });
+  assert.match(text, /^4 elements match/);
+  says(text, 'shop.test', 'away');
+  const port = await open(page('<base href="https://shop.test:8443/"><a id="rel" href="/cart?from=shop.test">Cart</a> <a id="far" href="//other.test:8443/?from=shop.test:8443">Far</a>'));
+  says(await ok('find', { tab: port, selector: 'a[href*="shop.test"]' }), 'shop.test', 'far');
+  says(await ok('find', { tab: port, selector: 'a[href*="shop.test:8443"]' }), 'shop.test:8443', 'far');
+  // Nothing to point out, or not plainly a search for a site: no note.
+  for (const args of [{ selector: '#direct[href*="shop.test"]' }, { selector: 'a[href*="shop"]' }, { selector: 'a[href*="/go?to=shop.test"]' }, { selector: 'a[href*="shop.test"], b' },
+    { selector: 'a:not([href*="shop.test"])' }, { selector: 'a[href$="shop.test"]' }, { text: 'Go' }]) {
+    assert.equal(note(await find(args)), null, JSON.stringify(args));
+  }
+});
+
 test('text in a long block is found; text spread over a long section still is not', async () => {
   const log = Array.from({ length: 80 }, (_, i) => `2026-12-23 10:00 INFO request ${i} handled in ${i * 3} ms`).join('\n');
   const rows = Array.from({ length: 200 }, (_, i) => `<p>Row number ${i} of the table</p>`).join('');

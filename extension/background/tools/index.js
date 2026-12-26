@@ -11,7 +11,7 @@
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
 import {
-  resolveTab, currentTab, setCurrentTab, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince, scopeEventCount,
+  resolveTab, currentTab, setCurrentTab, chooses, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince, scopeEventCount,
 } from '../tabs.js';
 import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, noPage, tabSummary } from './browser.js';
@@ -306,10 +306,16 @@ const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(ar
 
 async function runPageTool(def, args, ctx) {
   const { paused, sessionId, deadline, since } = ctx;
-  const tab = await resolveTab(args.tab, { sessionId, looks: looksOnly(def, args) });
-  // Only a call that chose the tab sets it: one that just uses the session's tab must not undo
-  // the choice of a call that started before it and is still under way.
-  if (args.tab != null || tab.id !== await currentTab(sessionId)) await setCurrentTab(tab.id, ctx);
+  const chosen = args.tab != null ? chooses(sessionId, args.tab) : () => {};
+  let tab;
+  try {
+    tab = await resolveTab(args.tab, { sessionId, looks: looksOnly(def, args) });
+    // Only a call that chose the tab sets it: one that just uses the session's tab must not undo
+    // the choice of a call that started before it and is still under way.
+    if (args.tab != null || tab.id !== await currentTab(sessionId)) await setCurrentTab(tab.id, ctx);
+  } finally {
+    chosen();
+  }
   let summary = null;
   let lost = null;
   let s = null;
