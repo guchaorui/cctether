@@ -135,7 +135,7 @@ test('cancelled: the wait lets go of what is behind it; what is held back is not
   assert.deepEqual(t.tools().slice(2), ['find 7']);
   for (const c of t.sent) c.answer();
   await settle();
-  assert.match(t.text(b), /^read_page done/);
+  assert.equal(t.text(b), 'read_page done', 'it does not claim that the wait had ended');
   t.cancel(b); // over: nothing happens
   // Esc cancels all of them at the same time.
   const u = setUp();

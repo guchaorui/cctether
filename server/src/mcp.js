@@ -226,7 +226,7 @@ export function createMcpSession({
     return () => { if (before) before.then(release); else release(); };
   }
 
-  /** The wait_for calls under way: { tab, at, out (the extension has got it), over (a promise), end() }. */
+  /** The wait_for calls under way: { tab, at, out (the extension has got it), cancelled, over (a promise), end() }. */
   const waits = new Set();
   /** How many calls came that may have changed the session's current tab. */
   let tabChoices = 0;
@@ -234,7 +234,7 @@ export function createMcpSession({
   const holds = new Set();
 
   function startWait(tab) {
-    const w = { tab, at: now(), out: false };
+    const w = { tab, at: now(), out: false, cancelled: false };
     w.over = new Promise((r) => { w.end = () => { waits.delete(w); r(); }; });
     waits.add(w);
     return w;
@@ -283,7 +283,7 @@ export function createMcpSession({
     if (args.tab !== undefined || name === 'open_tab' || name === 'close_tab') tabChoices++;
     const key = cancelKey(requestId);
     const wait = name === 'wait_for' ? startWait(args.tab) : null;
-    if (wait && key) onCancel.set(key, wait.end);
+    if (wait && key) onCancel.set(key, () => { wait.cancelled = true; wait.end(); });
     const hold = after.length ? holdBack(after, key) : null;
     try {
       if (name === 'upload_file') return await uploadFile(tool, args, requestId, { before, sent });
@@ -305,14 +305,16 @@ export function createMcpSession({
     if (('file' in args && reads) || hold) pinned = browser?.browser ?? null;
     if (before) await before;
     let waited = false;
+    let cutShort = false; // a wait was cancelled: the browser is still at it
     if (hold) {
       // One the extension hasn't got yet (a large upload is going out) holds nothing back: should
       // it never get there, a click without `tab` that came later would be there before this call,
       // and the extension would not know yet that this session uses another tab.
-      const over = hold.after.filter((w) => w.out).map((w) => w.over);
-      if (over.length) {
-        await Promise.race([Promise.all(over), hold.stopped]);
+      const out = hold.after.filter((w) => w.out);
+      if (out.length) {
+        await Promise.race([Promise.all(out.map((w) => w.over)), hold.stopped]);
         waited = true;
+        cutShort = out.some((w) => w.cancelled);
       }
       // Only now, right before it is sent: all of this can happen while it is held back.
       if (hold.cancelled) return { result: errorResult(CANCELLED) };
@@ -348,7 +350,7 @@ export function createMcpSession({
       if (!r.ok && r.error?.code === 'bad_args') return { result: errorResult(withVersionNote(r.error.message)) };
       if (!r.ok) return { result: errorResult(withRetryAdvice(r.error, name, args)) };
       const content = sanitizeContent(r.data?.content);
-      return { result: { content: waited ? [...content, { type: 'text', text: WAITED }] : content } };
+      return { result: { content: waited && !cutShort ? [...content, { type: 'text', text: WAITED }] : content } };
     } catch (e) {
       if (e.code === 'cancelled') return { result: errorResult(CANCELLED) };
       if (e.code === 'no_browser') return { result: notConnected() };
