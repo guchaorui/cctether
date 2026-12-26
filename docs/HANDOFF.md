@@ -8,9 +8,16 @@
 > - 从第二节「`click` 没法说『这一行的 Edit』」那一条读起：起因、现在的代码做到哪、方案要回答的问题都在那里。
 > - 顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
-> - 等着的事：0.13.0 的商店包等主人上传；`wait_for` 那条反馈的方案等主人定（第二节「2026-12-26 傍晚的反馈」）。
+> - 等着的事：商店的新包等主人上传，传 0.13.1 的（插件和 0.13.0 一样，0.13.0 不用单独传）。
 
-> **2026-12-26：0.13.0，用过不止一页就要写明是哪一页，`find` 按网址找时的提示**（已发布：npm、GitHub Release、主人的服务器；商店的新包等主人上传，过审前主人的 Mac 上还是 0.12.0，新规则没生效）。规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」，实验在 §11 第 26 条，经过在 §13 v0.34。新东西都在插件里，服务端只改了工具说明。
+> **2026-12-26 晚上：0.13.1，和 `wait_for` 一起发出的截图、读取，等它有了结果再做**（已发布：npm、GitHub Release、主人的服务器；当天在主人的真 Mac 上试过，等了 12 秒，截图是等到之后的样子）。只改服务端。规则在 SPEC §5.2「紧跟着 `wait_for` 来的截图和读取」，经过在 §13 v0.35，测试在 `server/test/after-wait.test.js`。
+> - **起因**：`wait_for` 说等到了，截图却还没变。两个都标了只读，Claude Code 同时跑，截图在等到之前 8 秒就拍完了。
+> - **以后改这块要记住**（`server/src/mcp.js` 的 `startWait`、`holdBack`、`sendCall`）：
+>   - **推迟一个调用会打乱插件收到调用的先后**，而 0.13.0 的「写明是哪一页」和防误点的「已经看过」都靠这个先后。所以只在 `tab` 一样时推迟，而且要等的 `wait_for` 必须真的发到了插件（网关的 `onSent`）；没人收的截图要能撤回，不能晚拍。
+>   - 要等哪几个，在第一个 `await` 之前记下；取消、断开、当前页可能换了，在马上要发送时才判断。
+> - **没查清的小事**：`daemon.test.js` 的「survives a service restart」在开发机负载 14 时没过一次，之后 8 次都过。多半是 `status` 最多等 3 秒超时了，没复现，没改。
+
+> **2026-12-26：0.13.0，用过不止一页就要写明是哪一页，`find` 按网址找时的提示**（已发布：npm、GitHub Release、主人的服务器；商店随 0.13.1 一起传，过审前主人的 Mac 上还是 0.12.0，新规则没生效）。规则在 SPEC §5.2「用过不止一页，就要写明是哪一页」，实验在 §11 第 26 条，经过在 §13 v0.34。新东西都在插件里，服务端只改了工具说明。
 > - **起因**：主对话和它派出去的几个 agent 同时用浏览器，主对话漏写了一次 `tab`，落到了别的 agent 的页上。分不出调用是哪个 agent 发的。
 > - **以后改这块要记住**（都在 `extension/background/tabs.js`）：
 >   - 每个会话记着 `used`（用过哪些页，只增不减，用的时候再看哪些还共享着）；正在选页的调用先记在 `choosing` 里，**要在第一个 `await` 之前记**，选好了或失败了再撤。以后有新的会换当前页的工具，也要这样。
@@ -149,15 +156,15 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.13.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.13.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.13.0 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-26 核对过） |
+| 仓库 `main` | 0.13.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.13.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.13.1 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-26 核对过） |
 | Chrome 应用商店 | 0.12.0 | 2026-12-25 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.13.0 | 2026-12-26 从 npm 装的，`cctether check` 全过 |
+| 主人的服务器 | 0.13.1 | 2026-12-26 从 npm 装的，`cctether check` 全过 |
 | 主人的 Mac | 商店版 0.12.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
-- **测试**：0.13.0 时服务端 311 个，端到端 382 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
+- **测试**：0.13.1 时服务端 325 个，端到端 383 个（有 1 个平时跳过，要有界面的 Chrome）。以前的说明：0.10.2 时服务端 177 个，端到端 102 个。以前的说明：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
 - **两个新工具在主人的真 Mac 上试过的（2026-11-18，Chrome 157，Retina 屏，系统是浅色）**：调到 390 宽、只改高度、调到比窗口还高（1280×2000）；截图是 1 图片像素 = 1 CSS 像素，按截图坐标点击点得中；强制深色、再恢复跟随系统；跳到别的页面后两个模拟都还在；恢复后回到真实大小（1710×806）；标签页在前台和在后台都试了；在一个真实网站上（nodejs.org）也试了。模拟自动结束后的提醒两种情况都试了：5 分钟没操作后，下一次截图的说明末尾带了一句提醒，再下一次就不带了；Mac 断线几分钟再连上后，按旧坐标点击被拒绝了一次，之后正常。两种情况下页面都回到了真实大小和浅色。
 - **主人在真 Mac 上确认过的**：合盖再打开，连接很快恢复；常用快捷键都对（清单在 SPEC §13 v0.10）；商店版能连上服务端，整条链走通。
 - **外部反馈**：GitHub 上目前 1 个 star，没有 issue（2026-12-24 查）。还没有别人用过的反馈。
@@ -268,19 +275,10 @@
 - ~~`find` 按网址找链接，先返回了右上角的账号按钮~~：结果里会指出哪些链接只在参数里提到那个网站。账号信息没有单独遮：`read_page` 和截图一样看得到，归到上面「遮住页面上的机密」一起想。
 - **谷歌趋势的折线图截出来是空白**：没复现，没改。多半是截早了，经过在 SPEC §11 第 26 条。再遇到时，在同一次加载里隔几秒连着截，才分得清是没画还是没拍到。
 
-**2026-12-26 傍晚的反馈（同一个项目的 Claude，主人转来；原因查了，方案改过一稿，等主人定，还没写代码）：**
+**2026-12-26 傍晚的反馈（同一个项目的 Claude，主人转来，0.13.1 做了，规则在 SPEC §5.2「紧跟着 `wait_for` 来的截图和读取」）：**
 
-- **`wait_for` 说等到了，截图上却还没变**，建议它说明找到的字看不看得见。
-  - **原因不是看不看得见，是截图拍早了**：两个调用写在同一条消息里，都标了只读，Claude Code 就同时跑。`wait_for` 等了 11 秒才等到，截图在第 3 秒就拍完了，两个结果一起交回去。`wait_for` 没说错。
-  - 最近三周 54 次等待里，有 13 次旁边的截图（11）或读页面（2）比等待早 0.3 秒以上拿到，最多早 30 秒。两次发出最多隔 3.4 秒。
-  - **方案（只改服务端 `server/src/mcp.js`，不用传商店）**：等待还没结果时，5 秒内跟着来的 `screenshot`、`read_page`、`find`，如果和它写的是同一个 `tab`（或者两边都没写），就等它有了结果（等到、超时、出错都算）再发给插件，结果里注明是在等待之后做的。
-  - **GPT 挑刺后改的，做的时候别丢**：
-    - 几个 `wait_for` 之间不排队，不然短暂出现的字会错过，时间也会叠加。
-    - **只在两边的 `tab` 一样时才排**。扣住一个写明了别的页的读取，插件就不知道这个会话用了第二页，后面没写 `tab` 的点击会绕过 0.13.0 的保护。
-    - 和 `takeTurn` 分开：调用到来时、第一个 `await` 之前就记下要等哪几个，后来的等待不算进去；排队的读取也不占 `takeTurn` 的位置。
-    - 取消等待就马上放行；取消排队的读取就不再发出去；排队期间换了浏览器连接就报错；会话关了就丢掉没发的。
-    - 看控制台和网络请求的不排：等不到的时候正要靠它们查原因。
-  - 不做「看不看得见」：治不了这次的问题，字在画面外或被弹窗盖住时还会误导。
+- ~~`wait_for` 说等到了，截图上却还没变~~：一起发出的截图、读取，等它有了结果再做。
+- 建议里的「说明找到的字看不看得见」没做：这次不是这个原因，字在画面外或被弹窗盖住时还会误导。
 
 **0.12.0 审查时发现、没修的小事**（以前就这样）：
 
