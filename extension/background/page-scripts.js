@@ -725,6 +725,12 @@ export function cctetherPageLib() {
     return false;
   }
 
+  /** t in capitals, as the browser writes them in the language that node is in for it: Greek loses its accents, Turkish i keeps its dot. */
+  function capitals(t, node) {
+    const own = /^["']?(el|tr|az|lt)\b/i.exec(getComputedStyle(parentOf(node)).webkitLocale ?? '')?.[1];
+    return own ? t.toLocaleUpperCase(own) : t.toUpperCase();
+  }
+
   // Their children are not rendered, or not as ordinary ones: innerText knows what to do.
   const OWN_RULES = new Set(['select', 'textarea', 'input', 'img', 'canvas', 'video', 'audio', 'object', 'embed', 'iframe', 'frame', 'meter', 'progress']);
 
@@ -783,8 +789,12 @@ export function cctetherPageLib() {
     return false;
   }
 
-  /** The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots or not laid out yet. */
-  function textOf(el) {
+  /**
+   * The text el shows, as innerText gives it ('' for SVG), with what is in open shadow roots or not laid out yet.
+   * around (see linksIn): elements to walk through like those with shadow DOM. Then the result is a list: the
+   * text in pieces, and each link before and after what is in it.
+   */
+  function textOf(el, around = null) {
     // Not rendered, an element's innerText is all the text in it, scripts too. That is good for a name
     // taken from something hidden, not for what a page shows that hides its body until it is ready.
     // (In a hidden frame no body is rendered; it is read only when asked for by name.)
@@ -794,11 +804,11 @@ export function cctetherPageLib() {
     }
     const shadows = patchwork(el.ownerDocument);
     const later = notLaidOut(el);
-    const mixed = (n) => shadows.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
+    const mixed = (n) => shadows.has(n) || around?.has(n) || (later.has(n) && isHtml(n) && !OWN_RULES.has(n.localName));
     const native = (n) => (n.localName === 'select' && later.has(n) ? [...n.options].map((o) => o.text).join('\n') : n.innerText);
     if (!mixed(el)) return native(el) ?? '';
     cache.texts ??= new Map();
-    if (cache.texts.has(el)) return cache.texts.get(el);
+    if (!around && cache.texts.has(el)) return cache.texts.get(el);
     const out = [];
     let last = '\n'; // what a text follows: a collapsible space after white space is dropped
     let breaks = 0; // line breaks due before the next text
@@ -831,7 +841,7 @@ export function cctetherPageLib() {
       if (tail) t = t.slice(0, -1);
       const hide = cs.webkitTextSecurity;
       if (hide && hide !== 'none') t = t.replace(/[^\n]/gu, '•');
-      else if (cs.textTransform.includes('uppercase')) t = t.toUpperCase();
+      else if (cs.textTransform.includes('uppercase')) t = around ? capitals(t, node) : t.toUpperCase();
       else if (cs.textTransform.includes('lowercase')) t = t.toLowerCase();
       else if (cs.textTransform.includes('capitalize')) t = t.replace(/(^|[^\p{L}\p{N}\p{M}'’])(\p{L})/gu, (m, a, b) => a + b.toUpperCase());
       put(t);
@@ -853,7 +863,9 @@ export function cctetherPageLib() {
       // Not rendered (hidden, a <noscript>, inside a canvas...): innerText would give all its text.
       if (display !== 'contents' && !node.checkVisibility()) return;
       if (node.localName === 'br') { endLine(); put('\n'); return; }
-      const own = OWN_RULES.has(node.localName);
+      const link = around && isLink(node);
+      if (link) out.push(node);
+      const own = OWN_RULES.has(node.localName) && !around?.has(node); // (a link in an <object> that shows what is inside it)
       const inline = /^(inline|contents|ruby|table-cell|table-column)/.test(display);
       // Boxes in a line that have lines of their own inside; what comes after one follows a box.
       const box = inline && (own || node.localName === 'svg' || /^(inline-|table-cell)/.test(display));
@@ -862,9 +874,9 @@ export function cctetherPageLib() {
       const whole = isHtml(node) && (own || (!mixed(node) && (!inline || !node.childElementCount)));
       // innerText breaks no line around a table's head or body. (In shadow DOM this gives a blank line, as before.)
       const group = later.has(node) && /^table-(row|header|footer)-group$/.test(display);
-      const around = node.localName === 'p' ? 2 : group || (inline && node.localName !== 'select') ? 0 : 1;
+      const gap = node.localName === 'p' ? 2 : group || (inline && node.localName !== 'select') ? 0 : 1;
       const row = display === 'table-row';
-      if (around && !row) line(whole ? edge(node, false) : around);
+      if (gap && !row) line(whole ? edge(node, false) : gap);
       if (box) {
         if (space) { out.push(' '); space = false; }
         last = '\n';
@@ -878,10 +890,12 @@ export function cctetherPageLib() {
         while (next && getComputedStyle(next).display !== 'table-cell') next = next.nextElementSibling;
         if (next) put('\t');
       }
-      if (around && !row) line(whole ? edge(node, true) : around);
+      if (gap && !row) line(whole ? edge(node, true) : gap);
+      if (link) out.push(node);
     };
     const cs = getComputedStyle(el);
     if (inRendering(el) && cs.contentVisibility !== 'hidden') kids(el, cs);
+    if (around) return out;
     const text = out.join('');
     cache.texts.set(el, text);
     return text;
@@ -1032,9 +1046,9 @@ export function cctetherPageLib() {
     return out.join(' ');
   }
 
-  function shortHref(el) {
-    const raw = el.getAttribute('href');
-    if (raw == null) return '';
+  function shortHref(el, hide) {
+    const raw = hide(el.getAttribute('href') ?? '');
+    if (!el.hasAttribute('href')) return '';
     if (/^\s*javascript:/i.test(raw)) return 'javascript:…';
     let u;
     try { u = new URL(raw, el.baseURI); } catch { return clip(raw, 100); }
@@ -1049,8 +1063,9 @@ export function cctetherPageLib() {
   /** "button "Sign in"" etc. — used in tool results. */
   function label(el) {
     const kind = kindOf(el) || el.localName;
-    const name = clip((isSvgText(el) && drawnText(el)[0]) || accName(el), 60);
-    return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${idText(el.id)}` : kind);
+    const hide = hiding(el);
+    const name = clip(hide((isSvgText(el) && drawnText(el)[0]) || accName(el)), 60);
+    return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${idText(hide(el.id))}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
   const labelIn = (el) => label(el) + inFrame(el);
@@ -1268,7 +1283,11 @@ export function cctetherPageLib() {
     for (let p = parentOf(el), i = 0; p && i < 4; p = parentOf(p), i++) {
       if (p === el.ownerDocument.body) break;
       const t = norm(textOf(p));
-      if (t.length > own.length + 2) { s += ` in ${tagDesc(p)} ${JSON.stringify(clip(t, 70))}`; break; }
+      if (t.length > own.length + 2) {
+        const hide = hiding(p);
+        s += ` in ${hide(tagDesc(p))} ${JSON.stringify(clip(hide(t), 70))}`;
+        break;
+      }
     }
     if (tier === 2) s += ' (contains it)';
     return s;
@@ -1344,7 +1363,8 @@ export function cctetherPageLib() {
    * it stands in for el (a visible <label> for a hidden radio or checkbox).
    */
   function line(el, kind, at = el) {
-    const quoted = (t, max) => theirs(JSON.stringify(clip(t, max)));
+    const hide = hiding(el);
+    const quoted = (t, max) => theirs(JSON.stringify(clip(hide(t), max)));
     const parts = [`[${ref(at)}] ${kind}`];
     const name = accName(el);
     if (name) parts.push(quoted(name, 80));
@@ -1356,7 +1376,7 @@ export function cctetherPageLib() {
     }
     if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(`type=${el.type}`);
     if (kind === 'link' || (tag === 'a' && el.hasAttribute('href'))) {
-      const h = shortHref(el);
+      const h = shortHref(el, hidingOn(el));
       if (h) parts.push(`→ ${theirs(h)}`);
     }
     if (tag === 'select') {
@@ -1404,6 +1424,325 @@ export function cctetherPageLib() {
   }
 
   // ---- read_page -------------------------------------------------------------------------------
+  /** Where a link is said to lead, as written, or null if el is none. (In an SVG also the older way.) */
+  const hrefIn = (el) => (el.localName !== 'a' ? null : el.getAttribute('href') ?? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+  const isLink = (el) => hrefIn(el) != null;
+  const HEADING = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+
+  /**
+   * The web address that link a leads to: { to }, or { why } it isn't given: 'place' (in this page),
+   * 'other' (no web address), 'long' (on this site: mostly its own menus; not in a heading, as search
+   * results are) or 'huge'. It is given whole or not at all: this is for opening it.
+   * here: the addresses of the page itself, without what follows a #.
+   */
+  function addressOf(a, here) {
+    let u;
+    try { u = new URL(hrefIn(a), a.baseURI); } catch { return { why: 'other' }; }
+    if (!/^https?:$/.test(u.protocol)) return { why: 'other' };
+    let to = u.href;
+    const hash = to.indexOf('#');
+    if (here.has(hash < 0 ? to : to.slice(0, hash)) && !/^#!?\//.test(u.hash)) return { why: 'place' };
+    const words = hash < 0 ? -1 : to.indexOf(':~:', hash); // (to highlight there)
+    if (words > 0) to = to.slice(0, words === hash + 1 ? hash : words);
+    if (to.length > 2000) return { why: 'huge' };
+    if (to.length > 200 && u.host === location.host && !a.closest(HEADING) && !a.querySelector(HEADING)) return { why: 'long', to };
+    return { to };
+  }
+
+  /**
+   * The links in root that show something: { from, to, address, why } each, from and to where their
+   * words are in `text` (its textOf, tidied; base is added). address: see addressOf; why: also 'bare'
+   * (no words, only a picture) or 'lost' (it can't be told where in the text they are).
+   *
+   * Going by what textOf puts together when it walks through all that the links are in: that has other
+   * white space than innerText here and there, but the same characters otherwise, and so they are
+   * counted. If the two differ after all, all of them are lost: to go by what is alike before or after
+   * the difference, or by words that are there only once, can end up at another place with the same words.
+   */
+  function linksIn(root, text, base = 0) {
+    const around = new Set([root]);
+    let any = isLink(root);
+    for (const a of allInside(root)) {
+      if (!isLink(a)) continue;
+      any = true;
+      for (let p = flatParent(a); p && !around.has(p); p = flatParent(p)) around.add(p);
+    }
+    let outer = root;
+    while (outer && !isLink(outer)) outer = flatParent(outer);
+    if (!any && !outer) return [];
+    const pieces = [textOf(root, around)].flat();
+    if (outer) { pieces.unshift(outer); pieces.push(outer); }
+    // White space left out, and capitals and the dot of an i (textOf makes them a little differently).
+    const solid = (t) => t.replace(/\s+/g, '');
+    const fold = (words) => { const t = words.replace(/[\u0130\u0131]/g, 'i'); const l = t.toLowerCase(); return l.length === t.length ? l : t.replace(/./gsu, (c) => (c.toLowerCase().length === c.length ? c.toLowerCase() : c)); };
+    const walked = fold(solid(pieces.filter((p) => typeof p === 'string').join('')));
+    const shown = fold(solid(text));
+    const at = []; // where each of its characters is in `text`
+    for (let i = 0; i < text.length; i++) if (/\S/.test(text[i])) at.push(i);
+    const same = walked === shown;
+    const here = new Set([root.ownerDocument.URL, location.href].map((url) => new URL(url).href.split('#')[0]));
+    const out = [];
+    const begun = new Map();
+    let n = 0;
+    for (const p of pieces) {
+      if (typeof p === 'string') n += solid(p).length;
+      else if (!begun.has(p)) begun.set(p, n);
+      else {
+        const from = begun.get(p);
+        if (from === n && !rendered(p)) continue;
+        const { to: address, why } = addressOf(p, here);
+        if (why || from === n) out.push({ address, why: why ?? 'bare' });
+        else if (!same) out.push({ address, why: 'lost' });
+        else out.push({ from: base + at[from], to: base + at[n - 1] + 1, address });
+      }
+    }
+    return out;
+  }
+
+  // ---- logins in web addresses -----------------------------------------------------------------
+  // The service hides them wherever it sees such an address whole (server/src/logins.js, whose rule
+  // this is). An element can hold a part of one: pages make a link of "password@host" where the text
+  // says postgres://user:password@host. By itself that is not known for one.
+  const LOGIN_PART = /((?<![a-z0-9+.-])(?:https?|wss?|ftp):|:[\\/]+|(?:^|(?<=[\s"'(<=,[]))[\\/]{2,})(?=((?:[!$-.0-9;=@-[\]-~]|:(?![\\/]))+))\2/gi;
+  const LOGIN_HIDDEN = '[login hidden by cctether]';
+
+  /** Does el begin a line of its own (or a table cell), so that what is before it isn't joined to its text? */
+  const breaksLine = (el) => el.localName === 'br' || !/^(inline|contents|ruby|none)/.test(getComputedStyle(el).display);
+  /** The same, if it is shown (or with all). */
+  const breaksHere = (el, all) => breaksLine(el) && (all || el.checkVisibility());
+  /** The element whose lines node is in. */
+  function linesOf(node) {
+    let p = parentOf(node);
+    while (p && !breaksLine(p)) p = parentOf(p);
+    return p;
+  }
+  /** Is this text, or element, shown at all? */
+  function isShown(node) {
+    let p = node.nodeType === 1 ? node : parentOf(node);
+    if (!p || getComputedStyle(p).visibility !== 'visible') return !p;
+    while (p && getComputedStyle(p).display === 'contents') p = parentOf(p);
+    return !p || p.checkVisibility();
+  }
+
+  // Beside an element no more is needed: before it, the beginning of an address; after it, the end of its login.
+  const ENOUGH = /[^\\/][\\/]|[?#"<>]/;
+  const ENOUGH_AFTER = /[\\/?#"<>]/;
+  /**
+   * The text shown joined to one end of el, up to white space or the end of the line: { t, whole }. Beside
+   * it (before it or, with after, after it), as far as that can matter to a login; or inside, from its
+   * beginning on (with after) or back from its end: whole, if that is all there is in it.
+   * all: also what is hidden.
+   */
+  function joinedTo(el, { after = false, inside = false, all = false } = {}) {
+    const lines = linesOf(el);
+    const nodes = el.ownerDocument.createTreeWalker(inside ? el : el.getRootNode(), NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    nodes.currentNode = el;
+    if (after !== inside) for (let last = el; last; last = last.lastChild) nodes.currentNode = last;
+    const step = () => (after ? nodes.nextNode() : nodes.previousNode());
+    let t = '';
+    let node = inside && !after ? nodes.currentNode : step();
+    for (let i = 0; i < 100 && t.length < 2000; i++, node = step()) {
+      if (!node || (inside && node === el)) return { t, whole: true };
+      if (node.nodeType === 1) {
+        if (breaksHere(node, all)) break;
+        continue;
+      }
+      if (node.nodeType !== 3 || (!all && !isShown(node))) continue; // (a comment can be the last in it)
+      if (linesOf(node) !== lines) break;
+      const piece = (after ? /^\S*/ : /\S*$/).exec(after ? node.data.slice(0, 2000) : node.data.slice(-2000))[0];
+      t = after ? t + piece : piece + t;
+      if (piece.length < node.data.length || (!inside && (after ? ENOUGH_AFTER : ENOUGH).test(t))) break;
+    }
+    return { t, whole: false };
+  }
+
+  /** Where the logins of web addresses are in t: [from, to, start] each, start being where the address begins. */
+  function loginsIn(t) {
+    const found = [];
+    for (const m of t.matchAll(LOGIN_PART)) {
+      const from = m.index + m[0].length - m[2].length;
+      const login = m[2].lastIndexOf('@');
+      if (login > 0) found.push([from, from + login, m.index]);
+    }
+    return found;
+  }
+
+  /** The password in a login, if it is long enough to look for it elsewhere. */
+  const passwordIn = (login) => /^[^:]*:(.{4,})$/s.exec(login)?.[1];
+
+  /** The parts of logins that el shows, where the address begins before el or its login ends after it. */
+  function partLogins(el) {
+    if (breaksLine(el) || !parentOf(el)) return [];
+    const all = !isShown(el);
+    const before = joinedTo(el, { all }).t;
+    const lead = joinedTo(el, { after: true, inside: true, all });
+    const trail = lead.whole ? lead : joinedTo(el, { inside: true, all });
+    if (!/:|[\\/]{2}/.test(`${before}${lead.t} ${trail.t}`)) return []; // (no address begins there)
+    const after = joinedTo(el, { after: true, all }).t;
+    const parts = new Set();
+    const look = (a, own, b) => {
+      for (const [from, to, start] of loginsIn(a + own + b)) {
+        if (start >= a.length && to < a.length + own.length) continue; // (whole in it)
+        const part = own.slice(Math.max(0, from - a.length), Math.max(0, to - a.length));
+        if (part) parts.add(part);
+      }
+    };
+    if (lead.whole) look(before, lead.t, after);
+    else { look(before, lead.t, ''); look('', trail.t, after); }
+    return [...parts];
+  }
+
+  /** t with these places ([from, to) each) hidden. */
+  function without(t, places) {
+    let out = '';
+    let end = 0;
+    for (const [from, to] of places.sort((a, b) => a[0] - b[0])) {
+      if (from > end || !out) out += t.slice(end, from) + LOGIN_HIDDEN;
+      end = Math.max(end, to);
+    }
+    return out + t.slice(end);
+  }
+  /** As an address has it. */
+  const encoded = (p) => [encodeURI(p.toWellFormed()), encodeURIComponent(p.toWellFormed())];
+
+  /**
+   * A function that hides these parts of logins in a text, wherever they are in it, and the logins that are
+   * whole in it: with a part of one left out, the service might not know another any more.
+   */
+  function hidingParts(parts) {
+    const any = new Set(parts.flatMap((p) => [p, ...encoded(p)]));
+    const wanted = new RegExp([...any].sort((a, b) => b.length - a.length).map((p) => p.replace(/[^\p{L}\p{N}\s]/gu, '\\$&')).join('|'), 'gi'); // (it may be shown in capitals)
+    return (t) => without(String(t), [...loginsIn(String(t)), ...[...String(t).matchAll(wanted)].map((m) => [m.index, m.index + m[0].length])]);
+  }
+  /** The same for what is said about el: nothing is hidden if it shows no such part. */
+  function hiding(el) {
+    const parts = partLogins(el);
+    return parts.length ? hidingParts(parts) : (t) => t;
+  }
+
+  /** The same for el's attributes: what a link shows may be whole there, but its address can have the password alone (mailto:password@host). */
+  function hidingOn(el) {
+    const own = isLink(el) ? el.textContent.slice(0, 5000) : '';
+    const whole = own.includes('@') ? loginsIn(own).map(([from, to]) => passwordIn(own.slice(from, to))).filter(Boolean) : [];
+    return whole.length ? hidingParts([...partLogins(el), ...whole]) : hiding(el);
+  }
+
+  /** Hide the logins in clone, a copy of root, that tags divide: the service doesn't know them for one then. */
+  function hideDivided(root, clone) {
+    const alone = breaksLine(root) || !parentOf(root);
+    const beside = (after, all) => (alone ? '' : joinedTo(root, { after, all }).t);
+    if (![root.textContent, beside(true, true), beside(true, false)].some((t) => t.includes('@'))) return;
+    const kinds = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT;
+    const [real, copy] = [root, clone].map((r) => r.ownerDocument.createTreeWalker(r, kinds));
+    const copies = new Map([[root, clone]]);
+    const nodes = []; // the texts, and what breaks the line between them
+    while (real.nextNode() && copy.nextNode()) {
+      const node = real.currentNode;
+      if (node.nodeType === 1) {
+        copies.set(node, copy.currentNode);
+        if (breaksLine(node)) nodes.push({ shown: breaksHere(node) });
+      } else if (!/^(script|style)$/.test(node.parentNode.localName ?? '')) {
+        nodes.push({ node, copy: copy.currentNode, lines: linesOf(node), shown: isShown(node), cuts: [] });
+      }
+    }
+    const named = new Map(); // element that shows some of one -> the parts of each of those logins, which its attributes may repeat
+    const wordsOf = (parts) => [...new Set(parts)].map((p) => ({ p, as: [...new Set([p, ...encoded(p)].map((x) => x.toLowerCase()))] }));
+    /** e shows some of the login of these words. False if that was known. */
+    const add = (e, words) => {
+      if (!named.has(e)) named.set(e, { logins: [], count: 0 }); // (counted here: many may ask for it)
+      const has = named.get(e);
+      if (has.logins.at(-1) === words) return false;
+      has.logins.push(words);
+      has.count += words.length;
+      return true;
+    };
+    const links = new Map(); // element -> the link that it is, or is in
+    const linkOver = (e) => {
+      const way = [];
+      let p = e;
+      while (p && !links.has(p) && !isLink(p)) { way.push(p); p = p === root ? null : parentOf(p); }
+      const link = !p ? null : links.has(p) ? links.get(p) : p;
+      for (const x of way) links.set(x, link);
+      return link;
+    };
+    // As it is shown, and with what is hidden (that is in the HTML, too).
+    for (const all of [false, true]) {
+      let joined = beside(false, all);
+      const own = alone ? root : linesOf(root);
+      let [lines, apart] = [own, false];
+      const used = [];
+      for (const t of nodes) {
+        if (!all && !t.shown) continue;
+        if (!t.node) { apart = true; continue; }
+        if (apart || t.lines !== lines) joined += '\n';
+        [lines, apart] = [t.lines, false];
+        used.push({ t, from: joined.length, to: joined.length + t.node.data.length });
+        joined += t.node.data;
+      }
+      if (apart || lines !== own) joined += '\n';
+      joined += beside(true, all);
+      let k = 0;
+      for (const [from, to, start] of loginsIn(joined)) {
+        while (k < used.length && used[k].to <= from) k++;
+        const whole = k < used.length && start >= used[k].from && to < used[k].to;
+        if (whole) {
+          const link = linkOver(parentOf(used[k].t.node));
+          const password = link && passwordIn(joined.slice(from, to));
+          if (password) add(link, wordsOf([password]));
+          if (!/[\\/]/.test(joined[start])) continue; // (the service knows it; not one that begins with // right after a tag)
+        }
+        const [parts, touched] = [[], []];
+        for (let i = k; i < used.length && used[i].from < to; i++) {
+          const { t, from: at } = used[i];
+          const cut = [Math.max(from, at) - at, Math.min(to, used[i].to) - at];
+          if (cut[0] >= cut[1]) continue;
+          t.cuts.push(cut);
+          parts.push(t.node.data.slice(...cut));
+          touched.push(t);
+        }
+        if (whole) continue;
+        const words = wordsOf(parts);
+        for (const t of touched) {
+          for (let e = parentOf(t.node); e && e !== t.lines; e = e === root ? null : parentOf(e)) {
+            if (!add(e, words)) break; // (so have those around it)
+          }
+          // Also a link that is a block, or around one.
+          const link = linkOver(parentOf(t.node));
+          if (link) add(link, words);
+        }
+      }
+    }
+    for (const { node, copy: to, cuts } of nodes) if (cuts?.length) to.data = without(node.data, cuts);
+    // What is in a link may repeat them, too: a picture's description.
+    const may = new Map(); // element -> such lists, its own and those of the links around it
+    for (const [e, list] of named) {
+      for (const d of isLink(e) ? [e, ...e.querySelectorAll('*')] : [e]) {
+        if (!d.attributes.length) continue;
+        if (may.has(d)) may.get(d).push(list);
+        else may.set(d, [list]);
+      }
+    }
+    // Each attribute once, with all the parts it may have: a second time would bring back what the first hid.
+    let work = 0;
+    for (const [d, lists] of may) {
+      const many = lists.reduce((n, list) => n + list.count, 0);
+      for (const a of d.attributes) {
+        const v = a.value.toLowerCase();
+        const cost = many * (100 + v.length);
+        // (Nothing that a page has takes that long. If one does, the attribute is hidden whole.)
+        let hidden = work + cost > 5e7 ? LOGIN_HIDDEN : null;
+        if (!hidden) {
+          work += cost;
+          const some = new Set();
+          for (const list of lists) for (const words of list.logins) for (const { p, as } of words) if (as.some((x) => v.includes(x))) some.add(p);
+          if (!some.size) continue;
+          hidden = some.size * v.length > 1e6 ? LOGIN_HIDDEN : hidingParts([...some])(a.value);
+        }
+        copies.get(d)?.setAttribute(a.name, hidden);
+      }
+    }
+  }
+
   function tidy(t) {
     return String(t).replace(/\r\n?/g, '\n').replace(/[ \t ]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   }
@@ -1437,7 +1776,9 @@ export function cctetherPageLib() {
   function readText(o) {
     const root = rootOf(o.selector);
     if (root.__error) return root;
-    let text = tidy(textIn(root));
+    const plain = tidy(textIn(root));
+    let text = root === document.body ? plain : hiding(root)(plain);
+    const links = !o.links ? undefined : text === plain ? linksIn(root, text) : linksIn(root, plain).map((l) => ({ address: l.address, why: l.why ?? 'lost' }));
     const own = [];
     const heads = [];
     const say = (t) => { own.push([text.length, text.length + t.length]); text += t; };
@@ -1453,6 +1794,7 @@ export function cctetherPageLib() {
         const body = f.doc.body || f.doc.documentElement;
         text += ' ──\n';
         const inner = tidy(textIn(body));
+        if (links) links.push(...linksIn(body, inner, text.length));
         if (inner) text += inner;
         else say(isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)');
       } else if (f.pdf === 'later') {
@@ -1466,7 +1808,7 @@ export function cctetherPageLib() {
         say(`: cctether can't read inside it (another site's, or sandboxed).${open ? ' Its declared address can be opened on its own with open_tab, but it may not work the same there.' : ''} ──`);
       }
     }
-    return { title: document.title, url: location.href, text, own, heads, frames: n, ...unseen(root), capped: !!cache.capped, hidden: isHidden(root) };
+    return { title: document.title, url: location.href, text, links, own, heads, frames: n, ...unseen(root), capped: !!cache.capped, hidden: isHidden(root) };
   }
 
   /**
@@ -1652,6 +1994,7 @@ export function cctetherPageLib() {
     // Work on a copy inside an inert document: nothing in it loads or runs.
     const doc = document.implementation.createHTMLDocument('');
     const clone = doc.importNode(root, true);
+    hideDivided(root, clone);
     let scripts = 0;
     let styles = 0;
     let attrs = 0;
@@ -1723,11 +2066,12 @@ export function cctetherPageLib() {
     for (let i = 0; i < n; i++) {
       const el = list[i];
       const r = topRect(el);
+      const [hide, hideOn] = [hiding(el), hidingOn(el)];
       const attrs = [];
       for (const a of FIND_ATTRS) {
         let v = el.getAttribute(a);
         if (a === 'src' && v != null && (isFrameEl(el) || showsPdf(el))) v = frameSrc(el).text;
-        if (v != null && v !== '') attrs.push(`${a}=${JSON.stringify(clip(v, a === 'href' || a === 'src' ? 120 : 60))}`);
+        if (v != null && v !== '') attrs.push(`${a}=${JSON.stringify(clip(hideOn(v), a === 'href' || a === 'src' ? 120 : 60))}`);
       }
       const pdf = showsPdf(el);
       if (pdf) attrs.push(`${pdf === 'yes' ? 'shows a PDF' : 'seems to be a PDF'} (${pdf === 'later' ? 'not loaded yet' : "can't be searched"})`);
@@ -1740,11 +2084,11 @@ export function cctetherPageLib() {
       const vis = rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden';
       let text = '';
       if (el.localName !== 'select' && el.localName !== 'input' && el.localName !== 'textarea') {
-        text = clip(norm(textIn(el)), 100);
+        text = clip(hide(norm(textIn(el))), 100);
       }
       let tag = el.localName;
-      if (el.id) tag += `#${clip(el.id, 40)}`;
-      const cls = [...el.classList].slice(0, 3).map((c) => clip(c, 30));
+      if (el.id) tag += `#${clip(hideOn(el.id), 40)}`;
+      const cls = [...el.classList].slice(0, 3).map((c) => clip(hideOn(c), 30));
       if (cls.length) tag += `.${cls.join('.')}`;
       items.push({
         ref: ref(el), tag, attrs, text, vis, frame: inFrame(el),
@@ -3585,7 +3929,7 @@ export function cctetherPageLib() {
       return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
     }
     if (disabled(d) || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
-    const name = clip(accName(d), 60);
+    const name = clip(hiding(d)(accName(d)), 60);
     const kind = kindOf(d) || roleOf(d) || d.localName;
     return {
       native: false, ref: ref(d), doc: docToken, desc: (name ? `${kind} ${JSON.stringify(name)}` : kind) + inFrame(d), list: roleOf(d) === 'listbox',

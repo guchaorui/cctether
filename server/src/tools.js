@@ -111,11 +111,12 @@ export const TOOLS = [
   {
     name: 'read_page',
     title: 'Read page',
-    description: 'Read the page, including same-origin iframes. mode "text" (default): visible text. "interactive": numbered list of links, buttons, inputs etc. — pass a number as `ref` to click/type/hover/select_option/scroll/screenshot. "html": HTML of `selector` (default body). Long output is split: pass the returned offset to continue.',
+    description: 'Read the page, including same-origin iframes. mode "text" (default): visible text; `links: true` adds where its links lead, as for search results. "interactive": numbered list of links, buttons, inputs etc. — pass a number as `ref` to click/type/hover/select_option/scroll/screenshot. "html": HTML of `selector` (default body). Long output is split: pass the returned offset to continue.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: { type: 'string', enum: ['text', 'interactive', 'html'] },
+        links: { type: 'boolean', description: 'Mode "text": the full address after each link\'s words, in < >. Default false.' },
         selector: { ...selector, description: 'Limit to this element (CSS selector; the first visible match, or for "html" the first match).' },
         from_text: { type: 'string', minLength: 1, maxLength: 200, description: 'Start at the first place with this text (instead of offset).' },
         offset: { type: 'integer', minimum: 0, description: 'Character offset to continue from.' },

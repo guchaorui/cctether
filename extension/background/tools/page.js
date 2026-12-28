@@ -3,7 +3,7 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError, tooLateError } from './errors.js';
-import { untrusted, q, page, placesOf, beforeLogin, hasLogin, cutCheckTokens, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
+import { untrusted, q, page, pageWithLinks, linksOutsideLogins, isGivenWhole, placesOf, beforeLogin, hasLogin, cutCheckTokens, addressWithoutCheck, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
@@ -324,15 +324,24 @@ export async function readPage({ s }, args) {
   // which frame or element is meant. (An older page library, from before an update, gives neither.)
   let own = [];
   let labels = [];
+  let links = null;
+  let places;
   let unread = '';
   let after = '';
   const take = (t, r) => { ({ text: body, lists: [own, labels] } = cutCheckTokens(t, r.own ?? [], r.heads ?? [])); };
   if (mode === 'text') {
-    const r = await s.lib('readText', [{ selector: sel }]);
+    const r = await s.lib('readText', [{ selector: sel, links: args.links }]);
     header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
     if (r.frames || r.blind || r.pdfs) header += `\n${frameNote(r)}`;
     unread = blindText(r) + cappedText(r);
-    take(r.text, r);
+    const all = r.links?.map((l) => (l.address ? { ...l, address: addressWithoutCheck(l.address) } : l));
+    const placed = (all ?? []).filter((l) => !l.why);
+    ({ text: body, lists: [own, labels, places] } = cutCheckTokens(r.text, r.own ?? [], r.heads ?? [], placed.map((l) => [l.from, l.to])));
+    if (args.links) {
+      links = linksOutsideLogins(body, placed.map((l, i) => ({ address: l.address, from: places[i][0], to: places[i][1] })).filter((l) => l.to > l.from && isGivenWhole(l.address)))
+        .sort((a, b) => a.to - b.to);
+      header += `\n${linksNote(all, links)}`;
+    }
     if (!body) {
       body = !sel && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`;
       own = [[0, body.length]];
@@ -369,7 +378,7 @@ export async function readPage({ s }, args) {
   const pdf = body.length < 1000 && offset === 0 && await s.lib('isPdf');
   if (pdf) body = NOT_READABLE_PDF;
   const from = args.from_text == null || pdf ? null : startAt(args, mode, body, own, labels, unread);
-  const p = page(body, from?.offset ?? offset, max);
+  const p = links && !pdf ? pageWithLinks(body, links, from?.offset ?? offset, max) : page(body, from?.offset ?? offset, max);
   const out = untrusted(`${header}\n\n${p.slice}`) + [from?.note, p.note, after, s.checked && checkNote(s.tabId)].filter(Boolean).map((x) => `\n${x}`).join('');
   return { content: [text(out)] };
 }
@@ -403,6 +412,29 @@ function startAt({ from_text: wanted, selector }, mode, body, own, labels, unrea
 
 const cappedText = (r) => (r.capped ? ' (Only the first 20 frames were searched.)' : '');
 const thereArePdfs = ({ pdfs, guess }) => `There ${pdfs === 1 ? (guess ? 'seems to be a PDF' : 'is a PDF') : `${guess ? 'seem to be' : 'are'} ${pdfs} PDFs`} in the page, whose text can't be read`;
+
+/**
+ * What read_page's text says about the addresses in it. all: the links as the page library gives them
+ * (linksIn; undefined from one from before an update), given: those with an address in the text.
+ */
+function linksNote(all, given) {
+  if (!all) return 'Links: no addresses, because this page was opened before cctether was updated. Reload it and read it again.';
+  const addresses = new Set(given.map((l) => l.address));
+  const left = new Map();
+  for (const l of all) if (!l.address || !addresses.has(l.address)) left.set(l.why ?? 'secret', (left.get(l.why ?? 'secret') ?? 0) + 1);
+  const said = [
+    ['long', 'over 200 characters, on this site'],
+    ['huge', 'over 2000 characters'],
+    ['bare', 'without words (a picture)'],
+    ['place', 'to a place in this page'],
+    ['other', 'not to a web address (mailto:, javascript: and the like)'],
+    ['secret', 'with a login in them, or otherwise not to be shown as they are'],
+    ['lost', "whose place in the text can't be told"],
+  ].filter(([why]) => left.has(why)).map(([why, what]) => `${left.get(why)} ${what}`);
+  return (given.length ? 'Links: the address follows the words, in < >. A repeated one is given only once.' : `Links: ${all.length ? 'no address to give' : 'there are none here'}.`)
+    + (said.length ? ` Left out: ${said.join(', ')}.` : '')
+    + (left.has('long') || left.has('huge') || left.has('bare') || left.has('lost') ? ' Click those with mode "interactive", or get their addresses with evaluate.' : '');
+}
 
 /** What read_page's text says about frames. */
 function frameNote(r) {

@@ -151,7 +151,7 @@ Claude gets these 25 tools:
 | `close_tab` | Closes a tab in the group. |
 | `mute_tab` | Mutes a tab in the group, so a page that plays sound doesn't disturb you (Chrome's own tab mute). |
 | `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load or, if Claude asks, only until some text or element is there. |
-| `read_page` | Reads the page, including same-origin iframes: visible text, a numbered list of interactive elements, or the HTML of a selector. Long output is split, and reading can start at a given piece of text. |
+| `read_page` | Reads the page, including same-origin iframes: visible text (with the address of each link, if Claude asks), a numbered list of interactive elements, or the HTML of a selector. Long output is split, and reading can start at a given piece of text. |
 | `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. |
 | `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Elements come out at up to 2×, so small text and icons are sharp. Each screenshot has a number, so points on it can be clicked directly. |
 | `resize_viewport` | Resizes a tab's viewport (for example to a phone width) without resizing the browser window. |

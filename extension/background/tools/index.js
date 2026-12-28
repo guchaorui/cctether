@@ -42,8 +42,9 @@ function checkPointer(a) {
 
 const dragEnd = { ref: A.ref, selector: A.selector, text: A.text, x: A.x, y: A.y };
 
-/** read_page: where to start is said in one way. */
-function checkFrom(a) {
+/** read_page: where to start is said in one way, and links are for the text. */
+function checkRead(a) {
+  if (a.links && (a.mode ?? 'text') !== 'text') throw new ToolError('bad_args', '`links` is for mode "text".');
   if (a.from_text == null) return;
   if (!a.from_text.trim()) throw new ToolError('bad_args', '`from_text` is only white space.');
   if (a.offset != null) throw new ToolError('bad_args', 'Pass `from_text` or `offset`, not both: `from_text` finds where to start; to go on from there, pass only the `offset` it gave.');
@@ -100,10 +101,10 @@ const TOOLS = {
   read_page: {
     kind: 'page', looks: true,
     args: {
-      mode: oneOf('text', 'interactive', 'html'), selector: A.selector, from_text: str(1, 200), offset: int(0),
+      mode: oneOf('text', 'interactive', 'html'), links: bool(), selector: A.selector, from_text: str(1, 200), offset: int(0),
       max_chars: int(500, 100000), tab: A.tab,
     },
-    check: checkFrom,
+    check: checkRead,
     run: readPage,
   },
   find: {

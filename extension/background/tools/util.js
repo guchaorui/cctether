@@ -119,6 +119,14 @@ export function cutCheckTokens(text, ...lists) {
 }
 export const withoutCheckTokens = (text) => cutCheckTokens(text).text;
 
+/** An address by itself (as URL has it) without those parameters. In a text a dot at the end may be the sentence's; here it is theirs. */
+export function addressWithoutCheck(address) {
+  const [, before, query, hash] = /^([^?#]*)(\?[^#]*)?(.*)$/s.exec(address);
+  if (!query?.includes('__cf_chl_')) return address;
+  const left = query.slice(1).split('&').filter((p) => !/^__cf_chl_\w+=/.test(p)).join('&');
+  return before + (left && `?${left}`) + hash;
+}
+
 /** Does only the part after # differ, and name a place in the page rather than a page of an app ("#/inbox")? */
 export function onlyHash(from, to) {
   const [a, b] = [from.split('#'), to.split('#')];
@@ -142,6 +150,7 @@ export const OTHER_PROGRAM = 'the address seems to be one that another program o
 export function normalizeUrl(input) {
   let s = String(input ?? '').trim();
   if (!s) return 'about:blank';
+  if (/^[\\/](?![\\/])/.test(s)) throw new ToolError('bad_args', `${q(input, 200)} is only a path: put the site before it, as in https://example.com${s.length < 100 ? s.replaceAll('\\', '/') : '/…'}.`);
   const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[^/:?#]+:\d+(?:[/?#]|$)/.test(s);
   if (!hasScheme) {
     if (s.startsWith('//')) s = s.slice(2);
@@ -323,17 +332,18 @@ export function hasLogin(text, i, j) {
 /** Offset i, or where the web address starts whose login it is in. */
 export const beforeLogin = (text, i) => loginAt(text, i)?.address ?? i;
 
+const LOGIN_HIDDEN = '[login hidden by cctether]';
+const CUT_HIDDEN = '[cut off, hidden by cctether]';
+
 /**
- * Split long text for paging: returns the slice plus a continuation note (or ''). Neither end is ever
- * inside the login of a web address, which the service would not know for one then (loginAt); one that is
- * longer than a whole page is left out here. Every page ends further on than it begins.
+ * Where a page of a long text begins and ends. Neither end is ever inside the login of a web address, which
+ * the service would not know for one then (loginAt); hidden is one that is longer than a whole page.
  */
-export function page(text, offset = 0, maxChars = 20000) {
-  const total = text.length;
-  offset = beforeLogin(text, Math.min(offset, total));
-  let end = Math.min(total, offset + maxChars);
+function pageEnds(text, offset, maxChars) {
+  offset = beforeLogin(text, Math.min(offset, text.length));
+  let end = Math.min(text.length, offset + maxChars);
   let hidden = null;
-  if (end < total) {
+  if (end < text.length) {
     // Prefer to cut at a line break if one is reasonably close.
     const nl = text.lastIndexOf('\n', end);
     if (nl > offset + maxChars * 0.8) end = nl + 1;
@@ -341,11 +351,90 @@ export function page(text, offset = 0, maxChars = 20000) {
     if (login?.address > offset) end = login.address;
     else if (login) [hidden, end] = [login, login.to];
   }
+  return { offset, end, hidden };
+}
+
+const pageNote = (offset, end, total) => (end < total
+  ? `Showing characters ${offset}–${end} of ${total}. To continue, call again with offset: ${end}.`
+  : (offset > 0 ? `Showing characters ${offset}–${end} of ${total} (end).` : ''));
+
+/**
+ * Split long text for paging: returns the slice plus a continuation note (or ''). A login that is longer
+ * than a whole page is left out here. Every page ends further on than it begins.
+ */
+export function page(text, from = 0, maxChars = 20000) {
+  const { offset, end, hidden } = pageEnds(text, from, maxChars);
   // (An address can begin with any number of slashes.)
   const start = hidden && (hidden.from - offset > maxChars ? `${text.slice(offset, offset + maxChars)}…` : text.slice(offset, hidden.from));
-  const slice = hidden ? `${start}[login hidden by cctether]` : text.slice(offset, end);
-  const note = end < total
-    ? `Showing characters ${offset}–${end} of ${total}. To continue, call again with offset: ${end}.`
-    : (offset > 0 ? `Showing characters ${offset}–${end} of ${total} (end).` : '');
-  return { slice, note, end, total };
+  const slice = hidden ? `${start}${LOGIN_HIDDEN}` : text.slice(offset, end);
+  return { slice, note: pageNote(offset, end, text.length), end, total: text.length };
+}
+
+/** Would this address come out as it is (see untrusted, withoutCheckTokens, and what the service hides)? */
+export const isGivenWhole = (address) => !address.match(TAG_RE) && !hasLogin(address, 0, address.length) && withoutCheckTokens(address) === address;
+
+/**
+ * The links of a text ({ from, to, address }: their words are from ... to) that don't have a part of the
+ * login of a web address for their words. An address would show it: pages make "password@host" of
+ * postgres://user:password@host a link.
+ */
+export function linksOutsideLogins(text, links) {
+  const logins = [...loginsIn(text, 0, text.length)];
+  return links.filter(({ from, to }) => {
+    let [n, over] = [0, logins.length]; // n: the first that ends after `from`
+    while (n < over) {
+      const mid = (n + over) >> 1;
+      if (logins[mid].to <= from) n = mid + 1;
+      else over = mid;
+    }
+    for (; n < logins.length && logins[n].from < to; n++) if (from > logins[n].address || to <= logins[n].to) return false;
+    return true;
+  });
+}
+
+/**
+ * page() with where links lead: each " <address>" after its words (links: see linksOutsideLogins, in the
+ * order they end). Offsets are of the text without them, maxChars is for both. So no address is ever cut.
+ * In one page a link isn't given again; a long address also not after other words. Logins are hidden
+ * here: with something put in next to one, the service might not know it any more.
+ */
+export function pageWithLinks(text, links, from = 0, maxChars = 20000) {
+  const { offset } = pageEnds(text, from, maxChars);
+  const given = new Set();
+  const edits = []; // [from, to, what stands there instead]
+  let used = 0;
+  let room = null; // for the text itself
+  let last = offset;
+  for (const l of links) {
+    if (l.to <= offset) continue;
+    const key = l.address.length > 100 ? l.address : `${l.address} ${text.slice(l.from, l.to)}`;
+    if (given.has(key)) continue;
+    const more = ` <${l.address}>`;
+    if (l.to - offset + used + more.length > maxChars) {
+      // It goes to the next page with its words, unless that leaves little of this one. (If only its
+      // words are too much, they are divided, and the address comes after the rest of them.)
+      const back = l.from - offset;
+      if (back + used >= maxChars) break;
+      if (back > 0 && back + used >= maxChars / 2) room = back;
+      else if (l.to - offset + used <= maxChars) room = l.to - offset;
+      if (room !== l.to - offset) break;
+    }
+    given.add(key);
+    edits.push([l.to, l.to, more]);
+    used += more.length;
+    last = l.to;
+    if (room !== null) break;
+  }
+  const { end, hidden } = pageEnds(text, offset, room ?? Math.max(maxChars - used, last - offset, 1));
+  const note = pageNote(offset, end, text.length);
+  if (hidden && hidden.from - offset > maxChars) return { ...page(text, offset, maxChars), note };
+  for (const l of loginsIn(text, offset, end)) edits.push([l.from, l.to, text[l.to] === '…' ? CUT_HIDDEN : LOGIN_HIDDEN]);
+  let slice = '';
+  let at = offset;
+  for (const [a, b, what] of edits.sort((x, y) => x[0] - y[0])) {
+    if (a < at || b > end) continue;
+    slice += text.slice(at, a) + what;
+    at = b;
+  }
+  return { slice: slice + text.slice(at, end), note, end, total: text.length };
 }
