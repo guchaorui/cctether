@@ -287,7 +287,8 @@ for (const path of ['/hover-css', '/hover-fade', '/hover-script', '/hover-stays'
       assert.match(t, /^Did not click span "Dec 3": button "Delete" \(ref \d+\) came on top of it when the mouse went over it, so that would get the click\. If you mean that one, click it by its ref\. Else take a screenshot/);
       assert.deepEqual(await got(), []);
     }
-    assert.match(await fails('click', { text: 'Dec 3' }, 'no_element'), /on top of/);
+    // (By its text it isn't even tried: that is only a part of what the row says.)
+    assert.match(await fails('click', { text: 'Dec 3' }, 'no_element'), /^"Dec 3" is only a part of what this element says, so cctether did not click\..*in link "Bank statement/s);
     assert.deepEqual(await got(), []);
     // The row and its subject are free; the button gets the click that names it.
     assert.match(await ok('click', { selector: '#row' }), /^Clicked link "Bank statement Dec 3( Delete)?" at \(\d+, \d+\)\.$/);

@@ -65,14 +65,33 @@ export function cctetherPageLib() {
       return ERR('stale_ref', 'The page navigated or reloaded in the meantime, so cctether stopped. Check the page and try again.');
     }
     if (t && t.ref != null) {
+      if (retired.has(t.ref)) {
+        const was = retired.get(t.ref);
+        return ERR('stale_ref', `What stands ${was.startsWith('in ') ? 'in the row of' : 'in'} element ${t.ref} has changed since you got that number (${was.replace(/^in the/, 'it was in the')}), so nothing was done: the page may use the element for another row now. ${AGAIN}`);
+      }
       if (!refs.get(t.ref)?.el.deref()) {
         return ERR('stale_ref', `Element ${t.ref} is not known on the current page (numbers are reset when the page navigates or reloads). ${AGAIN}`);
       }
       const el = refEl(t.ref);
       if (!el) return ERR('stale_ref', `Element ${t.ref} has been removed from the page (or the frame it was in has navigated). ${AGAIN}`);
+      if (t.doc == null && otherRow(told.get(t.ref), el)) {
+        // The old number is gone for good, so that the same call once more doesn't get through.
+        const was = told.get(t.ref).says;
+        retire(t.ref);
+        return ERR('stale_ref', `What stands ${was.startsWith('in ') ? 'in the row of' : 'in'} element ${t.ref} has changed since you got that number (${was.replace(/^in the/, 'it was in the')}), so nothing was done: the page may use the element for another row now. If it is still the one you mean, use its new number:`, [candidate(el, 0)]);
+      }
+      if (t.query?.held != null && otherRow(held.get(t.query.held), el)) {
+        return ERR('no_element', 'Nothing was done: the page changed in the meantime, and something else stands in the row of this element now. Look at the page again.');
+      }
+      if (t.query?.row != null) { // chosen by its row a moment ago: is it still the one?
+        const again = byRow(t.query);
+        if (again.__error) return ERR(again.__error.code, `The page changed in the meantime. ${again.__error.message}`, again.__error.list);
+        if (again !== el) return ERR('no_element', 'Nothing was done: the page changed in the meantime, and another element is in that row now. Look at the page again.');
+      }
       return el;
     }
-    if (t && t.text != null) return byText(t.text, t.selector);
+    if (t && t.row != null) return byRow(t);
+    if (t && t.text != null) return byText(t.text, t.selector, t.act);
     if (t && t.selector != null) return bySelector(t.selector, firstMatch);
     return ERR('bad_args', 'Pass ref or selector to say which element.');
   }
@@ -915,7 +934,12 @@ export function cctetherPageLib() {
     return [...new Set([norm(parts.join('')), norm(parts.join(' '))])].filter(Boolean);
   }
   /** Does el show exactly this (normalised) text, with or without what is in shadow DOM? */
-  const shows = (el, text) => norm(el.innerText || '') === text || norm(textOf(el)) === text;
+  const shows = (el, text) => shownBy(el).includes(text);
+  function shownBy(el) {
+    cache.shown ??= new Map();
+    if (!cache.shown.has(el)) cache.shown.set(el, [norm(el.innerText || ''), norm(textOf(el))]);
+    return cache.shown.get(el);
+  }
 
   // ---- roles and accessible names --------------------------------------------------------------
   const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
@@ -1070,6 +1094,880 @@ export function cctetherPageLib() {
   /** label(), saying which frame the element is in, if it is in one. */
   const labelIn = (el) => label(el) + inFrame(el);
 
+  // ---- what a control says, line by line (SPEC §5.2) -------------------------------------------
+  // "Delete" is not the name of a button "Delete snapshot", whatever elements its words are in. But
+  // a button may show a title and, set apart from it, a description or a count: its title names it.
+
+  /**
+   * Why nobody sees text in el, in root: 'reader' (for screen readers only: in a box of a pixel, or clipped to
+   * nothing), 'shut' (in a box folded up to no height or no width), or ''.
+   */
+  function unseenIn(el, root) {
+    for (let p = el; p && p !== root; p = flatParent(p)) {
+      const cs = getComputedStyle(p);
+      if (/^(inline|contents)$/.test(cs.display)) continue;
+      const r = p.getBoundingClientRect();
+      const [thin, flat] = [r.width <= 2, r.height <= 2];
+      if ((thin && flat && cs.overflow !== 'visible') || /^rect\((0|1)/.test(cs.clip) || /inset\(\s*(50|100)%/.test(cs.clipPath)) return 'reader';
+      if ((thin || flat) && cs.overflow !== 'visible') return 'shut';
+    }
+    return '';
+  }
+
+  const WORDS = /[\p{L}\p{N}]/u;
+  /** Only a number: "12", "(3)", "1.2k", "99+", "-20%", "$12.00", "12:31". */
+  const isCount = (t) => /^[\s(]*[+\-−–~≈]?\s*[$€£¥₩₹]?\s*\d[\d.,]*((:\d\d)+|\s*[kKmM万亿])?\+?\s*[%$€£¥₩₹]?[\s)]*$/u.test(t);
+  /** A word that an icon font draws as a picture ("delete" in Material Icons). (Many lists of fonts for text end in "Segoe UI Symbol".) */
+  const isIcon = (t, cs) => /^\s*[a-z\d_]{3,}\s*$/.test(t) && /icon|symbol/i.test(cs.fontFamily.split(',')[0]);
+
+  /**
+   * The lines of text that root shows: a line ends where a box or a <br> does, however wide it is
+   * drawn: [{ text, full, parts: [{ node, t, r, cs }], all }]. text: only the parts with a word in them (parts);
+   * full: signs too ("→" beside the words, "$" in an element of its own); never the names of icons. In
+   * `out.unseen`: is there more for screen readers only? null: too much. leave: whose text to leave
+   * out; keys: leave out keyboard shortcuts; fields: what is filled in in a text field is a line.
+   */
+  function linesIn(root, { leave = () => false, keys = false, fields = false, max = 1500 } = {}) {
+    const lines = [];
+    let line = null;
+    let unseen = false;
+    let n = 0;
+    const walk = (node) => {
+      for (const k of flatKids(node)) {
+        if (++n > max) return;
+        if (k.nodeType === 3) {
+          const cs = getComputedStyle(parentOf(k) ?? root);
+          if (!k.data.trim()) { if (line && k.data) line.parts.push({ node: k, t: ' ' }); continue; }
+          let box = parentOf(k); // (one with display: contents is no box, but what is in it is drawn)
+          while (box && box !== root && getComputedStyle(box).display === 'contents') box = flatParent(box);
+          if (cs.visibility !== 'visible' || (box && !box.checkVisibility({ opacityProperty: true, checkOpacity: true }))) continue;
+          const range = k.ownerDocument.createRange();
+          range.selectNodeContents(k);
+          const r = [...range.getClientRects()].filter((x) => x.width > 0 && x.height > 0);
+          if (!r.length) continue;
+          const why = unseenIn(parentOf(k), root);
+          if (why) {
+            unseen ||= why === 'reader' && WORDS.test(k.data) && !isCount(k.data); // (a count is often said twice)
+            continue;
+          }
+          if (!line) lines.push(line = { parts: [] });
+          const up = cs.textTransform;
+          line.parts.push({ node: k, t: up.includes('uppercase') ? k.data.toUpperCase() : up.includes('lowercase') ? k.data.toLowerCase() : k.data, r, cs });
+        } else if (k.nodeType === 1) {
+          if (fields && (isField(k) || k.localName === 'select')) {
+            line = null;
+            const t = fieldText(k);
+            if (t && rendered(k)) lines.push({ parts: [{ node: k, t, r: [k.getBoundingClientRect()], cs: getComputedStyle(k) }] });
+          }
+          if (SKIP_TAGS.has(k.localName) || !isHtml(k) || OWN_RULES.has(k.localName)) continue;
+          if (k.localName === 'br') { line = null; continue; }
+          if (keys && isShortcut(k)) continue;
+          if (leave(k)) { if (line) line.parts.push({ node: k, t: ' ' }); continue; }
+          const { display } = getComputedStyle(k);
+          if (display === 'none') continue;
+          const inline = /^(inline|contents|ruby)/.test(display);
+          if (!inline) line = null;
+          walk(k);
+          if (!inline) line = null;
+        }
+      }
+    };
+    walk(root);
+    if (n > max) return null;
+    const out = [];
+    for (const { parts } of lines) { const l = lineOf(parts.filter((x) => !x.r || !isIcon(x.t, x.cs))); if (l) out.push(l); }
+    out.unseen = unseen;
+    return out;
+  }
+  /** The line that these pieces make, or null if there is no word in them. */
+  function lineOf(all) {
+    const parts = all.filter((x) => x.r && WORDS.test(x.t));
+    const joined = (list) => norm(list.map((x) => x.t).join(''));
+    return parts.length ? { text: joined(all.filter((x) => !x.r || parts.includes(x))), full: joined(all), parts, all } : null;
+  }
+  /** A keyboard shortcut beside what it is for: "⌘C", "Ctrl+D", "F2". In a <kbd> any key, but not a word that is none. */
+  const MOD = '(?:[⌘⇧⌥⌃]|ctrl|strg|control|alt|altgr|shift|umschalt|maj|cmd|command|meta|win|super|opt|option|fn)';
+  const KEY = '(?:.|f\\d{1,2}|del|delete|entf|suppr|esc|escape|enter|return|tab|space|backspace|home|end|pgup|pgdn|page ?up|page ?down|up|down|left|right|ins|insert|plus|minus)';
+  const SHORTCUT = new RegExp(`^(?:[⌘⇧⌥⌃][⌘⇧⌥⌃+\\s]*${KEY}|(?:${MOD}\\s*\\+\\s*)+${KEY}|(?:ctrl|strg|cmd)\\s*[a-z\\d/]|f\\d{1,2}|del|esc)$`, 'iu');
+  const KEYS_ONLY = new RegExp(`^(?:${MOD}|${KEY})(?:[\\s+]+(?:${MOD}|${KEY}))*$`, 'iu');
+  const isShortcut = (el) => {
+    const t = el.childElementCount > 6 ? '' : norm(el.textContent);
+    return !!t && t.length <= 20 && (SHORTCUT.test(t) || (el.localName === 'kbd' && KEYS_ONLY.test(t)));
+  };
+  /** What a field for text, a number or a date shows, unless it is for a password; or a list of choices. */
+  function fieldText(el) {
+    if (el.localName === 'select') return norm(selectedLabels(el).join(', '));
+    if (holdsPassword(el)) return ''; // (asked first: it is remembered, also once the page shows the password)
+    return /^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(el.type) ? '' : norm(el.value);
+  }
+  /** Does a field or a list of choices show just this (lower case)? Of several choices, one of them. */
+  const fieldSays = (el, low) => fieldText(el).toLowerCase() === low || (el.localName === 'select' && selectedLabels(el).some((t) => norm(t).toLowerCase() === low));
+  /** Is this text (lower case) all of the line l? */
+  const isLine = (l, low) => l.text.toLowerCase() === low || l.full.toLowerCase() === low;
+
+  /**
+   * What gets a press on el, as far as can be told: the control around it (or el itself), or the label of
+   * one; else the outermost box that looks clickable, by the hand cursor or onclick, but no further than
+   * its row or list entry (unless that is a line of a bigger clickable card). null: nothing known, or it is in a text field.
+   */
+  function pressable(el) {
+    let guess = null;
+    let past = null; // the row or entry that el is in
+    let hand = true; // (a box around one with another cursor says nothing about what is in that one)
+    for (let p = el, i = 0; p && i < 5000 && !isRootEl(p); p = flatParent(p), i++) {
+      if (p.isContentEditable || /^(input|textarea|select|iframe|frame|video|audio)$/.test(p.localName)) return p === el ? el : null;
+      if (isControl(p) || (p.localName === 'label' && labelled(p))) return p;
+      hand &&= getComputedStyle(p).cursor === 'pointer';
+      if (!past) {
+        // A script on a box around many controls mostly only closes a menu.
+        if (hand || ((p.hasAttribute('onclick') || (!guess && smallStop(p))) && (p === el || !holdsControl(p)))) guess = p;
+        if (p.matches(ROW)) past = p;
+      } else if (p.matches(ROW)) break; // (an entry in an entry)
+      else if (past.matches('li,[role="listitem"]') && p !== past.parentElement && (hand || (p.hasAttribute('onclick') && !holdsControl(p)))
+        && linesIn(p, { leave: (k) => k === past.parentElement })?.length !== 0) return p;
+    }
+    return guess;
+  }
+  /** Does it take the focus, and say no more than a button may? (Boxes that scroll take it too.) */
+  const smallStop = (box) => kindOf(box) === 'focusable' && !isSection(box) && (linesIn(box, { max: 60 })?.length ?? 9) < 4;
+  const holdsControl = (box) => { for (const k of allInside(box)) if (isControl(k)) return true; return false; };
+
+  const beside = (a, b) => Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.3 * Math.min(a.height, b.height);
+  /** How far apart two lines are drawn on the same height, in px: Infinity if one is above the other. */
+  function gapOf(a, b) {
+    let gap = Infinity;
+    for (const x of a.parts) for (const y of b.parts) for (const r of x.r) for (const q of y.r) if (beside(r, q)) gap = Math.min(gap, Math.max(q.left - r.right, r.left - q.right));
+    return gap;
+  }
+  /** How a line looks: by the longest piece of it. */
+  const looks = (l) => {
+    const { cs } = l.parts.reduce((a, b) => (b.t.trim().length > a.t.trim().length ? b : a));
+    return { size: parseFloat(cs.fontSize), weight: Number(cs.fontWeight), color: cs.color };
+  };
+
+  // Kinds that go somewhere or choose something. All others may do something to what their next words name.
+  const HARMLESS = new Set(['link', 'tab', 'option', 'radio', 'checkbox', 'switch', 'treeitem', 'menuitemradio', 'menuitemcheckbox']);
+  /** Does a press on c only go somewhere or choose something? (A link to nowhere is a button.) */
+  const isHarmless = (c) => c.localName === 'label' || (HARMLESS.has(kindOf(c))
+    && !(kindOf(c) === 'link' && (/^\s*(#?\s*$|javascript:)/i.test(hrefIn(c) ?? 'x') || c.matches('[data-method],[data-turbo-method],[data-confirm],[data-turbo-confirm]'))));
+  /**
+   * Two words or more? Chinese and Japanese have no spaces: four letters; with kana, two words of Han or Katakana
+   * and six letters ("削除する" and "キャンセル" are one word).
+   */
+  function isPhrase(t) {
+    if (t.split(' ').filter((w) => WORDS.test(w)).length > 1) return true;
+    const letters = (t.match(/[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}ー]/gu) ?? []).length;
+    if (!/[\p{sc=Hiragana}\p{sc=Katakana}]/u.test(t)) return letters > 3;
+    return letters > 5 && (t.match(/\p{sc=Han}+|[\p{sc=Katakana}ー]+/gu) ?? []).length > 1;
+  }
+
+  /** The lines of the control c itself, not those of the controls in it: { lines (null: too much), inner: those controls that show words }. */
+  function linesOfControl(c) {
+    const known = cache.linesOfControl ??= new Map();
+    if (!known.has(c)) {
+      const inner = [];
+      const own = c.matches(ROW); // (an entry with more entries in it)
+      const leave = (k) => {
+        const other = isControl(k) || (k.localName === 'label' && !!labelled(k));
+        if (other && WORDS.test(shownBy(k)[0]) && !isShortcut(k)) inner.push(k);
+        return other || (own && k.matches(ROW));
+      };
+      known.set(c, { lines: linesIn(c, { leave, keys: true }), inner });
+    }
+    return known.get(c);
+  }
+  /** The line l in pieces, where there is a gap in it or a sign that separates ("Inbox  12", "Ann · 2 days ago"). */
+  function piecesOfLine(l) {
+    const out = [];
+    let last = null;
+    for (const x of l.all) {
+      if (!x.r) { out.at(-1)?.push(x); continue; }
+      const gap = last && Math.min(...x.r.flatMap((q) => last.r.filter((r) => beside(q, r)).map((r) => q.left - r.right)), Infinity);
+      // ("2" may go on with "Page", but "-20%" and "$5" are numbers of their own.)
+      if (!last || (parentOf(x.node) !== parentOf(last.node) && ((gap < Infinity && gap >= 0.32 * parseFloat(last.cs.fontSize)) || /^\s*[·•|/]/.test(x.t) || (isCount(x.t) && /[%$€£¥₩₹+\-−–]/.test(x.t))))) out.push([]);
+      out.at(-1).push(x);
+      last = x;
+    }
+    return out.map(lineOf).filter(Boolean);
+  }
+
+  /**
+   * Is this text (lower case) the title of the control c? In what may do something: the first line with a word in it,
+   * with nothing beside it, and no other line that looks the same or stronger ("Delete" over "snapshot" is one
+   * phrase); and one word is no title: "Delete", over "all snapshots". In what is harmless: its first line (after
+   * numbers and initials), its heading or its strongest line, with nothing beside it but a number or what stands
+   * well apart. Or is it all that c shows, but for icons, a shortcut, and the controls in it?
+   */
+  function isTitle(c, low) {
+    const harmless = isHarmless(c);
+    const { lines: whole, inner } = linesOfControl(c);
+    if (!whole || (whole.unseen && !harmless)) return false;
+    let lines = whole;
+    let i = lines.findIndex((l) => isLine(l, low));
+    if (i < 0 && harmless) {
+      lines = whole.flatMap(piecesOfLine);
+      i = lines.findIndex((l) => isLine(l, low));
+    }
+    if (i < 0) return false;
+    const me = looks(lines[i]);
+    // "Delete [all snapshots]": a control in it whose words go on with these.
+    if (inner.some((k) => { const l = { parts: [{ r: [...k.getClientRects()] }] }; return !shows(k, lines[i].text) && gapOf(l, lines[i]) < me.size; })) return false;
+    if (lines.every((l) => isLine(l, low))) return true;
+    const initials = low.split(' ').map((w) => [...w][0]).join('');
+    const short = (l) => l.text.length < 4 && isPhrase(low) && initials.startsWith(l.text.toLowerCase()); // ("AB", in a circle, beside "Anna Berg")
+    if (!harmless) {
+      const plain = getComputedStyle(c).color;
+      return isPhrase(low) && lines.slice(0, i).every(short) && lines.every((l) => {
+        if (l === lines[i] || short(l)) return true;
+        const gap = gapOf(l, lines[i]);
+        if (gap < Infinity) return c.matches(ROW) && isCount(l.full) && gap >= me.size; // (an entry with a time or a number at its end)
+        const it = looks(l);
+        // (Of two that differ only in color, the title has that of the control itself: "Continue as", in grey, over a name is none.)
+        return it.size < me.size || (it.size === me.size && (it.weight < me.weight || (it.weight === me.weight && it.color !== me.color && me.color === plain)));
+      });
+    }
+    const minor = (l) => isCount(l.full) || short(l);
+    const heads = lines[i].parts.every((x) => closestTo(parentOf(x.node), HEADING, true));
+    const stronger = (l) => { const it = looks(l); return it.size < me.size || (it.size === me.size && it.weight < me.weight); };
+    if (!heads && !lines.slice(0, i).every(minor) && !lines.every((l) => l === lines[i] || minor(l) || stronger(l))) return false;
+    // An entry of a list may be a command ("Delete", beside "Acme project").
+    const alone = kindOf(c) === 'option' && !isPhrase(low);
+    return lines.every((l) => {
+      const gap = l === lines[i] ? Infinity : gapOf(l, lines[i]);
+      if (gap === Infinity || minor(l)) return true; // (as a piece of the same line, a number stands apart: piecesOfLine)
+      return !alone && (gap >= me.size || /^[·•|/]/.test(l.full));
+    });
+  }
+
+  /** Do other words in root run on in the line that el's text is in, or stand right beside it (closer than half a letter's height)? */
+  function runsOn(el, root = null) {
+    const own = shownBy(el)[0];
+    let box = root ?? el;
+    while (!root && box && !isRootEl(box) && shownBy(box)[0] === own) box = flatParent(box);
+    if (!box || isRootEl(box)) return false;
+    const known = cache.linesOfBox ??= new Map();
+    if (!known.has(box)) {
+      const lines = linesIn(box, { leave: isButton });
+      known.set(box, lines && { lines, at: new Map(lines.flatMap((l) => l.parts.map((x) => [x.node, l]))) });
+    }
+    if (!known.get(box)) return !breaksLine(el);
+    const { lines, at } = known.get(box);
+    const its = new Map(); // a line -> how many of its pieces are el's
+    const texts = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) { const l = at.get(texts.currentNode); if (l) its.set(l, (its.get(l) ?? 0) + 1); }
+    for (const [l, n] of its) if (n < l.parts.length) return true;
+    return [...its.keys()].some((m) => lines.some((l) => !its.has(l) && gapOf(l, m) < looks(m).size / 2));
+  }
+
+  const CELL = 'td,th,[role="gridcell"],[role="cell"],[role="rowheader"],[role="columnheader"]';
+  /**
+   * el shows exactly the text (lower case) looked for. Does that say what a press on it does? null, or
+   * the element that says more, of which it is only a part.
+   */
+  function partOf(el, low) {
+    if (el.isContentEditable) return null;
+    const c = pressable(el);
+    if (isSvgText(el)) return partOfDrawing(el, c, low);
+    if (c && !isControl(c) && !WORDS.test(low)) return null; // ("×", in something with a script)
+    if (kindOf(el) && !c) return null;
+    if (kindOf(el) === 'clickable' && !(c !== el && isControl(c))) return null; // (its own script)
+    if (c === el || (c && (!isHtml(c) || shownBy(c).some((t) => t.toLowerCase() === low)))) return null;
+    const cell = isHtml(el) ? el.closest(CELL) : null;
+    if (cell && (!c || (c !== cell && showsIn(c, cell)))) {
+      // Each cell says something of its own. When the row takes the press, its first words name it.
+      if (runsOn(el, cell)) return cell;
+      const row = c && closestTo(cell, ROW);
+      return row && firstCell(row) !== cell ? c : null;
+    }
+    if (c) return isTitle(c, low) ? null : c;
+    return isHtml(el) && runsOn(el) ? linesOf(el) : null;
+  }
+
+  /** The first cell of a row that has a word in it: not only a number, a control or an icon. */
+  function firstCell(row) {
+    const known = cache.firstCell ??= new Map();
+    if (!known.has(row)) known.set(row, [...row.querySelectorAll(CELL)].find((x) => WORDS.test(shownBy(x)[0]) && linesOfControl(x).lines?.some((l) => !isCount(l.full))) ?? null);
+    return known.get(row);
+  }
+  /** The same for a text drawn in an SVG: in a bigger text, or a group that takes the press; or in the HTML control c. */
+  function partOfDrawing(el, c, low) {
+    const is = (texts) => texts.some((t) => t.toLowerCase() === low);
+    for (let p = flatParent(el); p && !isHtml(p) && p.localName !== 'svg'; p = flatParent(p)) {
+      if ((p.localName === 'text' || p.localName === 'a' || kindOf(p) || p.hasAttribute('onclick')) && !is(drawnText(p))) return p;
+    }
+    return !c || !isHtml(c) || is(shownBy(c)) || isTitle(c, low) ? null : c;
+  }
+
+  // ---- rows (SPEC §5.2) --------------------------------------------------------------------------
+  const ROW = 'tr,li,article,[role="row"],[role="listitem"],[role="article"]';
+  /** The nearest element around el, as drawn, that matches (self: or el itself). */
+  function closestTo(el, sel, self = false) {
+    for (let p = self ? el : flatParent(el); p && !isRootEl(p); p = flatParent(p)) if (p.matches(sel)) return p;
+    return null;
+  }
+  /** A button or the like, whose words are not what the row says. (Links may be: a name often is one.) */
+  const isButton = (el) => isControl(el) && !['link', 'textbox', 'searchbox', 'combobox', 'select'].includes(kindOf(el));
+  /**
+   * Does box show a picture that may name something, besides `but`: not an icon, and none of a control that is left out? A
+   * thumbnail in a link names what the buttons beside it are for.
+   */
+  function hasPicture(box, but, leave = () => false) {
+    for (const p of [box, ...allInside(box)]) {
+      const drawn = /^(img|svg|canvas|picture|video|iframe|frame|audio|embed|object)$/.test(p.localName);
+      if (p.localName === 'svg' && !showsIn(but, p) && !p.closest('button,[role="button"]') && drawnText(p).some((t) => WORDS.test(t)) && rendered(p)) return true;
+      if (!drawn && ((p.childElementCount && !showsIn(p, but)) || !isHtml(p) || !/url\(/.test(getComputedStyle(p).backgroundImage))) continue;
+      const r = p.getBoundingClientRect();
+      const icon = r.width <= 40 && r.height <= 40;
+      if (r.width < 16 || r.height < 16 || !rendered(p) || showsIn(but, p) || (icon && p.closest('[aria-hidden="true"]'))) continue;
+      let q = p;
+      while (q !== box && !(isControl(q) && (icon || (leave(q) && accName(q))))) q = flatParent(q) ?? box;
+      if (q === box) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Is this entry one of a row of actions (or tags): a list in which each has a single control with nothing beside it but
+   * a number, all named differently? Of two or more; or of one in a table row, or that the rows beside it have too.
+   */
+  function isAction(li) {
+    const list = li.parentElement;
+    if (!list || !li.matches('li,[role="listitem"]')) return false;
+    const known = cache.actions ??= new Map();
+    if (!known.has(list)) known.set(list, areActions(list));
+    return known.get(list);
+  }
+  function areActions(list) {
+    if (list.childElementCount > 30) return false;
+    const all = [...list.children].filter((x) => x.matches('li,[role="listitem"]') && rendered(x));
+    if (!all.length || all.length > 12 ) return false;
+    const outer = all.length < 2 ? closestTo(list, ROW) : null;
+    if (all.length < 2 && !outer) return false;
+    const names = all.map((x) => {
+      const inside = [...allInside(x)].filter((e) => isControl(e) && rendered(e));
+      const [c] = inside;
+      if (inside.length !== 1 || hasPicture(x, c) || !linesIn(x, { leave: (k) => k === c })?.every((l) => isCount(l.full))) return '';
+      if (outer && !outer.matches('tr,[role="row"]') && !isUsual(c, outer)) return '';
+      return norm(accName(c)).toLowerCase();
+    });
+    return names.every(Boolean) && new Set(names).size === names.length;
+  }
+
+  /** The table row, list entry or article that el is in (self: or is). A row of actions is no list of its own. */
+  function rowAround(el, self = false) {
+    let r = closestTo(el, ROW, self);
+    for (let i = 0; r && i < 3 && isAction(r); i++) r = closestTo(r, ROW);
+    return r && isRecord(r) ? r : null;
+  }
+  /** A whole page may be in an <article> or a list entry: that is no row. */
+  function isRecord(r) {
+    if (r.matches('tr,[role="row"]')) return true;
+    const known = cache.records ??= new Map();
+    if (!known.has(r)) known.set(r, r.getElementsByTagName('*').length <= 400 && r.querySelectorAll(HEADING).length < 4);
+    return known.get(r);
+  }
+
+  const KEYS = ['row-id', 'data-row-key', 'data-row-id', 'data-rowid', 'data-key', 'data-id'];
+  const PLACES = ['aria-rowindex', 'row-index', 'data-row-index', 'data-rowindex', 'data-index'];
+  /** r, and the other parts of the same row of its grid: columns that stay in place are drawn as rows of their own. */
+  function partsOfRow(r) {
+    const grid = r.closest('[role="grid"],[role="treegrid"]');
+    const key = grid && KEYS.find((k) => r.getAttribute(k));
+    if (!key) return [r];
+    const known = cache.partsOfRow ??= new Map();
+    if (known.has(r)) return known.get(r);
+    const grids = cache.grids ??= new Map(); // grid -> key -> its value -> the elements that have it
+    if (!grids.has(grid)) grids.set(grid, new Map());
+    if (!grids.get(grid).has(key)) {
+      const by = new Map();
+      for (const x of grid.querySelectorAll(`[${key}]`)) { const v = x.getAttribute(key); if (by.has(v)) by.get(v).push(x); else by.set(v, [x]); }
+      grids.get(grid).set(key, by);
+    }
+    const at = r.getBoundingClientRect();
+    known.set(r, [r, ...(grids.get(grid).get(key).get(r.getAttribute(key)) ?? []).filter((x) => {
+      if (x === r || !x.matches(ROW) || x.closest('[role="grid"],[role="treegrid"]') !== grid || composedContains(r, x) || composedContains(x, r)) return false;
+      const b = x.getBoundingClientRect();
+      return Math.abs(b.top - at.top) <= 1.5 && Math.abs(b.height - at.height) <= 1.5
+        && [...KEYS, ...PLACES].every((k) => !r.hasAttribute(k) || !x.hasAttribute(k) || r.getAttribute(k) === x.getAttribute(k));
+    })]);
+    return known.get(r);
+  }
+
+  /** The rows before and after r: beside it, or in the boxes beside the one it is alone in (a grid of cards). */
+  function rowsBeside(r) {
+    const known = cache.beside ??= new Map();
+    if (!known.has(r)) {
+      const like = r.matches('tr,[role="row"]') ? 'tr,[role="row"]' : ROW;
+      const next = (step) => {
+        for (let p = r, i = 0; p && i < 4 && !isRootEl(p); p = p.parentElement, i++) {
+          const x = p[step];
+          if (x) return x.matches(like) ? x : i ? x.querySelector(like) : null;
+        }
+        return null;
+      };
+      // (The heads of the columns are no row of data.)
+      const isHead = (x) => !!x.closest('thead') || (x.matches('tr,[role="row"]') && !x.querySelector('td,[role="gridcell"],[role="cell"]') && !!x.querySelector('th,[role="columnheader"]'));
+      known.set(r, [next('previousElementSibling'), next('nextElementSibling')].filter((x) => x && !isHead(x)));
+    }
+    return known.get(r);
+  }
+  /** The names of the buttons and links in x. */
+  function namesIn(x) {
+    const known = cache.namesIn ??= new Map();
+    if (!known.has(x)) known.set(x, new Set([...allInside(x)].filter((k) => isButton(k) || kindOf(k) === 'link').map((k) => accName(k))));
+    return known.get(x);
+  }
+  /**
+   * Is k a button or link that a row beside r has too, or without any name? Then its words say nothing about r. (A name that is
+   * a button, or the button of an attachment, only this row has.)
+   */
+  function isUsual(k, r) {
+    if (!isButton(k) && kindOf(k) !== 'link') return false;
+    const known = cache.usual ??= new Map();
+    if (!known.has(k)) { const name = accName(k); known.set(k, !name ? isButton(k) : rowsBeside(r).some((x) => namesIn(x).has(name))); }
+    return known.get(k);
+  }
+  /** All lines that the row r says, but for the buttons and links that the rows beside it have too: [{ full, all, cell }]. */
+  function linesOfRow(r) {
+    const known = cache.linesOfRow ??= new Map();
+    if (known.has(r)) return known.get(r);
+    const leave = (k) => isUsual(k, r);
+    // (Cells with nothing but text in them are read the quick way.)
+    const plain = (c) => !patchwork(c.ownerDocument).has(c) && !c.querySelector('a,button,input,select,textarea,summary,[role],[onclick],[contenteditable]');
+    const read = (x) => (x.matches('tr,[role="row"]') ? [...x.children].flatMap((c) => (plain(c) ? ownText(c).split(/[\n\t]/).map((t) => ({ full: norm(t), cell: c })) : linesIn(c, { leave, fields: true }) ?? []))
+      : linesIn(x, { leave, fields: true }) ?? []);
+    const parts = [...partsOfRow(r)];
+    if (parts.length > 1) parts.sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left);
+    known.set(r, parts.flatMap(read).filter((l) => WORDS.test(l.full)));
+    return known.get(r);
+  }
+  /** What the row that el is in says besides el: its lines (the first of them, up to max letters), or null. */
+  function rowSays(el, max = Infinity) {
+    const r = rowAround(el);
+    if (!r) return null;
+    const out = [];
+    let n = 0;
+    const its = new Set([el, ...(el.labels ?? [])]);
+    const own = (node) => { for (let p = node; p && p !== r; p = flatParent(p)) if (its.has(p)) return true; return false; };
+    for (const l of linesOfRow(r)) {
+      if (n > max) break;
+      let t = l.full;
+      if (l.cell) {
+        if (its.has(l.cell)) continue;
+        if (showsIn(l.cell, el)) t = linesIn(l.cell, { leave: (k) => its.has(k) })?.some((x) => x.full === t) ? t : ''; // (a word in it)
+      } else {
+        const rest = l.all.filter((x) => !own(x.node));
+        if (rest.length < l.all.length) t = lineOf(rest)?.full ?? '';
+      }
+      if (t) { out.push(t); n += t.length; }
+    }
+    return out.length ? out : null;
+  }
+  /** ` in the row "disk-1 | ready"`, or ''. */
+  function inRow(el) {
+    const says = rowSays(el, 200);
+    if (!says) return '';
+    const parts = partsOfRow(rowAround(el));
+    const logins = parts.map(loginsOfRow);
+    if (logins.includes(null)) return '';
+    const hide = logins.some((l) => l.length) ? hidingParts(logins.flat()) : (t) => t;
+    return `in the row ${JSON.stringify(clip(parts.reduce((t, r) => hiding(r)(t), hide(says.join(' | '))), 70))}`;
+  }
+  /** The parts of logins in web addresses that r shows: what is left of a line without a link in it, the service might not know for one. null: can't tell. */
+  function loginsOfRow(r) {
+    const known = cache.loginsOfRow ??= new Map();
+    if (!known.has(r)) known.set(r, look());
+    return known.get(r);
+    function look() {
+      if (!r.textContent.includes('@') && ![r, ...r.querySelectorAll('*')].some((x) => x.shadowRoot)) return [];
+      const lines = linesIn(r, { max: 5000 });
+      if (!lines) return null;
+      const parts = new Set();
+      for (const { all } of lines) {
+        const logins = loginsIn(all.map((x) => x.t).join(''));
+        let at = 0;
+        let next = 0; // the first login that isn't over yet
+        for (const { t } of all) {
+          const end = at + t.length;
+          while (next < logins.length && logins[next][1] <= at) next++;
+          for (let i = next; i < logins.length && logins[i][0] < end; i++) {
+            const part = t.slice(Math.max(0, logins[i][0] - at), Math.max(0, logins[i][1] - at)).trim();
+            if (part) parts.add(part);
+          }
+          at = end;
+        }
+      }
+      return [...parts];
+    }
+  }
+
+  const inWords = (list) => list.join(' ').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2');
+  /** What the page calls a field, in words. */
+  const namesOf = (n) => inWords([accName(n), n.placeholder, n.name, n.id]);
+  /** Is it a field for how many? */
+  const isAmount = (n) => n.type === 'number' || /(?<!\p{L})(qty|quantity)(?!\p{L})|[数數]量/iu.test(`${namesOf(n)} ${inWords([n.getAttribute('class')])}`);
+
+  /**
+   * Where the page shows this text (lower case) as all of a line, or as all that a button or a field says:
+   * [{ node, nodes, row }] (nodes: all that say it, node is the first). null: that can't be told. roots: look only in these.
+   */
+  function placesOf(low, targets, roots = allDocs().map((d) => d.body)) {
+    const out = [];
+    const done = new Set();
+    const add = (node, nodes = [node]) => out.push({ node, nodes, row: rowAround(node.nodeType === 1 ? node : parentOf(node), true) });
+    // ("Post 1 Edit Delete": links that the rows beside it have too are no words of it either.)
+    const usualLink = (k) => { const r = kindOf(k) === 'link' && rowAround(k); return !!r && isUsual(k, r); };
+    const leave = (k) => targets.has(k) || isButton(k) || usualLink(k);
+    let sure = true;
+    const walk = (el) => {
+      if (SKIP_TAGS.has(el.localName) || targets.has(el) || el.getAttribute('role') === 'tooltip') return;
+      if (OWN_RULES.has(el.localName)) {
+        if (rendered(el) && (el.localName === 'select' || isField(el)) && fieldSays(el, low)) add(el);
+        return;
+      }
+      if ((isButton(el) || kindOf(el) === 'link') && squash(el.textContent) === squash(low) && (isButton(el) || usualLink(el)) && shownBy(el)[0].toLowerCase() === low && rendered(el)) { add(el); return; }
+      for (const k of flatKids(el)) {
+        if (k.nodeType === 1) walk(k);
+        else if (k.nodeType === 3) {
+          const t = norm(k.data).toLowerCase();
+          if (!t || !low.includes(t) || !isShown(k)) continue;
+          const block = linesOf(k) ?? el;
+          if (done.has(block)) continue;
+          done.add(block);
+          const lines = linesIn(block, { leave, max: 5000 });
+          if (!lines) sure = false;
+          else for (const l of lines) if (isLine(l, low)) add(l.parts[0].node, l.parts.map((x) => x.node));
+        }
+      }
+    };
+    for (const x of roots) if (x) walk(x);
+    // (A block is looked at once for itself and once for each block in it.)
+    if (!sure) return null;
+    const seen = new Set();
+    const all = out.filter((x) => !seen.has(x.node) && seen.add(x.node));
+    // (What was typed in a search box to find the row is no second place.)
+    const isSearch = ({ row, node: n }) => !row && n.nodeType === 1 && isField(n)
+      && (kindOf(n) === 'searchbox' || !!n.closest('search,[role="search"]') || /(?<!\p{L})((search|filter)(e[sd]|s|ing|box|input|field|bar|text|term|query)?|find)(?!\p{L})|搜索|查找|筛选|检索/iu.test(namesOf(n)));
+    return all.some((x) => !isSearch(x)) ? all.filter((x) => !isSearch(x)) : all;
+  }
+
+  /** Does the row of this place belong to el, and to nothing nearer? null, or why that can't be told. */
+  function notOfRow(el, place, low, targets) {
+    const row = rowAround(el);
+    const own = place.node.nodeType === 1 ? place.node : parentOf(place.node);
+    if (showsIn(el, own)) return null; // (its own name)
+    const table = row.matches('tr,[role="row"]');
+    const cell = closestTo(el, CELL, true);
+    const theirCell = closestTo(own, CELL, true);
+    // The actions that the rows beside it have too say nothing. Without any, in a table all buttons are taken for such.
+    const lone = table && !rowsBeside(row).length;
+    const mineToo = new Set([el, ...(el.labels ?? []), ...targets]);
+    const leave = (k) => {
+      if (mineToo.has(k)) return true;
+      const c = k.localName === 'label' ? labelled(k) : k;
+      return !!c && c !== own && (isUsual(c, row) || (lone && isButton(c)));
+    };
+    if ([cell, theirCell].some((c) => (c?.rowSpan ?? 1) !== 1 || Number(c?.getAttribute('aria-rowspan') ?? 1) !== 1)) return 'a cell of it spans several rows';
+    // The first box around el that has something of its own to say must have the text in it.
+    let part = el; // what el is in, in that box
+    for (let p = flatParent(el); p && !(table && cell ? !showsIn(cell, p) : p === flatParent(row)); part = p, p = flatParent(p)) {
+      if (targets.has(p)) continue; // (its own label)
+      if (showsIn(p, own)) {
+        // Both are in it. If other words are on the height of el, and the text isn't, el is for those.
+        const mine = { parts: [{ r: [el.getBoundingClientRect()] }] };
+        const range = own.ownerDocument.createRange();
+        range.selectNodeContents(place.node);
+        if (gapOf({ parts: [{ r: [...range.getClientRects()] }] }, mine) < Infinity) break;
+        const near = (linesIn(p, { leave, fields: true }) ?? []).flatMap((l) => l.parts).filter((x) => gapOf({ parts: [x] }, mine) < Infinity);
+        if (near.some((x) => { let q = x.node; while (q && flatParent(q) !== p) q = flatParent(q); return q && q !== part && !(q.nodeType === 1 && showsIn(q, own)); })) return 'other words of it stand beside it';
+        break;
+      }
+      const lines = linesIn(p, { leave, fields: true });
+      // (A price or a number beside the button of a card says nothing against it. In a table it may be a day, or a place, unless it is in a field for numbers: how many.)
+      const minor = (l) => isCount(l.full) && (l.parts[0].node.nodeType === 1 ? isAmount(l.parts[0].node) : !table);
+      if (!lines || !lines.every(minor) || hasPicture(p, el, leave)) return 'what stands nearer to it says something else';
+      if (p === row) break;
+    }
+    // Is the text really all, or does more stand right beside it?
+    const all = partsOfRow(place.row).map((x) => linesIn(x, { leave: (k) => k === el || targets.has(k), fields: true }));
+    if (all.includes(null)) return 'the row is too big';
+    const pieces = all.flat().flatMap((l) => l.parts).filter((x) => !theirCell || showsIn(theirCell, x.node.nodeType === 1 ? x.node : parentOf(x.node)));
+    const mine = place.node.nodeType === 1 ? pieces.filter((x) => showsIn(place.node, parentOf(x.node)) || x.node === place.node)
+      : (linesIn(linesOf(place.node) ?? own, { leave, max: 5000 }) ?? []).find((l) => isLine(l, low) && l.parts.some((x) => x.node === place.node))?.parts;
+    if (!mine?.length) return 'the text is no line of it';
+    const nodes = new Set(mine.map((x) => x.node));
+    // (A badge, which looks different, may stand closer than the other half of a name.)
+    const me = looks({ parts: mine });
+    const more = (x) => { const it = looks({ parts: [x] }); return gapOf({ parts: mine }, { parts: [x] }) < me.size * (it.size === me.size && it.weight === me.weight && it.color === me.color ? 1 : 0.5); };
+    if (pieces.some((x) => !nodes.has(x.node) && more(x))) return 'more stands right beside the text';
+    if (table && cell && cell !== theirCell && isDataColumn(cell, row)) return 'other rows have text of their own in its column';
+    // A row of a table is named by any of its cells; an entry, a card, or a cell with both in it by its first line
+    // or its heading. What is under another heading is that one's.
+    const box = !table ? row : cell && cell === theirCell ? cell : null;
+    if (!box) return null;
+    const heads = [...allInside(box)].filter((h) => h.matches('h1,h2,h3,h4,h5,h6,[role="heading"]') && rendered(h));
+    const level = (h) => Number(h.localName[1]) || Number(h.getAttribute('aria-level')) || 2;
+    if (heads.length > 1 && level(heads[1]) <= level(heads[0])) return 'there are several headings in it';
+    if (!table && [...box.querySelectorAll(ROW)].some((r) => rendered(r) && !isAction(r))) return 'there are other rows in it';
+    const first = linesIn(box, { leave, fields: true })?.find((l) => !isCount(l.full));
+    if (!first?.parts.some((x) => nodes.has(x.node)) && !(heads.length && showsIn(heads[0], own))) return 'the text is neither its first line nor its heading';
+    const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (heads.some((h) => !showsIn(h, own) && follows(own, h) && follows(h, el))) return 'another heading stands between them';
+    return null;
+  }
+
+  /** Do other rows have words in the column of this cell, besides controls? Then one row holds several things (a timetable). */
+  function isDataColumn(cell, row) {
+    const all = [...row.parentNode.children];
+    const at = all.indexOf(row);
+    const wide = (c) => Math.max(1, c.colSpan ?? (Number(c.getAttribute('aria-colspan')) || 1));
+    let from = 0; // the columns that the cell is in
+    for (const c of row.children) { if (c === cell) break; from += wide(c); }
+    const to = from + wide(cell);
+    const inColumn = (r) => { let i = 0; return [...r.children].filter((c) => { const at = i; i += wide(c); return at < to && i > from; }); };
+    const own = (k) => isControl(k) || (k.localName === 'label' && !!labelled(k));
+    return all.slice(Math.max(0, at - 50), at + 51).some((r) => {
+      if (r === row || !r.matches(ROW) || r.childElementCount < 2) return false;
+      return inColumn(r).some((c) => c.localName !== 'th' && (linesIn(c, { leave: own }) ?? []).some((l) => !isCount(l.full)));
+    });
+  }
+  const noSuchInRow = (want, what) => `The row with ${want} shows no ${what}. Some show only while the mouse is over the row: hover its text first (hover with text ${want}), then repeat this call.`;
+
+  /** The single element that `text` and/or `selector` mean in the row that has `row` as all of a cell or line. */
+  function byRow(o) {
+    const low = norm(o.row).toLowerCase();
+    if (!low) return ERR('bad_args', '`row` is empty.');
+    const want = JSON.stringify(clip(norm(o.row), 100));
+    let all = [];
+    if (o.text != null) {
+      all = textMatches(o.text, o.selector, null, { act: 'row' });
+      if (all.__error) return all;
+    } else {
+      for (const d of allDocs()) {
+        const list = queryAll(d, o.selector);
+        if (list.__error) return list;
+        for (const el of list) if (rendered(el)) all.push({ el, tier: 0 });
+      }
+    }
+    const what = `${o.text != null ? `${JSON.stringify(clip(norm(o.text), 100))}${o.selector != null ? ` in what ${JSON.stringify(o.selector)} finds` : ''}` : `element matching ${JSON.stringify(o.selector)}`}`;
+      const TELL = 'Pass the ref of the right one:';
+    if (all.cut || all.length > 5000) return ERR('ambiguous', `There is too much on the page to be sure which ${what} is meant. Use a narrower selector.`);
+    const ms = all.filter((m) => m.tier <= 1);
+    if (!ms.length) {
+      const [place, ...more] = placesOf(low, new Set()) ?? [];
+      if (place?.row && more.every((p) => p.row === place.row) && !all.some((m) => partsOfRow(place.row).some((x) => showsIn(x, m.el)))) return ERR('no_element', noSuchInRow(want, what));
+      const said = o.text != null ? byText(o.text, o.selector, 'click') : null;
+      return said?.__error ? said : ERR('no_element', `No visible element ${o.text != null ? `has the text ${what}` : `matches ${JSON.stringify(o.selector)}`}.`);
+    }
+    // (With a selector alone, what else it finds may well be where the text stands.)
+    const targets = new Set(o.text != null ? ms.flatMap((m) => [m.el, ...(m.el.labels ?? [])]) : []);
+    const places = placesOf(low, targets);
+    const own = new Map(); // a part of a row -> all its parts
+    const partsOf = (r) => { if (!own.has(r)) own.set(r, partsOfRow(r)); return own.get(r); };
+    if (!places) return ERR('ambiguous', `Not sure where ${want} stands on the page: a part of it is too big. ${TELL}`, candidates(ms));
+    if (!places.length) {
+      if (low.includes(' | ')) return ERR('no_element', `No cell or line says ${want}: \`row\` takes one of them, such as ${JSON.stringify(clip(norm(o.row).split(' | ')[0], 100))}. Nothing was done.`);
+      if (low === norm(o.text ?? '').toLowerCase()) return ERR('no_element', `Only ${what} itself says ${want}, so nothing was done: \`row\` is for another text in the same row. Leave it out, or pass the ref of the right one:`, candidates(ms));
+      const near = ms.filter((m) => rowSays(m.el)?.join(' ').toLowerCase().includes(low));
+      return near.length
+        ? ERR('no_element', `${want} is only a part of what a row says, so nothing was done: \`row\` takes all of a cell or line. Pass that, or the ref of the right one:`, candidates(near))
+        : ERR('no_element', `The page shows no line or cell that says exactly ${want}, so nothing was done. (Text of buttons and links beside it counts too.) What says ${what}:`, candidates(ms));
+    }
+    const rows = [];
+    const numberOf = new Map(); // a row, or a part of one -> its number in rows
+    for (const { row } of places) {
+      if (row && numberOf.has(row)) continue;
+      if (rows.length === 50) break;
+      if (row) for (const x of partsOf(row)) numberOf.set(x, rows.length);
+      rows.push(row);
+    }
+    const inRows = ms.filter((m) => numberOf.has(rowAround(m.el)));
+    if (rows.length > 1) return ERR('ambiguous', `${want} stands in ${rows.length === 50 ? '50 or more' : rows.length} places on the page, so cctether did not pick one. ${TELL}`, candidates(inRows.length ? inRows : ms));
+    if (!rows[0]) return ERR('no_element', `${want} is not in a table row, list entry or article: cctether can't tell what belongs to it. ${TELL}`, candidates(ms));
+    if (!inRows.length) {
+      const deeper = ms.filter((m) => partsOf(rows[0]).some((x) => showsIn(x, m.el)));
+      return deeper.length
+        ? ERR('no_element', `In the row with ${want}, ${what} is in an entry of its own, so cctether can't tell whether it belongs to ${want}. ${TELL}`, candidates(deeper))
+        : ERR('no_element', noSuchInRow(want, what));
+    }
+    const pick = preferred(inRows, all.filter((m) => m.part && partsOf(rows[0]).includes(rowAround(m.el))));
+    if (pick.length > 1) return ERR('ambiguous', `The row with ${want} has ${pick.length} of ${what}, so cctether did not pick one. ${TELL}`, candidates(pick));
+    const { el } = pick[0];
+    const whys = places.map((p) => notOfRow(el, p, low, targets));
+    const why = whys.every(Boolean) ? whys.at(-1) : null;
+    cache.saidAt = places.filter((p, i) => !whys[i]).map((p) => p.nodes.map((n) => ({ n, was: sayingOf(n) })));
+    return why ? ERR('no_element', `Not sure that it belongs to ${want} (${why}), so nothing was done. If it is the right one, pass its ref:`, candidates(pick)) : el;
+  }
+
+  // Pages use the same elements again for other records (long lists that scroll). So when Claude is told the
+  // number of an element in a row, what tells that row from the others is remembered, and compared when
+  // the number comes back.
+  const told = new Map(); // number -> what rowFacts() said then
+  // What changes in a row while it stays the same one: amounts, times, sizes ...
+  const COUNTS = /[$€£¥]\s?\d[\d.,]*|\d{1,2}(:\d{2})+(\s?[ap]m\b)?|(?<![\p{L}\d.-])\d[\d.,]*\s?((%|°[cf]?|[kmgtp]?i?b(ps|\/s)?|ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|months?|y|years?)(?![\p{L}\d-])|秒|分钟?|小时|天|周|个?月|年)/giu;
+  // ... and "just now", "a minute ago", "3 comments".
+  const AGO = /\b(just now|right now|now|today|yesterday|(an?|a few|several|less than an?) (moment|second|minute|hour|day|week|month|year)s?( ago)?)\b|刚刚|刚才|今天|昨天|前天/giu;
+  const HOW_MANY = /^\d[\d.,]*[km]?\+? (\p{Ll}+)$/iu;
+  /** The texts in the row r (hidden ones too, so that nothing changes under the mouse), not those in buttons: [{ el, raw, t, at }], at: its column. */
+  function piecesIn(r) {
+    const all = cache.pieces ??= new Map();
+    if (!all.has(r)) {
+      const list = [];
+      const table = r.matches('tr,[role="row"]');
+      const walk = (n, at) => {
+        if (list.length > 80 || SKIP_TAGS.has(n.localName) || isButton(n)) return;
+        const raw = norm([...flatKids(n)].filter((k) => k.nodeType === 3).map((k) => k.data).join(' '));
+        if (raw) list.push({ el: n, raw, t: raw.replace(HOW_MANY, '# $1').replace(COUNTS, '#').replace(AGO, '#'), at: at || `${n.localName}.${n.getAttribute('class') ?? ''}` });
+        for (const [i, k] of [...flatKids(n)].entries()) if (k.nodeType === 1) walk(k, at || (table && n === r ? `cell ${i}` : ''));
+      };
+      walk(r, '');
+      all.set(r, list);
+    }
+    return all.get(r);
+  }
+  const piecesOf = (r, but) => piecesIn(r).filter((x) => !but || !showsIn(but, x.el));
+  /** The key that the page gives the row r, unless that is only its place in the list. */
+  function keyOf(r) {
+    const k = KEYS.find((x) => r.getAttribute(x));
+    if (!k) return null;
+    const key = r.getAttribute(k);
+    if (!/^\d+$/.test(key)) return `${k}=${key}`;
+    const known = cache.childNo ??= new Map(); // a list -> its children, numbered
+    if (!known.has(r.parentNode)) known.set(r.parentNode, new Map([...(r.parentNode?.children ?? [])].map((x, i) => [x, i])));
+    const at = known.get(r.parentNode).get(r);
+    return (Number(key) === at || Number(key) === at + 1 || PLACES.some((x) => r.getAttribute(x) === key)) ? null : `${k}=${key}`;
+  }
+  /** The list that r is in: { box, rows } (300 at most). Each may be in a box of its own: a list that scrolls, a grid of cards. */
+  function listOf(r) {
+    const known = cache.lists ??= [new Map(), new Map()]; // rows that are children of the box; rows in its children
+    const like = r.matches('tr,[role="row"]') ? 'tr,[role="row"]' : ROW;
+    for (let p = r, i = 0; p && i < 4 && !isRootEl(p); p = p.parentElement, i++) {
+      const box = p.parentNode;
+      const all = known[i ? 1 : 0];
+      if (box && !all.has(box)) {
+        const rows = [];
+        for (const k of box.children) {
+          const x = k.matches(ROW) ? k : i ? k.querySelector(like) : null;
+          if (x && rows.push(x) >= 300) break;
+        }
+        all.set(box, rows);
+      }
+      if (box && all.get(box).length > 1) return { box, rows: all.get(box) };
+    }
+    return { box: r, rows: [r] };
+  }
+  /** The rows of that list, looked at together: count (text -> how many rows say it), states (columns in which rows say the same). */
+  function othersOf(r) {
+    const known = cache.others ??= new Map();
+    const { box, rows } = listOf(r);
+    if (!known.has(box)) {
+      const count = new Map();
+      const columns = new Map();
+      const states = new Set();
+      for (const x of rows) {
+        const once = new Set();
+        for (const { t, at } of piecesIn(x)) {
+          if (once.has(t)) continue;
+          once.add(t);
+          count.set(t, (count.get(t) ?? 0) + 1);
+          if (!columns.has(at)) columns.set(at, new Set());
+          if (columns.get(at).has(t) && /\p{L}/u.test(t)) states.add(at);
+          columns.get(at).add(t);
+        }
+      }
+      known.set(box, { count, states });
+    }
+    return known.get(box);
+  }
+  /**
+   * What tells the row that el is in from the others: { key, names, says, own }. names: texts that no other row says, but not in a
+   * column in which others say the same (a state); own: what el itself is, if there is nothing else.
+   */
+  function rowFacts(el) {
+    const r = ownRow(el);
+    if (!r) return null;
+    const but = r === el ? null : el;
+    const key = keyOf(r);
+    const { count, states } = othersOf(r);
+    // (What looks like a state comes last: it changes, and the first name counts most.)
+    const isState = (x) => { for (let n = x.el; n && n !== r; n = parentX(n)) if (/(?<!\p{L})(status|state|badge|chip|progress(bar)?)(?!\p{L})/iu.test(`${n.getAttribute?.('class') ?? ''} ${n.getAttribute?.('role') ?? ''}`.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2'))) return true; return false; };
+    const pieces = piecesOf(r, but).map((x) => ({ x, last: isState(x) })).sort((a, b) => a.last - b.last).map(({ x }) => x);
+    const mine = pieces.filter((x) => (count.get(x.t) ?? 0) < 2);
+    const lettered = mine.filter((x) => /\p{L}/u.test(x.t));
+    let names = lettered.filter((x) => !states.has(x.at)).map((x) => x.t);
+    if (!names.length) names = lettered.map((x) => x.t);
+    // A number of its own (#1234, a date) or an amount ($20) may be all that a row has.
+    if (!names.length) names = mine.filter((x) => /[#№]\s?\d|\d{4}|\d[-/.]\d/.test(x.t)).map((x) => x.t);
+    if (!names.length && !pieces.some((x) => /\p{L}/u.test(x.t))) names = pieces.filter((x) => /[$€£¥]\s?\d|^\d+ ?[kmgtp]i?b$/i.test(x.raw)).map((x) => x.raw);
+    // (A card or an entry on its own is the only one there is: a page section with tabs, a list with one entry.)
+    if (!rowsBeside(r).length && !r.matches('tr,[role="row"]')) names = [];
+    return { key, names, says: inRow(el) || `it was ${labelIn(el)}`, own: key || names.length ? null : ownFacts(el) };
+  }
+  /** The row that el is in, or that it is itself, or its entry in a list of links. */
+  function ownRow(el) {
+    const r = rowAround(el) ?? closestTo(el, ROW, true);
+    return r && isRecord(r) ? r : null;
+  }
+  /** What an entry that is a link or an option itself is about: its name without a number after it, and where it leads. */
+  const ownFacts = (el) => (['link', 'option', 'treeitem'].includes(kindOf(el)) ? { name: accName(el).replace(/\s+\(?\d[\d.,]*\+?\)?$/, ''), href: hrefOf(el) } : null);
+  /** The number of el, to be told to Claude. */
+  function tell(el) {
+    // Someone may still have the number from when this was another row: it doesn't get to mean this one.
+    const had = refOf.get(el);
+    const was = told.get(had);
+    if (had && otherRow(was, el)) retire(had);
+    const n = ref(el);
+    const now = rowFacts(el);
+    if (n === had && now && isKnown(was)) { // still the same: what told it from others then still does, also if the others are gone by now
+      const r = ownRow(el);
+      const there = new Set(piecesOf(r, r === el ? null : el).flatMap((x) => [x.t, x.raw]));
+      now.names = [...new Set([...was.names.filter((t) => there.has(t)), ...now.names])];
+      now.key ??= was.key;
+      if (was.own) now.own = was.own; // (the first one: its address and its name may change one after the other)
+    }
+    told.set(n, now);
+    return n;
+  }
+  /** Do these facts (rowFacts) tell a row from others at all? */
+  const isKnown = (facts) => !!facts && !!(facts.key || facts.names.length || facts.own);
+  const retired = new Map(); // number -> what it was
+  function retire(n) {
+    const el = refs.get(n)?.el.deref();
+    if (el) refOf.delete(el);
+    retired.set(n, told.get(n)?.says ?? 'in its row');
+    if (retired.size > 2000) retired.delete(retired.keys().next().value);
+    refs.delete(n);
+    told.delete(n);
+  }
+  // An element clicked by its number is held to its row until the press: number of the call -> its facts. (They stay in the page.)
+  const held = new Map();
+  function hold(n) {
+    const facts = told.get(n);
+    if (!isKnown(facts)) return null;
+    const no = (held.size ? Math.max(...held.keys()) : 0) + 1;
+    held.set(no, facts);
+    if (held.size > 20) held.delete(Math.min(...held.keys()));
+    return no;
+  }
+  /** Is el in the row of another record now, as far as can be told, than when this (from rowFacts) was so? */
+  function otherRow(was, el) {
+    if (!isKnown(was)) return false;
+    const r = ownRow(el);
+    if (!r) return true;
+    const key = keyOf(r);
+    if (was.key && key) return was.key !== key;
+    if (was.own) {
+      const now = ownFacts(el);
+      if (now && now.name !== was.own.name && (now.href !== was.own.href || kindOf(el) !== 'link')) return true;
+      if (!was.names.length) return false;
+    }
+    const mine = piecesOf(r, r === el ? null : el);
+    const now = new Set(mine.flatMap((x) => [x.t, x.raw]));
+    const lost = was.names.filter((t) => !now.has(t));
+    // Its first name is gone, or most of them, or one of them is in another row now.
+    return lost.includes(was.names[0]) || lost.length * 2 > was.names.length || lost.some((t) => othersOf(r).count.has(t));
+  }
+
   // ---- finding elements by their text --------------------------------------------------------
   /** The best (lowest) of several tiers, or -1 if none matched. */
   function bestTier(tiers) {
@@ -1100,7 +1998,7 @@ export function cctetherPageLib() {
     const ph = el.getAttribute('placeholder');
     if (ph) out.push(norm(ph));
     // Icon-only controls: the name comes from an image's alt, an SVG title, a title, or a label inside.
-    if (!norm(el.textContent) || iconOnly(el)) out.push(accName(el, ''));
+    if (!norm(el.textContent) || iconOnly(el) || (isControl(el) && el.querySelector('svg title') && !norm(textOf(el)))) out.push(accName(el, ''));
     return out.filter(Boolean);
   }
 
@@ -1121,27 +2019,64 @@ export function cctetherPageLib() {
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'head']);
 
   /**
-   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot, weak }]
+   * Visible elements whose text or name matches `text`, best first: [{ el, tier, viaSlot, weak, title, part }]
    * (see tierOf; viaSlot: a control inside a component that matches by the text a slot shows; weak:
-   * only a label in a picture says it).
+   * only a label in a picture says it; title: it is the title of a control that says more; part: { of,
+   * tier }: it has the text, but is only a part of what `of` says, a phrase or a control, so its tier is 2).
    * Without a selector: the innermost elements whose visible text holds it, each replaced by the
    * nearest link/button/option around it that has the same text; and interactive elements whose
    * name (aria-label, alt, placeholder...) matches. Goes through the flat tree, so open shadow
    * roots are searched too, and a control inside a component whose text comes through a slot is
-   * found (only by its whole text). With a selector: the visible elements matching it whose text
-   * or name matches. SVG: the texts drawn in it.
+   * found (only by its whole text). SVG: the texts drawn in it. With a selector: of the visible
+   * elements matching it, those whose text or name matches. But with act ('click', 'row', 'hover', 'find'):
+   * a control it finds counts by its own text or name, and in all others the text is looked for as in
+   * the page (around: it only contains it; far: it is in one of several places the selector finds).
+   * With act 'click' or 'row', a text that is only a part of what a control says is no match (part).
    */
-  function textMatches(text, selector, docs = null) {
+  function textMatches(text, selector, docs = null, { act = null } = {}) {
     const LOOKED_AT = 5000; // elements that a selector finds, at most
     const needle = norm(text);
     if (!needle) return ERR('bad_args', '`text` is empty.');
+    const picks = act === 'click' || act === 'row'; // a part of what a control says doesn't name it
     const low = needle.toLowerCase();
     const found = new Map(); // Element -> best tier, in the order found
     const viaSlot = new Set();
+    const titles = new Set();
+    const unsure = new Set(); // not looked at closely
+    const parts = new Map(); // Element -> { of, tier }
+    const scopes = []; // what the selector finds to look in
+    const around = new Set(); // those of them that contain the text
+    const far = new Set(); // what is in one of several of them
+    const hits = new Set(); // all that the selector finds
+    let exact = 0;
+    let fresh = []; // what has been found since the last scope
     const add = (el, tier) => {
       if (tier < 0 || isRootEl(el)) return;
       const had = found.get(el);
       if (had === undefined || tier < had) found.set(el, tier);
+      if (had === undefined) fresh.push(el);
+    };
+    // el shows exactly the text. If that is only a part of what it stands in, it doesn't name it.
+    const addExact = (el, tier) => {
+      // (Of so many that say the same, none is picked by its text anyway.)
+      const looked = act === 'row' || (/^(click|find)$/.test(act) && ++exact <= 300);
+      const of = looked ? partOf(el, low) : null;
+      if (act === 'click' && !looked) unsure.add(el);
+      if (of) parts.set(el, { of, tier });
+      else if (picks && !kindOf(el) && (pressable(el) ?? el) !== el) titles.add(el);
+      const t = of && picks ? 2 : tier;
+      add(el, t);
+      return t;
+    };
+    // By a name that isn't written: a picture in a control may be only a part of it too.
+    const addName = (el, tier) => (tier >= 0 && tier < 2 && !isControl(el) ? addExact(el, tier) : add(el, tier));
+    // <button>Title<div>Description</div></button>: the title is no element of its own.
+    const addTitle = (el) => {
+      if (!picks || !isHtml(el) || !rendered(el) || pressable(el) !== el || el.isContentEditable || !isTitle(el, low)) return -1;
+      const tier = linesOfControl(el).lines.flatMap((l) => [l, ...piecesOfLine(l)]).some((l) => l.text === needle || l.full === needle) ? 0 : 1;
+      titles.add(el);
+      add(el, tier);
+      return tier;
     };
     let n = 0;
     if (selector != null) {
@@ -1151,13 +2086,26 @@ export function cctetherPageLib() {
         for (const el of list) {
           if (++n > LOOKED_AT) break;
           if (!rendered(el)) continue;
-          add(el, tierOf(norm(el.innerText || ''), needle, low));
-          add(el, tierOf(norm(textOf(el)), needle, low));
-          add(el, bestTier([accName(el), accName(el, el.innerText || ''), ...attrNames(el)].map((x) => tierOf(x, needle, low))));
-          if (!isHtml(el)) add(el, bestTier(drawnText(el).map((x) => tierOf(x, needle, low))));
+          hits.add(el);
+          const names = () => bestTier([accName(el), accName(el, el.innerText || ''), ...attrNames(el)].map((x) => tierOf(x, needle, low)));
+          const whole = bestTier([el.innerText || '', textOf(el)].map((x) => tierOf(norm(x), needle, low)));
+          // A control counts by its own text or name. Anything else is where to look for it, as in the page:
+          // "Delete" in a dialog that is itself labelled "Delete" is the button.
+          const own = !isHtml(el) || isFrameEl(el) || OWN_RULES.has(el.localName) || controlBy(el);
+          if (!act || own) {
+            add(el, whole);
+            addName(el, names());
+            if (!isHtml(el)) addName(el, bestTier(drawnText(el).map((x) => tierOf(x, needle, low))));
+            else if (!(found.get(el) < 2)) addTitle(el);
+          }
+          if (!act || !isHtml(el) || OWN_RULES.has(el.localName) || (own && ![...allInside(el)].some(isControl))) continue;
+          if (!scopes.length || !composedContains(scopes.at(-1).el, el)) scopes.push({ el, whole });
+          if (!own && whole === 2) around.add(el);
+          else if (!own && whole < 0 && !isSection(el) && ![...allInside(el)].some(kindOf)) addName(el, names());
         }
       }
-    } else {
+    }
+    if (selector == null || scopes.length) {
       // Cheap necessary condition first: rendered text is a rearrangement of the text content
       // (line breaks for <br> and blocks, CSS case changes), so compare without spaces and case.
       const sq = squash(needle);
@@ -1171,9 +2119,9 @@ export function cctetherPageLib() {
         let hit = 0;
         const got = (t) => { hit = Math.max(hit, t < 2 ? 2 : 1); };
         const kind = kindOf(el);
-        if (kind) {
+        if (kind && !(picks && kind === 'focusable' && isSection(el) && !oneControl(el))) {
           const t = bestTier(attrNames(el).map((x) => tierOf(x, needle, low)));
-          if (t >= 0 && rendered(el)) { add(el, t); got(t); }
+          if (t >= 0 && rendered(el)) got(t < 2 && kind === 'focusable' ? addExact(el, t) : (add(el, t), t));
         }
         // Around shadow DOM, a part that only contains the text (an icon named "Save draft") does
         // not keep the component from being found by exactly its text.
@@ -1191,7 +2139,7 @@ export function cctetherPageLib() {
               for (const own of drawnText(el)) {
                 const t = tierOf(own, needle, low);
                 // A box that shows nothing else is found by its own text.
-                if (t >= 0 && boxTexts.get(box) !== own) { add(el, t); got(t); }
+                if (t >= 0 && boxTexts.get(box) !== own) got(t < 2 ? addExact(el, t) : (add(el, t), t));
               }
             }
           } else if ((tc.length <= 3000 ? squash(tc).includes(sq) : holdsText(el, low)) && rendered(el)) {
@@ -1199,11 +2147,18 @@ export function cctetherPageLib() {
             const t = tierOf(own, needle, low);
             if (t >= 0 && !(inner && t === 2)) {
               const up = lift(el, own);
-              add(up, t);
               if (up.getRootNode() !== el.getRootNode()) viaSlot.add(up);
-              got(t);
+              if (t < 2 && (kindOf(up) ? !isControl(up) : up === el)) got(addExact(up, t));
+              else {
+                add(up, t);
+                got(t);
+              }
             }
           }
+        }
+        if (inner < 2 && hit < 2 && (inner || hit)) {
+          const t = addTitle(el);
+          if (t >= 0) got(t);
         }
         // <x-button>Save</x-button> with <button><slot></slot></button> in its shadow root.
         if (kind && mixed && inner < 2 && hit < 2) {
@@ -1216,21 +2171,52 @@ export function cctetherPageLib() {
       // The page first, then the frames cctether can reach.
       for (const d of docs || allDocs()) {
         const top = d.body || d.documentElement;
-        if (top) walk(top);
+        if (top && selector == null) walk(top);
       }
+      for (const { el, whole } of scopes) {
+        fresh = [];
+        const hit = walk(el);
+        if (hit < 2 && whole >= 0 && whole < 2) addExact(el, whole);
+        // Three rows, and only one shows a "Delete": that doesn't say that this row is meant. But one
+        // that says nothing else is what the selector and the text describe.
+        else if (scopes.length > 1 && !(whole >= 0 && whole < 2)) {
+          for (const k of fresh) {
+            if (k === el || !composedContains(el, k)) continue;
+            // (Unless the selector finds it itself too, or a box around it that says no more: "li", for an entry in an entry.)
+            let own = k;
+            while (own !== el && !hits.has(own)) own = flatParent(own) ?? el;
+            if (own === el || !shownBy(own).some((x) => x.toLowerCase() === low)) far.add(k);
+          }
+        }
+      }
+      for (const el of around) if (!found.has(el)) found.set(el, 2);
     }
     // The weak ones last, labels in a picture and icon buttons named by such a label: what else says
     // the same is more likely what was meant, also when only they have the same upper and lower case.
     const ownName = (el) => textOfIds(el, el.getAttribute('aria-labelledby') || '') || norm(el.getAttribute('aria-label'))
       || (!pictureName(el) && norm(el.getAttribute('title')));
     const byLabelInside = (el) => iconOnly(el) && !ownName(el) && (!!norm(el.textContent) || !accName(el, '', false));
-    const out = [...found].map(([el, tier]) => ({ el, tier, viaSlot: viaSlot.has(el), weak: isSvgText(el) || byLabelInside(el) }));
+    const out = [...found].map(([el, tier]) => ({
+      el, tier, viaSlot: viaSlot.has(el), title: titles.has(el), unsure: unsure.has(el), part: tier === 2 || act === 'find' ? parts.get(el) : undefined,
+      around: tier === 2 && around.has(el), far: far.has(el), weak: isSvgText(el) || byLabelInside(el),
+    }));
     const others = (tier) => out.some((m) => !m.weak && m.tier === tier);
     if (!others(0) && others(1)) for (const m of out) if (m.weak && m.tier === 0) m.tier = 1;
-    out.sort((a, b) => a.tier - b.tier || a.weak - b.weak);
+    out.sort((a, b) => a.tier - b.tier || a.weak - b.weak || a.around - b.around || !!a.part - !!b.part);
     if (n > LOOKED_AT) out.cut = LOOKED_AT;
+    if (exact >= 300) out.many = true; // (not all of them were looked at closely)
     return out;
   }
+
+  /** Is el an entry (of a list, a pager) with no more than one control in it? */
+  function oneControl(el) {
+    let n = 0;
+    if (el.matches(ROW)) for (const k of allInside(el)) if (isControl(k) && ++n > 1) return false;
+    return el.matches(ROW);
+  }
+  /** A part of the page that holds other things: its own label (aria-label) is no name of something to click. */
+  const isSection = (el) => /^(dialog|main|form|nav|section|article|aside|header|footer|fieldset|ul|ol|li|table|thead|tbody|tr)$/.test(el.localName)
+    || /^(dialog|alertdialog|main|form|region|navigation|banner|contentinfo|complementary|search|list|listitem|table|grid|treegrid|rowgroup|row|article|tabpanel|menu|menubar|tablist|toolbar|group|feed)$/.test(el.getAttribute('role') ?? '');
 
   /** The nearest link, button, option... (or label of a control) around el with the same visible text, else el. */
   function lift(el, own) {
@@ -1275,12 +2261,18 @@ export function cctetherPageLib() {
   /** A line about a candidate element, with where it is, for "which one?" lists. */
   function candidate(el, tier) {
     const r = topRect(el);
-    let s = `[${ref(el)}] ${labelIn(el)} at (${Math.round(r.left + r.width / 2)}, ${Math.round(r.top + r.height / 2)})`;
+    let s = `[${tell(el)}] ${labelIn(el)} at (${Math.round(r.left + r.width / 2)}, ${Math.round(r.top + r.height / 2)})`;
     const w = where(el);
     if (w) s += ` ${w}`;
+    // What takes the press, if that is more than el says; and the row it is in.
+    const c = pressable(el);
+    const more = !!c && c !== el && isControl(c) && !shownBy(c).includes(shownBy(el)[0]);
+    if (more) s += ` in ${label(c)}`;
+    const row = inRow(el);
+    if (row) return `${s} ${row}${tier === 2 && !more ? ' (contains it)' : ''}`;
     // Some context to tell look-alikes apart, e.g. the table row an "Edit" button is in.
     const own = norm(textOf(el) || accName(el));
-    for (let p = parentOf(el), i = 0; p && i < 4; p = parentOf(p), i++) {
+    for (let p = parentOf(el), i = 0; p && i < 4 && !more; p = parentOf(p), i++) {
       if (p === el.ownerDocument.body) break;
       const t = norm(textOf(p));
       if (t.length > own.length + 2) {
@@ -1289,25 +2281,49 @@ export function cctetherPageLib() {
         break;
       }
     }
-    if (tier === 2) s += ' (contains it)';
+    if (tier === 2 && !more) s += ' (contains it)';
     return s;
   }
 
   function candidates(ms) {
-    const lines = ms.slice(0, 10).map((m) => candidate(m.el, m.tier));
-    if (ms.length > 10) lines.push(`… and ${ms.length - 10} more`);
+    const lines = ms.slice(0, 20).map((m) => candidate(m.el, m.tier));
+    if (ms.length > 20) lines.push(`… and ${ms.length - 20} more`);
     return lines;
   }
 
+  const acts = (m) => !m.title && (!!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el)));
+  /** Those of the exact matches ms that can be meant. like: what has the text only as a part of what it says. */
+  function preferred(ms, like) {
+    const upTo = (tier) => oneOfNested(oneOfLabelled(ms.filter((m) => m.tier <= tier)));
+    let pick = upTo(0);
+    // (A button may be written in capitals by its style. That is no reason to take a title instead.)
+    if (!pick.some(acts) && (!pick.length || pick.some((m) => m.title) || upTo(1).some((m) => acts(m) || pressable(m.el)))) pick = upTo(1);
+    // A page title and a button often say the same ("Create snapshot"): when exactly one of the
+    // exact matches is a link, button, option... that is the one meant.
+    if (pick.length > 1) {
+      const acting = pick.filter(acts);
+      if (acting.length === 1 && (!acting[0].weak || pick.every((m) => m.weak))) pick = acting;
+    }
+    // The same words twice in one control (one takes the place of the other under the mouse).
+    const c = pick.length > 1 && pressable(pick[0].el);
+    if (c && (isControl(c) || c.localName === 'label') && pick.every((m) => m.title && pressable(m.el) === c)) pick = [pick[0]];
+    // A heading, or the title of a bigger control, next to a control that has these words too, in an
+    // element of their own: either may be meant. (Only a control's whole name is plain.)
+    const pressed = (el) => !isHtml(el) || pressable(el) === el; // (words in a sentence are no rivals)
+    if (pick.length === 1) pick = [...pick, ...like.filter((m) => pressed(m.part.of) && (acts(pick[0]) ? m.part.tier < pick[0].tier : m.part.tier <= pick[0].tier))];
+    return pick;
+  }
+
   /** The single element a tool should act on, for `text` (and an optional selector). */
-  function byText(text, selector) {
-    let all = textMatches(text, selector);
+  function byText(text, selector, act = null) {
+    let all = textMatches(text, selector, null, { act });
     if (all.__error) return all;
-    const some = all.cut ? ` Only the first ${all.cut} elements that the selector finds were looked at.` : '';
-    const acts = (m) => !!kindOf(m.el) || (m.el.localName === 'label' && !!labelled(m.el));
+    const { cut, many } = all;
+    const some = cut ? ` Only the first ${cut} elements that the selector finds were looked at.` : '';
     // Weak matches are no rivals to something to click that says the same, in another frame neither
     // (a menu's entry is often a <div> with a script, to be told only by the mouse pointer).
-    if (all.some((m) => !m.weak && m.tier <= 1 && (acts(m) || getComputedStyle(m.el).cursor === 'pointer'))) all = all.filter((m) => !m.weak);
+    if (all.some((m) => !m.weak && m.tier <= 1 && (acts(m) || (!m.title && getComputedStyle(m.el).cursor === 'pointer')))) all = all.filter((m) => !m.weak);
+    if (all.some((m) => !m.around)) all = all.filter((m) => !m.around); // what holds the text says less than what has it
     const want = JSON.stringify(clip(norm(text), 100));
     const scope = selector != null ? ` among elements matching ${JSON.stringify(selector)}` : '';
     // Exact matches in more than one document (the page and a frame, or two frames): which one is
@@ -1319,17 +2335,20 @@ export function cctetherPageLib() {
       const places = docs.has(document) ? `the page and ${docs.size - 1} of its frames (iframes)` : `${docs.size} frames (iframes)`;
       return ERR('ambiguous', `Elements${scope} in ${places} have the text ${want}, so cctether did not pick one. Pass the ref of the right one:`, candidates(exact));
     }
-    let pick = oneOfNested(oneOfLabelled(all.filter((m) => m.tier === 0)));
-    if (!pick.length) pick = oneOfNested(oneOfLabelled(all.filter((m) => m.tier === 1)));
-    // A page title and a button often say the same ("Create snapshot"): when exactly one of the
-    // exact matches is a link, button, option... that is the one meant.
-    if (pick.length > 1) {
-      const acting = pick.filter(acts);
-      if (acting.length === 1 && (!acting[0].weak || pick.every((m) => m.weak))) pick = acting;
+    const pick = preferred(all, act === 'click' ? all.filter((m) => m.part) : []);
+    if (pick.length === 1) {
+      const [{ el, far, unsure }] = pick;
+      if (unsure) return ERR('ambiguous', `Hundreds of elements${scope} have the text ${want}, so cctether can't be sure which one is meant. Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
+      if (cut && act) return ERR('ambiguous', `There may be more${scope} with the text ${want}.${some} Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
+      if (far) return ERR('ambiguous', `${JSON.stringify(selector)} finds several places on the page, and one of them has the text ${want} in it, so cctether can't tell whether that one is meant. Pass its ref, a selector for the one place, or \`row\`:`, candidates(pick));
+      return el;
     }
-    if (pick.length === 1) return pick[0].el;
     if (pick.length > 1) {
-      return ERR('ambiguous', `${pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector:`, candidates(pick));
+      return ERR('ambiguous', `${many ? 'More than 300' : pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector:`, candidates(pick));
+    }
+    const pieces = all.filter((m) => m.part);
+    if (act === 'click' && pieces.length) {
+      return ERR('no_element', `${want} is only a part of what ${pieces.length === 1 ? 'this element says' : 'these elements say'}${scope && ` (${scope.trim()})`}, so cctether did not click.${some} Pass the ref of the right one, or all of its text:`, candidates([...pieces, ...all.filter((m) => !m.part)]));
     }
     if (all.length) {
       return ERR('no_element', `No visible element${scope} has exactly the text ${want}; ${all.length === 1 ? 'one contains' : `${all.length} contain`} it.${some} Pass the ref of the right one, or its full text:`, candidates(all));
@@ -1360,12 +2379,13 @@ export function cctetherPageLib() {
 
   /**
    * One line of the interactive list. `at`: the element the number and position belong to, when
-   * it stands in for el (a visible <label> for a hidden radio or checkbox).
+   * it stands in for el (a visible <label> for a hidden radio or checkbox). twin: there are others of
+   * this kind and name, so say which row it is in.
    */
-  function line(el, kind, at = el) {
+  function line(el, kind, at = el, twin = false) {
     const hide = hiding(el);
     const quoted = (t, max) => theirs(JSON.stringify(clip(hide(t), max)));
-    const parts = [`[${ref(at)}] ${kind}`];
+    const parts = [`[${tell(at)}] ${kind}`];
     const name = accName(el);
     if (name) parts.push(quoted(name, 80));
     const tag = el.localName;
@@ -1420,6 +2440,8 @@ export function cctetherPageLib() {
     if (el.readOnly) parts.push('readonly');
     const w = where(at);
     if (w) parts.push(w);
+    const row = twin && inRow(at);
+    if (row) parts.push(theirs(row));
     return parts.join(' ');
   }
 
@@ -1966,6 +2988,9 @@ export function cctetherPageLib() {
     }
     const lines = [];
     const shown = Math.min(max, order.length);
+    const like = ({ el, kind }) => `${kind} ${norm(accName(el))}`;
+    const many = new Map();
+    for (const it of order) many.set(like(it), (many.get(like(it)) ?? 0) + 1);
     // A line wherever the listed elements go into a frame, or back out of one.
     let prev = root.ownerDocument;
     for (let i = 0; i < shown; i++) {
@@ -1978,7 +3003,7 @@ export function cctetherPageLib() {
         lines.push(d === document ? said('── back in the page ──') : `── in ${frameName(hostFrame(d))} ──`);
         prev = d;
       }
-      lines.push(line(order[i].el, order[i].kind, order[i].at));
+      lines.push(line(order[i].el, order[i].kind, order[i].at, many.get(like(order[i])) > 1));
     }
     const { text, own, rest } = unmark(lines.join('\n'));
     return {
@@ -2046,9 +3071,15 @@ export function cctetherPageLib() {
   function find(o) {
     let list;
     let tiers = null;
-    if (o.text != null) {
-      const ms = textMatches(o.text, o.selector);
+    let part = null; // of an element that has the text, but only as a part of what a press on it is for
+    if (o.row != null) {
+      const el = byRow(o);
+      if (el.__error) return el;
+      list = [el];
+    } else if (o.text != null) {
+      const ms = textMatches(o.text, o.selector, null, { act: 'find' });
       if (ms.__error) return ms;
+      part = ms.map((m) => m.part?.of);
       list = ms.map((m) => m.el);
       list.cut = ms.cut;
       tiers = ms.map((m) => m.tier);
@@ -2063,6 +3094,9 @@ export function cctetherPageLib() {
     }
     const items = [];
     const n = Math.min(list.length, o.limit || 20);
+    const like = (el) => `${kindOf(el) ?? el.localName} ${norm(accName(el))}`;
+    const many = new Map();
+    for (const el of list.slice(0, 2000)) many.set(like(el), (many.get(like(el)) ?? 0) + 1);
     for (let i = 0; i < n; i++) {
       const el = list[i];
       const r = topRect(el);
@@ -2091,7 +3125,9 @@ export function cctetherPageLib() {
       const cls = [...el.classList].slice(0, 3).map((c) => clip(hideOn(c), 30));
       if (cls.length) tag += `.${cls.join('.')}`;
       items.push({
-        ref: ref(el), tag, attrs, text, vis, frame: inFrame(el),
+        ref: tell(el), tag, attrs, text, vis, frame: inFrame(el),
+        row: many.get(like(el)) > 1 || o.row != null ? inRow(el) : '',
+        part: part?.[i] ? label(part[i]) : '',
         rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
         contains: tiers ? tiers[i] === 2 : false,
         aside: !!o.site && onlyMentions(el, o.site),
@@ -2166,7 +3202,7 @@ export function cctetherPageLib() {
     if (!plainDoc(el.ownerDocument)) return transformedError(el);
     const late = isLate(el);
     scrollIn(el);
-    return { ...pointOf(el), late };
+    return { ...pointOf(el), row: o.act ? inRow(el) : '', late };
   }
 
   /** The point to press on el as things are now (no scrolling), in the page's viewport. */
@@ -2592,7 +3628,7 @@ export function cctetherPageLib() {
   }
 
   /** How a message names a control that Claude may want instead. */
-  const named = (c) => `${labelIn(c)} (ref ${ref(c)})`;
+  const named = (c) => `${labelIn(c)} (ref ${tell(c)})`;
   const IF_MEANT = 'If you mean that one, click it by its ref.';
 
   const isOff = (el) => disabled(el) || el.getAttribute('aria-disabled') === 'true';
@@ -2631,7 +3667,10 @@ export function cctetherPageLib() {
     }
     const { hit, box, ...p } = m;
     const ctl = controlAt(hit);
-    const out = { ...p, late, ctl: ctl && ref(ctl), leads: ctl?.href, rival: null, other: null, cx: p.x, cy: p.y, href: hrefOf(el), refuse: null, note: '', off: false, foreign: foreignFrame(hit) };
+    const whole = o.text != null || o.query?.text != null ? pressable(el) : null;
+    const within = whole && whole !== el && isControl(whole) && !shownBy(whole).includes(shownBy(el)[0]) ? label(whole) : '';
+    const holds = o.ref != null && o.doc == null ? hold(o.ref) : null;
+    const out = { ...p, within, held: holds, late, ctl: ctl && ref(ctl), leads: ctl?.href, rival: null, other: null, cx: p.x, cy: p.y, href: hrefOf(el), refuse: null, note: '', off: false, foreign: foreignFrame(hit) };
     const other = () => ({ seen: shownNow(ctl), near: [el, ctl].some((n) => [...nearby(n)].some((x) => x.matches(':hover'))), back: mouseSpot() });
     if (p.covered) {
       out.off = letsThrough(el, hit);
@@ -2688,7 +3727,8 @@ export function cctetherPageLib() {
    * After the mouse went to o.x, o.y and right before the press, with no scrolling: does the click
    * still go where clickPoint (whose answer o is) said it would? { why } if not. { moved: true }: the element
    * isn't there any more, measure again. Else covered (what gets the click if something is over it)
-   * and off (it is disabled). o.strict: nothing may be over it.
+   * and off (it is disabled). o.strict: nothing may be over it. o.query: what the element was chosen by,
+   * if by its row: that must still lead to it. row: the row it is in, for the result.
    */
   async function clickCheck(o) {
     await nextFrame();
@@ -2701,8 +3741,18 @@ export function cctetherPageLib() {
       await nextFrame();
       cache = {};
     }
-    const el = resolve({ ref: o.ref, doc: o.doc });
-    if (el.__error && o.doc !== docToken) return el;
+    const el = resolve({ ref: o.ref, doc: o.doc, query: o.query });
+    const facts = held.get(o.query?.held);
+    /** All is well: look once more as the press on this one comes (guardPress), and say so. */
+    const go = (on, more) => {
+      if (o.query) {
+        chosen = { op: o.op, el: on, ctl, hit, face: faceOf(on, ctl), over: !!more.covered, off: isOffHere(on, ctl), first: o.first, raw: rawOf(on), row: o.query.row, byText: o.query.text != null, saidAt: cache.saidAt ?? [], facts: facts ?? rowFacts(on), end: null };
+        guardPress(1, o);
+      }
+      return { covered: null, ...more };
+    };
+    if (el.__error && o.query?.row != null && o.doc === docToken && !refEl(o.ref)) return { why: 'the page made it anew' };
+    if (el.__error && (o.doc !== docToken || o.query?.row != null || refEl(o.ref))) return el;
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
     const same = !!ctl && ref(ctl) === o.ctl;
@@ -2710,9 +3760,10 @@ export function cctetherPageLib() {
     if (el.__error || !rendered(el)) {
       if (!o.strict) {
         const now = madeAnew(o, hit);
-        if (now && !takenBy(now, wayTo(now, hit, o.x, o.y) ?? [])) return { covered: null, off: isOff(now) };
+        if (now && otherRow(facts, now)) return { why: 'the page put something else there' };
+        if (now && !takenBy(now, wayTo(now, hit, o.x, o.y) ?? [])) return go(now, { off: isOff(now) });
         // (Still the same control: e.g. one text of a button takes the place of another.)
-        if (same) return { covered: what, off: isOff(ctl) };
+        if (same && !(facts && otherRow(facts, ctl))) return go(ctl, { covered: what, off: isOff(ctl) });
       }
       return { why: `it went away (${what} is there now)` };
     }
@@ -2726,13 +3777,185 @@ export function cctetherPageLib() {
       const taken = takenBy(el, way);
       if (taken && newOne(taken)) return would(taken, 'showed up in it');
       const desc = labelIn(el);
-      if (o.strict && desc !== o.desc) return { why: `it changed (now ${desc})` };
-      return { covered: null, off: isOff(el) || (!!ctl && isOff(ctl)) };
+      if ((o.strict && desc !== o.desc) || (o.query?.row != null && desc !== o.first.desc)) return { why: `it changed (now ${desc})` };
+      if (o.query?.row != null && hrefOf(el) !== (o.first.href ?? null)) return { why: 'it leads somewhere else now' };
+      return go(el, { row: inRow(el), off: isOffHere(el, ctl) });
     }
     if (m.__error || Math.abs(m.x - o.cx) > 2 || Math.abs(m.y - o.cy) > 2) return { moved: true };
     if (o.strict) return { why: `${what} came on top of it` };
     if (ctl && !composedContains(ctl, el) && newOne(ctl)) return would(ctl, 'came on top of it');
-    return { covered: what, off: letsThrough(el, hit) };
+    return go(el, { covered: what, off: letsThrough(el, hit) });
+  }
+
+  // Between that last look and the press the page can still change (some 10 ms). So for an element chosen by
+  // its row, or by its number in one, this looks once more as the press arrives: a listener on the window, in the
+  // capture phase, comes before all of the page's except those of the same kind. Is the element not the one
+  // any more, the page gets nothing of the press. Once the page has got the first of it, it may change the row
+  // itself (mark it, open a menu); then only another record in that row keeps the rest from the page.
+  // One guard is for one press (of two or three, each has its own: pressAgain).
+  const PRESS = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu', 'dblclick'];
+  let guard = null;
+  /**
+   * What the clicks of this call are for, as it was at the last look before the first of them: op (the number of the call), el, ctl (the control
+   * that gets a press on it), hit (what is on top there), over (that may be something else than el), off (el is disabled), first (its name and
+   * address when it was chosen), raw (all its texts), face (what it and ctl say and show), row (what it was chosen by, or null: by its number), byText (and by a text), saidAt (the nodes that
+   * say row, and all that each says), facts (what tells its row from others), end (why no more clicks may come).
+   */
+  let chosen = null;
+
+  /** All that el says, shown or not: a button may show another of its texts while it is pressed. */
+  const rawOf = (el) => JSON.stringify([el.textContent.slice(0, 5000), el.value, ...['aria-label', 'title', 'alt', 'aria-labelledby'].map((a) => el.getAttribute(a))]);
+
+  /** What el, and the control ctl that gets a press on it, say and show now. */
+  const faceOf = (el, ctl) => JSON.stringify([el, ctl].map((n) => n && [labelIn(n), hrefOf(n),
+    n.localName === 'input' && /^(button|submit|reset)$/.test(n.type) ? norm(n.value) : shownBy(n)[0]]));
+  /** Does a press on el, where ctl gets it, do nothing? */
+  const isOffHere = (el, ctl) => isOff(el) || (!!ctl && isOff(ctl));
+
+  /** Why a press that lands on `hit` now (path: what it goes through; down: it has begun) isn't for what was chosen, or null. */
+  function notChosen(c, hit, path, { x, y }, down) {
+    const OTHER = 'something else came to that place';
+    const isIt = (n) => labelIn(n) === c.first.desc && hrefOf(n) === (c.first.href ?? null);
+    // (Where the text of a component stands in a slot, a point finds only the component, but an event the button in it.)
+    const top = deepElementFromPoint(x, y);
+    const ctl = controlAt(path.includes(top) ? top : hit);
+    if (!c.el.isConnected) { // made anew, just so? (Chosen by its row, it has to be found again.)
+      const now = c.row == null && path.find((n) => n.nodeType === 1 && isIt(n));
+      return now && !otherRow(c.facts, now) && (!ctl || ctl === now || composedContains(ctl, now)) ? null : OTHER;
+    }
+    if (ctl !== c.ctl) return OTHER;
+    if (!path.includes(c.el) && !wayTo(c.el, hit, x, y) && !(c.over && path.includes(c.hit))) return OTHER;
+    if (otherRow(c.facts, c.el)) return 'the page put another row there';
+    const ANOTHER = 'the page put something else there';
+    // Before a further click, all has to be as it was: "Confirm" may have taken the place of "Delete" with the first one.
+    if (!down && faceOf(c.el, c.ctl) !== c.face) return ANOTHER;
+    if (c.row == null) return null;
+    if (down && !isIt(c.el) && (rawOf(c.el) !== c.raw || hrefOf(c.el) !== (c.first.href ?? null))) return ANOTHER;
+    const said = stillSaid(c);
+    // (Words may have come right beside it, too. While the page hides it, as in a row that has the focus, something else may be in its place.)
+    const inSight = ({ n }) => (n.nodeType === 3 ? isShown(n) : n.isConnected && rendered(n));
+    const instead = ([{ n }]) => {
+      let box = n.nodeType === 1 ? n : parentOf(n);
+      while (box && !rendered(box) && !box.matches(ROW)) box = flatParent(box);
+      return !!box && !box.matches(ROW) && !!linesIn(box, { leave: (k) => k === c.el || isButton(k) })?.length;
+    };
+    const ok = said === null || (said && !down && c.saidAt.some((l) => l.every(inSight))) ? saysRow(c) : said && (down || !c.saidAt.some(instead));
+    return ok ? null : ANOTHER;
+  }
+  /** All that a node says by itself. */
+  const sayingOf = (n) => (n.nodeType === 3 ? norm(n.data) : n.localName === 'select' || isField(n) ? fieldText(n) : rawOf(n));
+  /** Does what said c.row still say it, in the row of c.el? null: it is gone, or empty. loose: words may have come to it ("disk-1 selected"). */
+  function stillSaid(c, loose) {
+    const low = norm(c.row).toLowerCase();
+    const r = rowAround(c.el);
+    const parts = r ? partsOfRow(r) : [];
+    let any = null;
+    for (const said of c.saidAt) {
+      if (!said.every(({ n }) => n.isConnected && parts.some((x) => showsIn(x, n.nodeType === 1 ? n : parentOf(n))))) continue;
+      const now = said.map(({ n }) => sayingOf(n));
+      if (!now.some(Boolean)) continue;
+      const { n } = said[0];
+      if (said.every((x, i) => now[i] === x.was)) return true;
+      if (n.nodeType === 1) any = n.localName === 'select' || isField(n) ? fieldSays(n, low) : shownBy(n)[0]?.toLowerCase() === low;
+      else any = !!loose && said.length === 1 && now[0].toLowerCase().startsWith(`${low} `);
+      if (any) return true;
+    }
+    return any;
+  }
+  /** The same, looked for anew in that row: does the row that c.el is in say c.row, as all of a cell or line? */
+  function saysRow(c) {
+    const low = norm(c.row).toLowerCase();
+    const r = rowAround(c.el);
+    const parts = r ? partsOfRow(r) : [];
+    const targets = new Set(c.byText ? [c.el, ...(c.el.labels ?? [])] : []);
+    return !!placesOf(low, targets, parts)?.some((p) => parts.includes(p.row) && !notOfRow(c.el, p, low, targets));
+  }
+
+  /** Watch the nth press on what is chosen, at o.x, o.y with o.button (0, 1 or 2). */
+  function guardPress(nth, o) {
+    const c = chosen;
+    unguard();
+    // (What goes into a frame of another site, or a plug-in, isn't seen here.)
+    const blind = [c.el, c.hit].some((n) => n && /^(iframe|frame|object|embed)$/.test(n.localName));
+    const g = guard = { op: c.op, nth, blind, stopped: null, late: false, begun: false, expired: false, off: null, timer: 0 };
+    const changed = () => c.el.isConnected && (otherRow(c.facts, c.el) || (c.row != null && stillSaid(c, true) === false));
+    const last = o.button !== 0 ? 'auxclick' : nth === 2 ? 'dblclick' : 'click';
+    const hear = (e) => {
+      if (!e.isTrusted) return;
+      // Somewhere else, or with another button, it is no part of this press but a click of the user's own.
+      if (e.type === 'contextmenu' ? o.button !== 2 && !(o.button === 0 && o.control) : e.button !== o.button) return; // (Control + click opens a menu on a Mac)
+      cache = {};
+      const d = e.view?.document;
+      const at = d && plainDoc(d) ? docOffset(d) : null;
+      if (at && (Math.abs(e.clientX + at.x - o.x) > 2 || Math.abs(e.clientY + at.y - o.y) > 2)) return;
+      if (!g.begun) {
+        if (!/down$/.test(e.type)) return;
+        g.begun = true;
+        const path = e.composedPath();
+        g.stopped = notChosen(c, path[0]?.nodeType === 1 ? path[0] : null, path, o, true);
+        clearTimeout(g.timer);
+        g.timer = setTimeout(g.off, 1000); // (a dialog may come before the rest)
+      } else if (e.type === 'pointerdown') { // the next one already
+        g.off();
+        return;
+      } else if (!g.stopped && !/up$/.test(e.type) && changed()) {
+        g.late = true;
+        g.stopped = 'the page put another row there';
+      }
+      cache = {};
+      if (g.stopped) { e.stopImmediatePropagation(); e.preventDefault(); }
+      if (e.type === last && !g.stopped) g.off(); // (after a right click, a menu may be still to come: pressed() is called soon)
+    };
+    // In all frames, those that don't show yet too: one may come over el.
+    const wins = new Set([window, ...allDocs().map((d) => d.defaultView).filter(Boolean)]);
+    for (const w of wins) for (let i = 0; i < w.length && wins.size < 200; i++) try { if (w[i].document) wins.add(w[i]); } catch { /* another site's */ }
+    const each = (how) => { for (const w of wins) for (const t of PRESS) try { w[how](t, hear, true); } catch { /* another site's by now */ } };
+    g.off = () => { each('removeEventListener'); wins.clear(); clearTimeout(g.timer); };
+    each('addEventListener');
+    g.timer = setTimeout(() => { g.expired = true; g.off(); }, 2000);
+  }
+  /**
+   * After the presses of the call op, and to take the guard away: { why, late } if it kept the press, or (late) the rest
+   * of it, from the page; { unseen } if it saw nothing of it; { ok }; null: it can't tell.
+   */
+  function pressed(op) {
+    if (chosen?.op === op) chosen = null; // (nothing of the page is kept)
+    return guard?.op === op ? unguard() : null;
+  }
+  function unguard() {
+    if (!guard) return null;
+    const { off, stopped, late, begun, blind, expired } = guard;
+    off();
+    guard = null;
+    if (stopped) return { why: stopped, late };
+    if (begun || blind) return { ok: true };
+    return expired ? null : { unseen: true };
+  }
+  /**
+   * Before the nth click of several: { why } if it would not go where the first one went (none: the page has got nothing yet), { gone } if the page
+   * has gone, else {}. It may be asked twice: a no stays a no. o: { op, doc, nth, x, y, button }.
+   */
+  function pressAgain(o) {
+    const c = chosen;
+    if (o.doc !== docToken || c?.op !== o.op) return { gone: true };
+    const why = () => {
+      if (guard?.nth !== o.nth) {
+        const was = unguard();
+        if (was?.why) return { why: was.why, none: !was.late && o.nth === 2 };
+        if (!was?.ok) return { why: 'as far as cctether can see, the click before did not get there' };
+      }
+      const hit = deepElementFromPoint(o.x, o.y);
+      if (c.off && !isOffHere(c.el, c.ctl)) return { why: 'it was disabled before, and isn\'t now' }; // (this would be the first click it gets)
+      const path = [];
+      for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) path.push(n);
+      if (!rendered(c.el)) return { why: 'it went away' };
+      const other = notChosen(c, hit, path, o);
+      return other && { why: other };
+    };
+    c.end ??= why();
+    if (c.end) { unguard(); return c.end; }
+    guardPress(o.nth, o);
+    return {};
   }
 
   // ---- drag ------------------------------------------------------------------------------------
@@ -4550,7 +5773,7 @@ export function cctetherPageLib() {
           // Visible text only: a hidden "Ready" inside a visible box doesn't count.
           if (rendered(el) && (!o.text || holds(textOf(el)) || (!isHtml(el) && drawnText(el).some(holds)))) {
             found = true;
-            desc = `[${ref(el)}] ${labelIn(el)}`;
+            desc = `[${tell(el)}] ${labelIn(el)}`;
             break outer;
           }
         }
@@ -4565,7 +5788,7 @@ export function cctetherPageLib() {
         const ms = textMatches(o.text, null, [where]);
         if (!ms.__error && ms.length) {
           const more = ms.length > 1 ? ` (and ${ms.length - 1} more place${ms.length > 2 ? 's' : ''})` : '';
-          desc = `[${ref(ms[0].el)}] ${labelIn(ms[0].el)}${more}`;
+          desc = `[${tell(ms[0].el)}] ${labelIn(ms[0].el)}${more}`;
         }
       }
     }
@@ -4796,7 +6019,7 @@ export function cctetherPageLib() {
     bits.push(rendered(el) ? 'visible' : 'hidden');
     const lab = el.labels && [...el.labels].map((l) => norm(textOf(l))).find(Boolean);
     if (lab) bits.push(`label ${JSON.stringify(clip(lab, 60))}`);
-    return `[${ref(el)}] ${labelIn(el)}: ${bits.join(', ')}`;
+    return `[${tell(el)}] ${labelIn(el)}: ${bits.join(', ')}`;
   }
 
   /** File inputs inside el (drop zones usually have one, often hidden). */
@@ -4957,7 +6180,7 @@ export function cctetherPageLib() {
   }
 
   const api = {
-    readText, interactive, html, find, point, pointNow, openPoint, openCheck, pressCheck, clickPoint, clickAway, clickBack, clickCheck, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
+    readText, interactive, html, find, point, pointNow, openPoint, openCheck, pressCheck, clickPoint, clickAway, clickBack, clickCheck, pressAgain, pressed, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,

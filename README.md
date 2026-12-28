@@ -152,11 +152,11 @@ Claude gets these 25 tools:
 | `mute_tab` | Mutes a tab in the group, so a page that plays sound doesn't disturb you (Chrome's own tab mute). |
 | `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load or, if Claude asks, only until some text or element is there. |
 | `read_page` | Reads the page, including same-origin iframes: visible text (with the address of each link, if Claude asks), a numbered list of interactive elements, or the HTML of a selector. Long output is split, and reading can start at a given piece of text. |
-| `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. |
+| `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. Look-alikes are told apart by the table row or list entry they are in. |
 | `screenshot` | Screenshots the visible area, the full page, one element, or all the content of an element that scrolls. Elements come out at up to 2×, so small text and icons are sharp. Each screenshot has a number, so points on it can be clicked directly. |
 | `resize_viewport` | Resizes a tab's viewport (for example to a phone width) without resizing the browser window. |
 | `set_color_scheme` | Makes a tab see a dark or light color scheme (to check dark mode) without changing the browser's own setting. |
-| `click` | Clicks an element (by number, selector or visible text) or a point with real mouse events. |
+| `click` | Clicks an element (by number, selector or visible text) or a point with real mouse events. For buttons that every row has: the "Edit" in the row that shows "disk-1". When it isn't clear which one is meant, nothing is clicked and the candidates are listed. |
 | `type` | Types text into an element or the focused element. A long text can come from a file in the uploads folder (see `upload_file`). |
 | `press_key` | Presses a key or combination, such as `Enter` or `Control+A` (`Meta+A` when the browser is on a Mac). |
 | `scroll` | Scrolls the page, or scrolls an element into view. |

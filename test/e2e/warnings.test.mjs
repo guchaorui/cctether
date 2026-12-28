@@ -595,8 +595,8 @@ test('from a page of Chrome\'s, navigate says "Loaded" only if it has seen that 
   assert.equal(await attached(tab), false);
   // With something to wait for, that tells.
   assert.match(await from('() => new Promise(() => {})', { wait_for: { text: 'start page' } }), new RegExp(`it did not answer\\. The text "start page" was already there`));
-  // A dialog is the page's.
-  assert.match(await from('(ask) => new Promise((r) => setTimeout(r, 300)).then(ask)', { url: 'https://good.example/alert' }),
+  // A dialog is the page's. (It comes while cctether waits for the answer; on a busy computer that takes a while.)
+  assert.match(await from('(ask) => new Promise((r) => setTimeout(r, 1800)).then(ask)', { url: 'https://good.example/alert' }),
     /^Loaded https:\/\/good\.example\/alert: "Alert"\. While it was loading, a JavaScript alert dialog saying "hello" opened\. The page is frozen until it is closed/);
   await says('handle_dialog', { tab, accept: true });
   // Another extension's frame is in a page, not in an error.

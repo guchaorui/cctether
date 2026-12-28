@@ -3,14 +3,18 @@
 // session pays for these tokens.
 
 const tab = { type: 'integer', description: 'Tab id from open_tab or list_tabs. Default: the tab this session uses; required once it has used more than one.' };
-const ref = { type: 'integer', minimum: 1, description: 'Element number from read_page (interactive mode) or find. Invalid after navigation.' };
+const ref = { type: 'integer', minimum: 1, description: 'Element number from read_page (interactive mode) or find. Invalid after navigation, and once its table row or list item shows another record.' };
 const selector = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first visible match, else the first match; in same-origin iframes if the page itself has no match).' };
+const selectorIn = { ...selector, description: 'CSS selector. Alone: the first visible match, else the first match (in same-origin iframes if the page itself has no match). With text: where to look for the text. With row: all that match are considered.' };
 const selectorFirst = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first match, visible or not).' };
 const x = { type: 'number', description: 'Viewport x in CSS pixels, or with screenshot: x on that image.' };
 const y = { type: 'number', description: 'Viewport y in CSS pixels, or with screenshot: y on that image.' };
-const text = { type: 'string', minLength: 1, maxLength: 1000, description: 'Visible text or aria-label of the element (within selector, if given). Acts only on one exact match, else lists candidates.' };
+const text = { type: 'string', minLength: 1, maxLength: 1000, description: 'Visible text or aria-label of the element (of those selector finds, if given). Acts only on one exact match, else lists candidates.' };
+const textIn = { ...text, description: 'Visible text or aria-label of the element (inside what selector finds, if given). Acts only on one exact match, else lists candidates.' };
+const textClick = { ...text, description: 'Visible text or aria-label of the element (inside what selector finds, if given): all of it, or the title of a button that also has a description. Acts only on one exact match, else lists candidates.' };
+const row = { type: 'string', minLength: 1, maxLength: 1000, description: 'With text and/or selector, for buttons that every row has: text that only the right table row, list item or article shows, all of a cell or line of it (a name). E.g. text "Edit", row "disk-1". Not for timetables and the like, where one row holds several things. Unclear cases are refused, with candidates.' };
 const shot = { type: 'integer', minimum: 1, description: 'A screenshot number: x, y are then a point on that image.' };
-/** One end of drag: an element or a point (and `extra`). The fields are as for click, so no descriptions. */
+/** One end of drag: an element or a point (and `extra`). The fields are those of click, so no descriptions. */
 const dragEnd = (extra = {}) => ({
   type: 'object',
   properties: {
@@ -134,8 +138,9 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        selector,
-        text: { ...text, description: 'Visible text or aria-label (within selector, if given): exact matches first, then ones containing it.' },
+        selector: { ...selector, description: 'CSS selector: all that match are listed. With text: where to look for the text.' },
+        text: { ...text, description: 'Visible text or aria-label (inside what selector finds, if given): exact matches first, then ones containing it.' },
+        row: { ...row, description: `${row.description} Finds one element then.` },
         limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 20.' },
         tab,
       },
@@ -197,7 +202,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        ref, selector, text, x, y, screenshot: shot,
+        ref, selector: selectorIn, text: textClick, row, x, y, screenshot: shot,
         button: { type: 'string', enum: ['left', 'right', 'middle'] },
         click_count: { type: 'integer', minimum: 1, maximum: 3, description: '2 = double click.' },
         modifiers: { type: 'array', items: { type: 'string', enum: ['Alt', 'Control', 'Meta', 'Shift'] }, maxItems: 4 },
@@ -264,7 +269,7 @@ export const TOOLS = [
     name: 'hover',
     title: 'Hover',
     description: 'Move the mouse over an element (ref, selector and/or text) or a point (x, y).',
-    inputSchema: { type: 'object', properties: { ref, selector, text, x, y, screenshot: shot, tab }, additionalProperties: false },
+    inputSchema: { type: 'object', properties: { ref, selector: selectorIn, text: textIn, row, x, y, screenshot: shot, tab }, additionalProperties: false },
     annotations: ACT,
   },
   {
@@ -274,7 +279,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        from: { ...dragEnd(), description: 'Where to press: an element (ref, selector and/or text, as for click) or a point (x, y: viewport CSS pixels, or on screenshot).' },
+        from: { ...dragEnd(), description: 'Where to press: an element (ref, or selector and/or text) or a point (x, y: viewport CSS pixels, or on screenshot).' },
         to: {
           ...dragEnd({ dx: { type: 'number' }, dy: { type: 'number' } }),
           description: 'Where to release: an element, a point, or dx, dy: an offset in CSS pixels from the from point (e.g. for a slider). Measured once, before pressing.',

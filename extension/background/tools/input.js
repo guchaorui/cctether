@@ -39,9 +39,15 @@ function clickEvents(x, y, { button = 'left', clickCount = 1, modifiers = 0 } = 
   return events;
 }
 
+/** `row` says which one is meant of those that `text` and/or `selector` find. */
+export function checkRow(args) {
+  if (args.row != null && args.text == null && args.selector == null) throw bad(args.ref != null || args.x != null ? '`row` goes with `text` and/or `selector`, not with `ref` or a point.' : 'Pass `text` and/or `selector` with `row`: which element in that row?');
+}
+
 /** Check how an element was named: ref alone, or selector and/or text. */
 function checkElementArgs(args) {
   if (args.ref != null && (args.selector != null || args.text != null)) throw bad('Pass `ref` alone, or `selector` and/or `text`, not both kinds.');
+  checkRow(args);
 }
 
 /**
@@ -55,8 +61,12 @@ async function pointArg(s, tabId, args) {
   return { x: p.x, y: p.y, from: ` (point (${r0(args.x)}, ${r0(args.y)}) of screenshot ${args.screenshot}${p.note})` };
 }
 
-/** Resolve ref / selector / text / (x, y) to a viewport point. where: the page library's function for an element. */
-async function targetPoint(s, tabId, args, where = 'point') {
+/**
+ * Resolve ref / selector / text / (x, y) to a viewport point. where: the page library's function for an
+ * element. act: what for, if text in a selector means "somewhere in it" (SPEC §5.2). Found by its row, the
+ * point keeps `query`: whoever looks at the element again must be led to the same one.
+ */
+async function targetPoint(s, tabId, args, where = 'point', act = undefined) {
   const hasEl = args.ref != null || args.selector != null || args.text != null;
   const hasXY = args.x != null || args.y != null || args.screenshot != null;
   checkElementArgs(args);
@@ -67,7 +77,8 @@ async function targetPoint(s, tabId, args, where = 'point') {
     return { x: p.x, y: p.y, desc, point: true, covered: null, from: p.from, off, foreign, was, shot: s.shots.get(args.screenshot)?.key };
   }
   if (!hasEl) throw bad('Pass `ref`, `selector` or `text` (or `x` and `y`) to say where.');
-  return bringIn(s, tabId, where, { ref: args.ref, selector: args.selector, text: args.text });
+  const query = args.row != null ? { row: args.row, selector: args.selector, text: args.text } : undefined;
+  return bringIn(s, tabId, where, { ref: args.ref, selector: args.selector, text: args.text, row: args.row, act, query });
 }
 
 /**
@@ -230,13 +241,14 @@ const FOLLOW_MAX = 2;
  * at, { ...p, off } (with covered, if something lies over it that may get the click), or
  * { dialog } if the move opened one. Throws if the click would go to another control.
  */
-async function moveOnto(ctx, p, { strict, modifiers }) {
+async function moveOnto(ctx, p, { strict, modifiers, button, op }) {
   const { tab, s, deadline } = ctx;
+  const { query, first } = p; // (as it was chosen: only its place may change)
   const over = (why, meant = '') => new ToolError('no_element', `Did not click ${p.desc}: ${why} when the mouse went over it${meant ? `, so that would get the click. ${meant} Else t` : '. T'}ake a screenshot and check before trying again.`);
   if (p.other?.near) {
     // Another control would get the click, and the mouse is there already. If that one is only there
     // because of that, it isn't what was meant (and would be pressed when a refused click is repeated).
-    const el = { ref: p.ref, doc: p.doc };
+    const el = { ref: p.ref, doc: p.doc, query };
     const { back } = p.other;
     const moved = await s.input(deadline, [mouse('mouseMoved', 0, 0, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
@@ -258,11 +270,11 @@ async function moveOnto(ctx, p, { strict, modifiers }) {
     const moved = await s.input(deadline, [mouse('mouseMoved', p.x, p.y, { modifiers })]);
     if (moved.dialog) return { dialog: moved.dialog };
     const { ref, doc, x, y, cx, cy, href, ctl: hits, leads, other, desc } = p;
-    const c = await lastLook(ctx, 'clickCheck', { ref, doc, x, y, cx, cy, href, ctl: hits, leads, other, desc, strict });
+    const c = await lastLook(ctx, 'clickCheck', { ref, doc, x, y, cx, cy, href, ctl: hits, leads, other, desc, strict, query, button, control: !!(modifiers & 2), first, op });
     if (c.why) throw over(c.why, c.meant);
-    if (!c.moved) return { ...p, covered: c.covered, off: c.off };
+    if (!c.moved) return { ...p, query, first, covered: c.covered, off: c.off, row: c.row };
     if (follow === FOLLOW_MAX) throw over('it moved away each time');
-    p = clickable(await bringIn(s, tab.id, 'clickPoint', { ref: p.ref, doc: p.doc }), strict);
+    p = clickable(await bringIn(s, tab.id, 'clickPoint', { ref: p.ref, doc: p.doc, query }), strict);
     if (p.rival && p.ctl !== ctl) throw over(`${p.rival} got in the way`, 'If you mean that one, click it by its ref.');
   }
 }
@@ -328,14 +340,17 @@ export async function click(ctx, args) {
   return whilePainting(ctx.s, ctx.tab.id, () => clickNow(ctx, args));
 }
 
+const BUTTONS = ['left', 'middle', 'right']; // (as events number them)
+let ops = 0; // clicks on elements that the page library watches
+
 async function clickNow(ctx, args) {
   const { tab, s, deadline } = ctx;
   // (An element is looked at once more below; a point on a screenshot is checked again here.)
-  let p = await lookDrawn(s, (was) => (was && !was.point ? was : targetPoint(s, tab.id, args, 'clickPoint')));
+  let p = await lookDrawn(s, (was) => (was && !was.point ? was : targetPoint(s, tab.id, args, 'clickPoint', 'click')));
   // Found by its text, or in a frame (where a point is worked out through the frame), the element
   // itself must be what gets the click. Otherwise (ref or selector in the page) something that is
   // no control of its own may lie over it: the click goes ahead and the result says what got it.
-  const strict = args.text != null || p.framed === true;
+  const strict = args.text != null || args.row != null || p.framed === true;
   clickable(p, strict);
   const modifiers = modifierBits(args.modifiers);
   const button = args.button ?? 'left';
@@ -343,15 +358,40 @@ async function clickNow(ctx, args) {
   const before = await tabSummary(tab.id);
   const w = s.navWatch();
   const newTabs = watchNewTabs(tab.id);
+  // An element chosen by its row, or by a number that it got in one: the page library looks at each press as it comes
+  // (guardPress), so that no other row gets it that took the place just then.
+  let guarded = !!p.query;
+  const op = ++ops;
+  let clicks = 1; // how many had been begun by then
   try {
     // The last check comes after the bookkeeping above: nothing between it and the press.
-    const m = p.point ? await moveToPoint(ctx, p, { modifiers, shot: args.screenshot }) : await moveOnto(ctx, p, { strict, modifiers });
+    const m = p.point ? await moveToPoint(ctx, p, { modifiers, shot: args.screenshot }) : await moveOnto(ctx, p, { strict, modifiers, button: BUTTONS.indexOf(button), op });
     if (m.dialog) return { content: [text(`Moved the mouse onto ${p.desc}, but did not click. ${dialogNote(tab.id, m.dialog)}`)] };
     p = m;
-    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers })).catch((e) => {
+    const again = p.query && (async (nth) => {
+      const o = { op, doc: p.doc, x: p.x, y: p.y, nth, button: BUTTONS.indexOf(button), control: !!(modifiers & 2) };
+      const c = await s.lastLook(deadline, () => s.lib('pressAgain', [o], { timeoutMs: Math.max(1, Math.min(10000, deadline + 1000 - Date.now())) }));
+      if (!c.why && !c.gone) clicks = nth;
+      return c;
+    });
+    const r = await s.input(deadline, clickEvents(p.x, p.y, { button, clickCount, modifiers }), { again }).catch((e) => {
       if (!e.halfway) throw e;
       return { cut: true }; // the first click led to another page: settle says to which
     });
+    let unsure = false;
+    if (p.query && !r.dialog) {
+      const stopped = r.value?.stopped;
+      const seen = stopped ? { why: stopped.why, late: !stopped.none } : await s.lib('pressed', [op], { timeoutMs: 1000 }).then((v) => { guarded = false; return v; }).catch(() => null);
+      if (seen?.unseen && !p.off && !p.covered && !r.cut) {
+        throw new ToolError('no_element', `Not sure where the click went: ${p.desc} did not get it as far as cctether can see. Something of another site may have come over it. Take a screenshot before doing anything else.`);
+      }
+      if (seen?.why) {
+        throw new ToolError('no_element', seen.late || clicks > 1
+          ? `${p.desc} got only a part of the click: ${seen.why} in the middle of it, so cctether kept the rest from the page. Look at the page: ${clickCount > 1 ? 'the first click may have done something' : 'some buttons act as soon as they are pressed'}.`
+          : `Did not click ${p.desc}: ${seen.why} just as it was pressed, so cctether kept the click from the page. Look at the page again.`);
+      }
+      unsure = !seen && !r.cut;
+    }
     const how = [
       r.cut ? `Began to ${clickCount === 2 ? 'double' : 'triple'}-click`
         : clickCount === 2 ? 'Double-clicked' : clickCount === 3 ? 'Triple-clicked' : button === 'right' ? 'Right-clicked' : button === 'middle' ? 'Middle-clicked' : 'Clicked',
@@ -360,7 +400,7 @@ async function clickNow(ctx, args) {
     const mods = args.modifiers?.length ? ` with ${args.modifiers.join('+')}` : '';
     const lines = [p.point
       ? `${how.join(' ')} at (${r0(p.x)}, ${r0(p.y)})${p.from}${mods}, on ${p.desc}.`
-      : `${how.join(' ')} ${p.desc} at (${r0(p.x)}, ${r0(p.y)})${mods}.`];
+      : `${how.join(' ')} ${p.desc} at (${r0(p.x)}, ${r0(p.y)})${mods}${p.within ? `, in ${p.within}` : ''}.${p.row ? ` It is ${p.row}.` : ''}`];
     if (p.covered && p.off) lines.push(`Note: it is disabled and lets clicks through, so ${p.covered} behind it got the click.`);
     else if (p.covered) lines.push(`Note: ${p.covered} was on top of it at that point, so that element got the click.`);
     else if (p.note) lines.push(`Note: ${p.note}`);
@@ -372,10 +412,15 @@ async function clickNow(ctx, args) {
       if (r.cut) lines.push(`The page was on its way to another address before all ${clickCount} clicks were made, and the rest was not sent.`);
       const note = await settle(s, w, tab.id, before.url, { newTabs, ...settleFrom(before, deadline) });
       if (note) lines.push(note);
-      else if (p.off && !p.covered) lines.push('It is disabled, so the page probably ignored the click.');
+      if (unsure && (await tabSummary(tab.id)).url === before.url) lines.push('Note: the page did not answer in time, so cctether could not check that it was still the same row as the click came. Look at the page.');
+      else if (!note && p.off && !p.covered) lines.push('It is disabled, so the page probably ignored the click.');
     }
     return { content: [text(lines.join(' '))] };
   } finally {
+    // Not pressed after all, or a dialog is open: nothing may be in the way of the user's own clicks.
+    const clean = () => s.lib('pressed', [op], { timeoutMs: 1000 }).catch(() => {});
+    if (guarded && !s.dialog) await clean();
+    else if (guarded) s.pastDialogs().then(clean);
     w.stop();
     newTabs.stop();
   }
@@ -386,9 +431,9 @@ export async function hover(ctx, args) {
 }
 
 async function hoverNow({ tab, s, deadline }, args) {
-  const p = await lookDrawn(s, (was) => (was && !was.point ? bringIn(s, tab.id, 'point', { ref: was.ref, doc: was.doc }) : targetPoint(s, tab.id, args)));
+  const p = await lookDrawn(s, (was) => (was && !was.point ? bringIn(s, tab.id, 'point', { ref: was.ref, doc: was.doc, act: 'hover', query: was.query }) : targetPoint(s, tab.id, args, 'point', 'hover')));
   const r = await s.input(deadline, [mouse('mouseMoved', p.x, p.y)]);
-  const lines = [p.point ? `Moved the mouse to (${r0(p.x)}, ${r0(p.y)})${p.from}, over ${p.desc}.` : `Moved the mouse over ${p.desc} at (${r0(p.x)}, ${r0(p.y)}).`];
+  const lines = [p.point ? `Moved the mouse to (${r0(p.x)}, ${r0(p.y)})${p.from}, over ${p.desc}.` : `Moved the mouse over ${p.desc} at (${r0(p.x)}, ${r0(p.y)}).${p.row ? ` It is ${p.row}.` : ''}`];
   if (p.covered) lines.push(`Note: ${p.covered} is on top of it at that point.`);
   if (r.dialog) lines.push(dialogNote(s.tabId, r.dialog));
   return { content: [text(lines.join(' '))] };

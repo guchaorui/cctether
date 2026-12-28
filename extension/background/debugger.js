@@ -531,14 +531,16 @@ class TabSession {
    * With a dialog the call hears of it at once: { dialog, cut }. What is down is let go of when that
    * is closed; until then it is no other call's turn (inTurn). cut: something was still to be pressed.
    * maxMs: how long the page may take for one event. together: send all without waiting for that.
+   * again(n): looks at the page before the nth of several clicks, and resolves to { why } if that must not be sent
+   * (then the answer is { value: { stopped: what it said } }), or { gone } if the page has gone.
    * begins(): called right before the first is sent.
    */
-  async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false, begins } = {}) {
+  async input(deadline, events, { late = tooLateError, maxMs = 10000, together = false, begins, again = null } = {}) {
     while (this.scopeCheck) await this.scopeCheck; // send() would wait for it, after what is checked here
     if (this.dialog) throw dialogError(this.tabId, this.dialog);
     if (Date.now() > deadline) throw late();
     if (!this.closed) begins?.();
-    const how = { cut: false };
+    const how = { cut: false, again, why: null };
     const all = this.sendInput(deadline, events, maxMs, together, how);
     this.inputRest = all.catch(() => {});
     const r = await this.raceDialog(all);
@@ -574,7 +576,7 @@ class TabSession {
         // Did the click before this one lead to another page? Chrome tells of that right before or right after
         // it has answered the click, but before the page answers anything else. (No answer: then it isn't known.)
         // (Chrome 159 and later refuse some simpler questions to extensions, like Runtime.getIsolateId.)
-        const again = params.type === 'mousePressed' && params.clickCount > 1 && !together;
+        const again = params.type === 'mousePressed' && params.clickCount > 1 && !together && !how.why;
         if (again && world != null && this.worldCtx !== world) left = true;
         if (again && !left && !this.dialog && !unanswered) {
           const ask = { expression: '1', ...(world != null && { contextId: world }) };
@@ -597,9 +599,14 @@ class TabSession {
           else if (letsGo(event) && past !== this.dialogs) past = await this.pastDialogs();
           else break;
         }
+        if (again && how.again && !dialog && !left && !unanswered && !this.closed && Date.now() <= deadline) {
+          const { value: said } = await this.raceDialog(how.again(params.clickCount)).catch(() => ({ value: { why: 'the page did not answer' } }));
+          if (said?.gone) left = true;
+          else if (said?.why) how.why = said;
+        }
         next++;
         if (letsGo(event)) down.delete(params.button ?? (params.code || params.key));
-        else if (!together && (dialog || left || unanswered || (next > 1 && Date.now() > deadline))) {
+        else if (!together && (dialog || left || unanswered || how.why || (next > 1 && Date.now() > deadline))) {
           how.cut = true;
           continue;
         } else if (params.type === 'mousePressed') down.add(params.button);
@@ -617,6 +624,7 @@ class TabSession {
       off();
     }
     if (unanswered) throw unanswered;
+    if (how.why && !left && !dialog) return { stopped: how.why };
     if (how.cut && left && !dialog) {
       const e = new ToolError('navigated', 'The page was on its way to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.');
       e.halfway = true;

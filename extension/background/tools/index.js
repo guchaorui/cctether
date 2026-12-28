@@ -18,7 +18,7 @@ import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, 
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
 } from './page.js';
-import { click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
+import { checkRow, click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
 import { consoleMessages, networkRequests, handleDialog } from './logs.js';
 import { uploadFile, uploadFiles } from './upload.js';
 import { q, withoutCheckTokens } from './util.js';
@@ -36,6 +36,7 @@ function checkPointer(a) {
   if (a.ref != null && (a.selector != null || a.text != null)) bad('Pass `ref` alone, or `selector` and/or `text`, not both kinds.');
   const el = a.ref != null || a.selector != null || a.text != null;
   const pt = a.x != null || a.y != null || a.screenshot != null;
+  checkRow(a);
   if (el && pt) bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x` and `y`), not both.');
   if (pt && (a.x == null || a.y == null)) bad(a.screenshot != null ? 'Pass `x` and `y` (a point on the screenshot) with `screenshot`.' : 'Pass both `x` and `y`.');
 }
@@ -108,8 +109,8 @@ const TOOLS = {
     run: readPage,
   },
   find: {
-    kind: 'page', looks: true, args: { selector: A.selector, text: A.text, limit: int(1, 200), tab: A.tab },
-    check: (a) => { if (a.selector == null && a.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.'); },
+    kind: 'page', looks: true, args: { selector: A.selector, text: A.text, row: A.text, limit: int(1, 200), tab: A.tab },
+    check: (a) => { checkRow(a); if (a.selector == null && a.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.'); },
     run: find,
   },
   screenshot: {
@@ -134,7 +135,7 @@ const TOOLS = {
   click: {
     kind: 'page', lane: 'input',
     args: {
-      ...pointer, button: oneOf('left', 'right', 'middle'), click_count: int(1, 3),
+      ...pointer, row: A.text, button: oneOf('left', 'right', 'middle'), click_count: int(1, 3),
       modifiers: listOf(4, oneOf('Alt', 'Control', 'Meta', 'Shift')),
     },
     check: checkPointer,
@@ -153,7 +154,7 @@ const TOOLS = {
     check: checkPointer,
     run: scroll,
   },
-  hover: { kind: 'page', lane: 'input', args: pointer, check: checkPointer, run: hover },
+  hover: { kind: 'page', lane: 'input', args: { ...pointer, row: A.text }, check: checkPointer, run: hover },
   drag: {
     kind: 'page', lane: 'input', waitMs: (a) => DEFAULT_WAIT_MS + (a.hold_ms ?? 0),
     args: {

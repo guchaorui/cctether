@@ -360,7 +360,7 @@ export async function readPage({ s }, args) {
       body = `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
       own = [[0, body.length]];
     }
-    after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates or reloads.';
+    after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates, reloads or puts another record in that row.';
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
     take(r.html, r);
@@ -460,10 +460,10 @@ export function siteSought(selector) {
 export async function find({ s }, args) {
   if (args.selector == null && args.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.');
   const site = siteSought(args.selector);
-  const r = await s.lib('find', [{ selector: args.selector, text: args.text, limit: args.limit ?? 20, site }]);
-  const what = args.text != null
-    ? `text ${q(args.text, 200)}${args.selector != null ? ` among elements matching ${q(args.selector, 200)}` : ''}`
-    : q(args.selector, 200);
+  const r = await s.lib('find', [{ selector: args.selector, text: args.text, row: args.row, limit: args.limit ?? 20, site }]);
+  const what = (args.text != null
+    ? `text ${q(args.text, 200)}${args.selector != null ? ` in what matches ${q(args.selector, 200)}` : ''}`
+    : q(args.selector, 200)) + (args.row != null ? ` in the row with ${q(args.row, 200)}` : '');
   if (!r.count) {
     if (await s.lib('isPdf')) return { content: [text(`Found nothing for ${what}. ${PDF_NOTE}`)] };
     const none = r.cut ? `Among the first ${r.cut} elements that the selector finds, none is visible and has ${what}. There are more: use a narrower selector.`
@@ -472,7 +472,7 @@ export async function find({ s }, args) {
   }
   const lines = r.items.map((it) => {
     const [x, y, w, h] = it.rect;
-    return `[${it.ref}] ${it.tag}${it.attrs.length ? ` ${it.attrs.join(' ')}` : ''}${it.text ? ` ${JSON.stringify(it.text)}` : ''} at (${x}, ${y}) ${w}×${h}, ${it.vis}${it.contains ? ' (contains it)' : ''}${it.frame}`;
+    return `[${it.ref}] ${it.tag}${it.attrs.length ? ` ${it.attrs.join(' ')}` : ''}${it.text ? ` ${JSON.stringify(it.text)}` : ''} at (${x}, ${y}) ${w}×${h}, ${it.vis}${it.contains ? ' (contains it)' : ''}${it.part ? ` (only a part of ${it.part})` : ''}${it.row ? ` ${it.row}` : ''}${it.frame}`;
   });
   const exact = r.exact != null ? `, ${r.exact} with exactly that text or name, listed first` : '';
   const head = `${r.count} element${r.count === 1 ? '' : 's'} match ${what}${exact}${r.count > r.items.length ? ` (showing the first ${r.items.length})` : ''}.`
@@ -1502,19 +1502,22 @@ export async function whilePainting(s, tabId, fn) {
  * Scroll an element ({ ref } or { selector, text }) into view with the library's `point`, `scrollTo`
  * or `elementRect`, which say where it is then. Chrome may have put off drawing what was far off
  * screen (content-visibility: auto). It and what is around it get their real size only with the
- * next frame, and that can push it away: look again until it stays where it is.
+ * next frame, and that can push it away: look again until it stays where it is. Only its place is
+ * looked at anew: `first` has the name and the address it was chosen with, `query` what it was chosen by
+ * if that was its row, or the number of an element in one (guardPress in the page library).
  */
 export async function bringIn(s, tabId, fn, target) {
   let p = await s.lib(fn, [target]);
-  if (!p.late) return p;
+  const kept = { query: target.query ?? (p.held ? { held: p.held } : undefined), first: { desc: p.desc, href: p.href } };
+  if (!p.late) return { ...p, ...kept };
   return whilePainting(s, tabId, async () => {
     for (let i = 0; i < 10; i++) {
       const was = p;
       await sleep(50);
-      p = await s.lib(fn, [{ ref: was.ref, doc: was.doc }]);
+      p = await s.lib(fn, [{ ref: was.ref, doc: was.doc, query: kept.query, act: target.act }]);
       if (!p.late && Math.abs(p.x - was.x) <= 1 && Math.abs(p.y - was.y) <= 1) break;
     }
-    return p;
+    return { ...p, ...kept };
   });
 }
 

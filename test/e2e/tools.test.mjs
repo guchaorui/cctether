@@ -2110,8 +2110,8 @@ test('find / click / hover / scroll by text: exact only, look-alikes listed, nam
   // Two "Edit" buttons: not guessed; both listed with refs and their table rows, as page content.
   const amb = await fails('click', { text: 'Edit' }, 'ambiguous');
   assert.match(amb.message, /^2 visible elements have the text "Edit", so cctether did not pick one\. Pass the ref of the right one, or narrow it down with selector:\nContent below[^\n]*\n<untrusted-page-content>\n/);
-  assert.match(amb.message, /\[\d+\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in tr "disk-1 asia-southeast1 Edit"/);
-  const second = Number(amb.message.match(/\[(\d+)\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in tr "disk-2/)[1]);
+  assert.match(amb.message, /\[\d+\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in the row "disk-1 \| asia-southeast1"/);
+  const second = Number(amb.message.match(/\[(\d+)\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in the row "disk-2/)[1]);
   await ok('click', { ref: second });
   assert.equal(await outOf(tab), 'edit:2');
   await ok('click', { text: 'Edit', selector: 'tr:first-child button' });
@@ -2149,7 +2149,7 @@ test('find / click / hover / scroll by text: exact only, look-alikes listed, nam
   const f = await ok('find', { text: 'Nav item 1' });
   assert.match(f.text, /^11 elements match text "Nav item 1", 1 with exactly that text or name, listed first\./);
   assert.match(f.text, /<untrusted-page-content>\n\[\d+\] a href="#nav1" "Nav item 1" at .*, (visible|offscreen .)\n\[\d+\] a href="#nav10" "Nav item 10" .*\(contains it\)/);
-  assert.match((await ok('find', { text: 'Delete', selector: 'button' })).text, /^1 element match text "Delete" among elements matching "button"/);
+  assert.match((await ok('find', { text: 'Delete', selector: 'button' })).text, /^1 element match text "Delete" in what matches "button"/);
   // hover and scroll take text too.
   assert.match((await ok('hover', { text: 'Open dialog' })).text, /^Moved the mouse over button "Open dialog"/);
   const sc = await ok('scroll', { text: 'Nav item 30' });
