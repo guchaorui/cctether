@@ -8,7 +8,7 @@
 > - 再下一件是「点这一行的 Edit」：先出方案，还没开始写代码。从第二节「`click` 没法说『这一行的 Edit』」那一条读起。顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
 
-> **2026-12-28：0.13.2，Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码**（正在发布）。改的是插件，服务端只换了版本号。规则在 SPEC §5.2「Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码」，实验在 §11 第 27 条，经过在 §13 v0.36，测试在 `test/e2e/warnings.test.mjs`。
+> **2026-12-28：0.13.2，Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。改的是插件，服务端只换了版本号。规则在 SPEC §5.2「Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码」，实验在 §11 第 27 条，经过在 §13 v0.36，测试在 `test/e2e/warnings.test.mjs`。
 > - **起因**：反馈说有两个页面打不开。查的时候发现一个原版就有、和隐私有关的毛病：Chrome 自己的警告页上不许断开调试，用户按了暂停，接着打开的网页地址还会送到插件（没有交给 Claude）。
 > - **以后改这块要记住**（`extension/background/debugger.js`）：
 >   - **断开调试只走 `release()`**，不要直接调 `chrome.debugger.detach`：它会失败，失败了要记下来（`kept`）再试。（只有 `attach` 里收拾旧后台留下的那一处例外。）
@@ -17,6 +17,7 @@
 >   - 会话因为警告结束，`s.warned` 记着是哪个地址、什么错；出错页是关于哪个地址的，记在 `s.errorPage`。说「是谁拦的」之前要对上地址。
 > - **文字送出去以前要改动的（去掉、截断、替换），都可能让服务端认不出账号密码**：认它要看到网址开头和后面的 `@`。改之前用 `hasLogin`、`loginAt`（`tools/util.js`）避开。`places.test.js` 最后一条按真实顺序拼了 15 万条文字来试，加新的处理时把它也串进去。
 > - **做不到的**：「表单不安全」这类不是证书的警告，Chrome 要到用户去了下一页才放手，那一页的地址插件还是会收到，收到就丢掉。`SECURITY.md`、`PRIVACY.md` 写明了。
+> - **过审后要在主人的真 Mac 上看的**：打开一个证书有问题的网站（比如 `https://expired.badssl.com/`），看 `navigate` 说的是不是证书的问题；停在警告页上时按暂停，再自己去别的网页，Chrome 顶上「正在调试」那一条应该已经没有了。
 > - **还没验证的**：Cloudflare 的验证，用户在 cctether 连着的标签页里能不能过（再遇到时请主人试一次）。
 
 > **2026-12-26 晚上：0.13.1，和 `wait_for` 一起发出的截图、读取，等它有了结果再做**（已发布：npm、GitHub Release、主人的服务器；当天在主人的真 Mac 上试过，等了 12 秒，截图是等到之后的样子）。只改服务端。规则在 SPEC §5.2「紧跟着 `wait_for` 来的截图和读取」，经过在 §13 v0.35，测试在 `server/test/after-wait.test.js`。
@@ -165,11 +166,11 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.13.1 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.13.1 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.13.1 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-26 核对过） |
-| Chrome 应用商店 | 0.13.1 | 2026-12-26 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.13.1 | 2026-12-26 从 npm 装的，`cctether check` 全过 |
+| 仓库 `main` | 0.13.2 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.13.2 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.13.2 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-28 核对过） |
+| Chrome 应用商店 | 0.13.1 | 2026-12-26 过审。0.13.2 的包等主人上传（2026-12-28）。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.13.2 | 2026-12-28 从 npm 装的，`cctether check` 全过 |
 | 主人的 Mac | 商店版 0.13.1 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
