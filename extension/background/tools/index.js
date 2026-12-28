@@ -21,7 +21,7 @@ import {
 import { click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
 import { consoleMessages, networkRequests, handleDialog } from './logs.js';
 import { uploadFile, uploadFiles } from './upload.js';
-import { q } from './util.js';
+import { q, withoutCheckTokens } from './util.js';
 
 export { ToolError };
 
@@ -369,7 +369,13 @@ async function runPageTool(def, args, ctx) {
       if (known?.deaf && (!blind || def.restrictedOk)) await detach(tab.id, 'chrome');
       // Again if a stopped drag was ended meanwhile, and the session with it, or still has to be.
       // Nothing is awaited between this look and s.enter(): from there on the session is kept.
-      if (!blind || !def.restrictedOk) do await takeHold(blind); while (s.freed || (input && (s.dragLeft || s.freeing)));
+      try {
+        if (!blind || !def.restrictedOk) do await takeHold(blind); while (s.freed || (input && (s.dragLeft || s.freeing)));
+      } catch (e) {
+        // A page that Chrome keeps to itself, such as a warning: navigate can still go to another address from there.
+        if (!e.denied || !def.restrictedOk || args.url == null) throw e;
+        s = null;
+      }
     }
     if (s) {
       // A drag holds the mouse button down: it runs alone on its tab (a dialog it opened can be
@@ -444,9 +450,14 @@ export async function runTool(name, args, { paused = () => false, live = () => t
     const clean = checkArgs(name, args, def.args, def.required);
     def.check?.(clean);
     const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since };
-    return def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
+    const result = def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
+    for (const c of result.content) if (c.type === 'text') c.text = withoutCheckTokens(c.text);
+    return result;
   } catch (e) {
-    if (e instanceof ToolError) throw e;
+    if (e instanceof ToolError) {
+      e.message = withoutCheckTokens(e.message);
+      throw e;
+    }
     const err = new ToolError('internal', `${name} failed unexpectedly: ${e?.message ?? e}`);
     if (e?.tab) err.tab = e.tab;
     throw err;

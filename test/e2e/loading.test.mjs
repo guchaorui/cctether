@@ -833,7 +833,7 @@ test('the address, the title and the status of a page belong together, whichever
     url: url && `http://x/${url}`, status, mime: 'text/html', error: null, bfcache: false, windowOpens: [], told: more?.commits ?? 1, ...more,
   });
   /** tabs(n, w): what Chrome says of the tab when it is asked for the nth time; news: [[ms, state]], what the debugger tells later. */
-  const run = async (tabs, first, news = [], closed = false) => {
+  const run = async (tabs, first, news = [], closed = false, warnedOf = () => null) => {
     const w = { st: first };
     let n = 0;
     let expected = false; // the watch was told that a further page is on its way
@@ -847,9 +847,9 @@ test('the address, the title and the status of a page belong together, whichever
     };
     const timers = news.map(([ms, st]) => setTimeout(() => { w.st = st; }, ms));
     const t0 = Date.now();
-    const { t, st, to } = await arrivedSummary({ closed, tabId: 1 }, w, 1);
+    const { t, st, to } = await arrivedSummary({ closed, warnedOf, tabId: 1 }, w, 1);
     timers.forEach(clearTimeout);
-    return { at: t.url.slice(9), title: t.title, status: st.status, loaded: st.loaded, pending: st.pending, to: to.slice(9), expected, asked: n, ms: Date.now() - t0 };
+    return { ...(st.error && { error: st.error }), at: t.url.slice(9), title: t.title, status: st.status, loaded: st.loaded, pending: st.pending, to: to.slice(9), expected, asked: n, ms: Date.now() - t0 };
   };
   const check = async (what, got, { ms: [min, max], ...expected }) => {
     const { ms, asked, ...r } = await got;
@@ -881,6 +881,10 @@ test('the address, the title and the status of a page belong together, whichever
     await check('on its way', run(goesOn, asked), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', ms: [0, 100] });
     await check('on its way, only Chrome knows', run(goesOn, a), { at: 'a', title: 'A', status: 404, pending: true, to: 'b', expected: true, ms: [0, 100] });
     await check('there by the time Chrome has answered', run((n, w) => { if (n > 1) return tabAt('b'); w.st = b; return goesOn(); }, a), { at: 'b', title: 'B', status: 200, ms: [0, 900] });
+    // The session ended because Chrome shows a warning there; or did, and the tab is elsewhere by now.
+    const warned = (url) => (url === 'http://x/b' ? 'net::ERR_CERT_X' : null);
+    await check('a warning', run(() => tabAt('b'), a, [], true, warned), { at: 'b', title: 'B', status: null, error: 'net::ERR_CERT_X', ms: [0, 900] });
+    await check('a warning, and gone on', run(() => tabAt('c'), a, [], true, warned), { at: 'c', title: 'C', status: null, ms: [0, 900] });
     // An address that led nowhere can stay: nothing is on its way then.
     await check('led nowhere', run(() => tabAt('a', { pendingUrl: 'http://x/b' }), a), { at: 'a', title: 'A', status: 404, ms: [0, 900] });
     // Chrome has let go of the tab: nobody will tell more.

@@ -1,13 +1,13 @@
 // Tools that work on the browser rather than inside a page: tabs and extensions.
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
-import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE, OTHER_PROGRAM } from './util.js';
+import { q, clip, normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE, OTHER_PROGRAM, checkNote } from './util.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, chooses, usesSeveral, goneText, openSharedTab,
-  isShared, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
+  isShared, sharedNow, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
-  existingSession, enterSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf,
+  existingSession, enterSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf, isCertError,
 } from '../debugger.js';
 
 /** Where a tab is, or goes to. (A new tab whose first address led nowhere has only that one, as pending.) */
@@ -42,7 +42,7 @@ const untold = (s, st) => st.pending && !st.checking && (s.closed || st.expected
 /** The page at url is one more than st tells of. Only the tab says how far it is. */
 const oneMore = (st, url, loaded) => ({
   ...st, url, commits: st.commits + 1, committed: true, loaded, interactive: loaded,
-  pending: false, begun: false, expected: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null,
+  pending: false, begun: false, expected: false, sameDoc: false, stopped: false, bfcache: false, status: null, mime: '', error: null, loaderId: null,
 });
 
 /** What is known of the page a tab is at, once the debugger tells no more (session s, its last state st). */
@@ -86,7 +86,8 @@ export async function arrivedSummary(s, w, tabId) {
     if (same && latest && !s.closed && (st.pending || !goesOn)) return { t, st, to };
     end ??= Date.now() + AGREE_MS;
     if (s.closed ? latest : Date.now() > end) {
-      return { t, st: { ...(same ? st : oneMore(st, t.url, tab.status === 'complete')), pending: goesOn }, to };
+      const error = s.warnedOf(t.url);
+      return { t, st: { ...(same && !error ? st : oneMore(st, t.url, tab.status === 'complete')), pending: goesOn, ...(error && { error }) }, to };
     }
     await sleep(30);
   }
@@ -261,6 +262,8 @@ export async function openTab(args, ctx) {
     w?.stop();
   }
   const waited = Math.round((Date.now() - from) / 1000); // (shorter if the tab left the group, also if it is back)
+  const why = st?.error && t.shared ? await whoseDoing(s, st.error, t.url, st.loaderId) : '';
+  if (why) t.shared = await chrome.tabs.get(id).then(isShared, () => false); // (that took a moment)
   let end = null;
   if (paused()) end = ['paused', 'the user paused cctether'];
   else if (!t.shared) end = await chrome.tabs.get(id).then(() => ['not_shared', 'it left the cctether group'], () => ['no_tab', 'it was closed']);
@@ -280,16 +283,48 @@ export async function openTab(args, ctx) {
   const current = (await currentTab(sessionId)) === id;
   const several = await usesSeveral(sessionId);
   const text = `Opened tab ${id} ${where}${sound}: ${q(t.title || '(no title)', 100)} ${t.url}`
-    + `. ${loadNote(st, loaded, waited, t.url, existingSession(id)?.dialog)}`
+    + `. ${loadNote(st, loaded, waited, t.url, existingSession(id)?.dialog, why)}${s?.checked ? `${checkNote(id)} ` : ''}`
     + (several ? `This session uses more than one tab: pass \`tab\`: ${id} in every call for this one.`
       : current ? 'It is now the current tab.' : `Another tab is the current one by now: pass \`tab\`: ${id} to use this one.`);
   return { content: [{ type: 'text', text }], tab: t };
 }
 
-/** What there is to say about how the page of a new tab loaded, with a space after it, or ''. st: null without the debugger. */
-function loadNote(st, loaded, waited, url, dialog) {
+/** On Chrome's page about net::ERR_BLOCKED_BY_CLIENT: with an error page it says that an extension did it; behind a question of its own the page is empty. */
+const WHO = `new Promise((resolve) => {
+  const look = () => resolve(location.protocol !== 'chrome-error:' ? '' : document.querySelector('#main-frame-error') ? 'extension' : document.body?.firstChild ? '' : 'question');
+  if (document.readyState === 'complete') look(); else addEventListener('load', look);
+})`;
+
+/**
+ * For an error that comes from the browser itself, not from the site or the network: whose doing it is,
+ * and what there is to do. '' for any other. Chrome has the same one for a page that an extension
+ * blocks, for its question whether to open a site without https, and for warnings of its own. It never
+ * says to click such a thing away: the same question comes for an address that doesn't exist, and what the
+ * user allows there holds for more than this one page.
+ * loaderId: that of the page that failed, if it is known: the same address can have failed again since.
+ */
+export async function whoseDoing(s, error, url, loaderId = null) {
+  const look = `ask the user to look at tab ${s.tabId}`;
+  if (isCertError(error)) return `Chrome doesn't trust the site's certificate, and shows the user a warning that cctether can't see or use. Check the address, use another source, or ${look}.`;
+  if (error !== 'net::ERR_BLOCKED_BY_CLIENT') return '';
+  // The page that is there by now can be about something else.
+  const page = s.errorPage;
+  const about = (u) => (URL.canParse(u) ? new URL(u).href.split('#')[0] : u);
+  let who = page && about(page.url) === about(url) && (loaderId ?? page.loaderId) === page.loaderId && await s.send('Runtime.evaluate', { expression: WHO, awaitPromise: true, returnByValue: true }, { timeoutMs: 2000 })
+    .then((r) => r.result?.value, (e) => e.denied);
+  if (s.errorPage !== page || (who === 'question' && !url.startsWith('http:'))) who = '';
+  switch (who) {
+    case 'question': return `Chrome could not open ${new URL(url).host} over https, and may be asking the user whether to go on without. cctether can't see or answer that. Check the address, use another source, or ${look}.`;
+    case 'extension': return "By Chrome's account, an extension in the user's browser blocked it (an ad blocker, for one). Check the address, use another source, or ask the user.";
+    case 'warning': return `Chrome itself holds it back, and tells the user why on a page that cctether can't see or use, most likely a security warning. Use another source, or ${look}.`;
+    default: return `Chrome itself or an extension in the user's browser blocked it. Check the address, use another source, or ${look}.`;
+  }
+}
+
+/** What there is to say about how the page of a new tab loaded, with a space after it, or ''. st: null without the debugger. why: see whoseDoing. */
+function loadNote(st, loaded, waited, url, dialog, why) {
   if (dialog) return `While it was loading, ${describeDialog(dialog)} opened. ${dialogHint(dialog)} `;
-  if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${localNote(url)} `;
+  if (st?.error) return `But the page could not be loaded: ${st.error}${st.status ? ` (HTTP ${st.status})` : ''}.${why && ` ${why}`}${localNote(url)} `;
   if (st && crashedNow(st)) return 'But the page crashed while it was loading. Load it again with navigate (action: "reload"). ';
   if (st?.stopped) return 'But no page came: the server may have sent a download or an empty response. ';
   if (loaded && st && !st.committed && url === 'about:blank') return `But no page came: ${OTHER_PROGRAM} `;
@@ -463,26 +498,19 @@ export function mutedBy(info, selfId = chrome.runtime.id) {
  * change with nothing awaited in between. Throws not_shared or no_tab if the tab left the group
  * (since the call began: ctx.since) or was closed, paused if the user paused cctether since then,
  * timeout after its deadline, and why the call's debugger session (ctx.s) is over, if it is.
- *
- * Read are the tab, its group, then the tab again (it may have left the group while the group was
- * read). If a tab or group event came in meanwhile (a rename keeps the group id), all of it again.
- * Chrome can't check and change in one step: what remains is the time of one call.
+ * (How the tab is looked at: sharedNow.)
  */
 export async function stillAllowed({ paused = () => false, deadline = Infinity, s = null, since = Infinity }, tabId) {
-  const get = () => chrome.tabs.get(tabId).catch(() => { throw new ToolError('no_tab', `Tab ${tabId} was closed.`); });
-  for (let i = 0; i < 5; i++) {
-    const n = scopeEventCount();
-    const t = await get();
-    const shared = await isShared(t);
-    const again = await get();
+  const { tab, shared } = await sharedNow(tabId, () => {
     if (paused()) throw pausedError();
     if (s?.closed) throw detachedError(tabId, s.endReason);
-    if (!shared || again.groupId !== t.groupId) throw new ToolError('not_shared', `Tab ${tabId} left the cctether group, so cctether did not change it.`);
-    if (cameBackSince(tabId, since)) throw new ToolError('not_shared', `The user took tab ${tabId} out of the cctether group while this call was running, so cctether did not change it. It is shared again now.`);
-    if (Date.now() > deadline) throw tooLateError();
-    if (scopeEventCount() === n) return again;
-  }
-  throw new ToolError('busy', `Tab groups kept changing while cctether checked tab ${tabId}, so it did not change it. Try again in a moment.`);
+  });
+  if (!tab) throw new ToolError('no_tab', `Tab ${tabId} was closed.`);
+  if (shared === false) throw new ToolError('not_shared', `Tab ${tabId} left the cctether group, so cctether did not change it.`);
+  if (cameBackSince(tabId, since)) throw new ToolError('not_shared', `The user took tab ${tabId} out of the cctether group while this call was running, so cctether did not change it. It is shared again now.`);
+  if (Date.now() > deadline) throw tooLateError();
+  if (shared === null) throw new ToolError('busy', `Tab groups kept changing while cctether checked tab ${tabId}, so it did not change it. Try again in a moment.`);
+  return tab;
 }
 
 /** open_tab stopped before loading the page: the tab stays as it is (unless it was closed). */

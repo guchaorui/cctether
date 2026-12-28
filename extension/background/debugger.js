@@ -13,7 +13,7 @@
 import { ToolError, pausedError, tooLateError } from './tools/errors.js';
 import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
-import { isShared, restrictedMessage, onTabReturned, returnsSoFar, cameBackSince } from './tabs.js';
+import { isShared, sharedNow, restrictedMessage, onTabReturned, returnsSoFar, cameBackSince } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
 import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
@@ -65,6 +65,22 @@ const sessions = new Map();
 const attaching = new Map();
 /** Tabs that are being detached from (that can take a moment, see detach): attaching waits for it. */
 const releasing = new Map();
+/**
+ * Tabs that Chrome is still attached to although it was told to let go of them (release): on a warning
+ * of its own, as about a site's certificate, it refuses even that, until the next page is there.
+ * Each with the timer of the next try, or null if only something that happens in the tab leads to one.
+ */
+const kept = new Map();
+const notKept = (tabId) => { clearTimeout(kept.get(tabId)); kept.delete(tabId); };
+/** Those of them, or of `releasing`, in which something has happened since Chrome was last told. */
+const stirred = new Set();
+/** How long after Chrome has refused it is told once more, if nothing happens in the tab. */
+const KEPT_AGAIN_MS = 1000;
+/**
+ * How long nobody attaches to a tab that a warning of Chrome's is about to come to (leaveWarning). It can
+ * take 3 s: Chrome first finds out whether it is a public network that wants a sign-in.
+ */
+const WARNING_MS = 5000;
 /** Tabs let go of in the middle of a picture and not put right since: Chrome may have left them at a wrong size. */
 const unsettled = new Set();
 /** Counts the times every tab was let go of (detachAll): an attach that began before ends too. */
@@ -256,8 +272,17 @@ class TabSession {
     this.mainFrameId = null;
     /** As long as that is not known (a page that is busy while cctether attaches can't say): most likely it is this one (attach). */
     this.likelyFrame = null;
-    /** The loader of the navigation of the main frame that Chrome began with last. */
+    /** The loader of the navigation of the main frame that Chrome began with last, and where it goes. */
     this.begun = null;
+    this.goesTo = '';
+    /** What each frame has begun with while it was not known yet which one is the main one: frame -> { loaderId, url }. */
+    this.early = new Map();
+    /** What ended this session, if that was a warning of Chrome's about a page: { url, error } (leaveWarning). */
+    this.warned = null;
+    /** Whether, by the site's own account, the page there is Cloudflare's check of the browser and not the one asked for. */
+    this.checked = false;
+    /** If the page there is Chrome's own about one that failed: { url, loaderId } of that one, else null. */
+    this.errorPage = null;
     /** Main-frame navigations that committed since cctether attached, and when the last one did. */
     this.docGen = 0;
     this.docSince = 0;
@@ -385,6 +410,10 @@ class TabSession {
     }, (e) => {
       const msg = chromeErrorText(e);
       if (this.closed || /not attached|Detached while handling/i.test(msg)) throw detachedError(this.tabId, this.endReason);
+      const denied = deniedError(this.tabId, msg);
+      // This session is of no use any more. (Once the call has heard why.)
+      if (denied?.denied === 'warning') setTimeout(() => { if (!this.closed) detach(this.tabId, 'chrome', { endDrag: false }); });
+      if (denied) throw denied;
       throw new CdpError(method, msg);
     });
     if (method === 'Input.dispatchMouseEvent') this.mouseRest = p.then(() => {}, () => {});
@@ -617,6 +646,11 @@ class TabSession {
     });
   }
 
+  /** The error because of which Chrome shows its warning instead of the page at this address, if that ended this session; else null. */
+  warnedOf(url) {
+    return this.warned && this.warned.url.split('#')[0] === url.split('#')[0] ? this.warned.error : null;
+  }
+
   /**
    * Whether the user has paused cctether since this session began. Unlike endReason also when it
    * had ended before that: a call can still be waiting for a tab that Chrome let go of.
@@ -751,7 +785,7 @@ class TabSession {
           return;
         }
         if (there) {
-          came({ url: tab.url, status: null, mime: '', error: null, bfcache: false, loaded, interactive: loaded });
+          came({ url: tab.url, status: null, mime: '', error: null, loaderId: null, bfcache: false, loaded, interactive: loaded });
           byTab = coming;
         } else if (ended || (this.closed && st.pending)) {
           nothingCame();
@@ -843,7 +877,7 @@ class TabSession {
           byTab = null;
           came({
             url: failed || p.frame.url, status: a?.status ?? null, mime: p.frame.mimeType ?? '',
-            error: failed ? a?.error || 'net::ERR_FAILED' : null, bfcache, loaded: bfcache, interactive: bfcache,
+            error: failed ? a?.error || 'net::ERR_FAILED' : null, loaderId: p.frame.loaderId, bfcache, loaded: bfcache, interactive: bfcache,
           });
           break;
         }
@@ -932,7 +966,7 @@ class TabSession {
     const { docGen } = this;
     const { frameTree: { frame } } = await this.send('Page.getFrameTree', {}, { timeoutMs: ENABLE_TIMEOUT_MS });
     if (this.closed || this.docGen !== docGen || frame.id === this.mainFrameId) return;
-    if (!this.mainFrameId) { this.mainFrameId = frame.id; return; }
+    if (!this.mainFrameId) { this.mainFrameId = frame.id; this.errorPage = errorPageOf(frame); return; }
     this.handleEvent('Page.frameNavigated', { frame, type: 'Navigation' });
     this.passedOn = frame.loaderId;
     // It may have loaded long ago, and then doesn't say so again.
@@ -1019,6 +1053,26 @@ class TabSession {
     }
   }
 
+  /**
+   * A page or a frame has failed because of a certificate: a warning comes if it is the main one. While Chrome
+   * waits for a site to answer, the page that is there can't say which one that is (refreshFrame).
+   */
+  async certFailed({ requestId, errorText }) {
+    const before = comingsOf(this.tabId);
+    if (requestId !== this.begun) {
+      const [frame, nav] = [...this.early].find(([, e]) => e.loaderId === requestId) ?? [];
+      if (!nav) return;
+      const { docGen } = this;
+      const first = this.mainFrameId ? null : await firstFrame(this.tabId);
+      if (this.closed || frame !== (this.mainFrameId ?? first)) return;
+      // The tab may have gone on meanwhile. (The warning itself can be there by now, too: it belongs to this one.)
+      if (this.early.get(frame) !== nav || (this.begun && this.begun !== requestId)) return;
+      if (this.docGen !== docGen && this.errorPage?.loaderId !== requestId) return;
+      this.goesTo = nav.url;
+    }
+    leaveWarning(this, errorText, before);
+  }
+
   /** Forget the isolated world (e.g. after a navigation was detected). */
   resetWorld() {
     this.worldCtx = null;
@@ -1083,7 +1137,9 @@ class TabSession {
         if (this.dragLeft) this.freeMouse().catch(() => {}); // it had stopped the drag
         break;
       case 'Page.frameStartedNavigating':
-        if (this.isMain(p.frameId) && !/sameDocument/i.test(p.navigationType)) this.begun = p.loaderId;
+        if (/sameDocument/i.test(p.navigationType)) break;
+        if (!this.mainFrameId) this.early.set(p.frameId, { loaderId: p.loaderId, url: p.url });
+        if (this.isMain(p.frameId)) this.begun = p.loaderId;
         break;
       case 'Inspector.targetCrashed':
         this.crashed = true;
@@ -1096,13 +1152,21 @@ class TabSession {
           this.dragAt = null; // that page has gone, and Chrome has ended the drag with it
           this.cleared = false;
           this.mainFrameId = p.frame.id;
+          this.checked = this.byRequestId.get(p.frame.loaderId)?.checked ?? false;
+          this.errorPage = errorPageOf(p.frame);
           this.docGen++;
           this.docSince = Date.now();
           this.addConsole({ t: Date.now(), level: 'info', source: 'cctether', text: `--- navigated to ${p.frame.url} ---`, where: '' });
         }
         break;
       case 'Network.requestWillBeSent':
-        if (p.type === 'Document' && this.isMain(p.frameId) && p.requestId === p.loaderId) this.begun = p.loaderId; // (Chrome before 132)
+        if (p.type === 'Document' && p.requestId === p.loaderId) {
+          if (!this.mainFrameId) this.early.set(p.frameId, { loaderId: p.loaderId, url: p.request.url });
+          if (this.isMain(p.frameId)) {
+            this.begun = p.loaderId; // (Chrome before 132)
+            this.goesTo = p.request.url;
+          }
+        }
         this.netRequest(p);
         break;
       case 'Network.responseReceived': this.netResponse(p); break;
@@ -1176,6 +1240,7 @@ class TabSession {
     for (const fn of [...this.listeners]) {
       try { fn(method, p); } catch (e) { console.error('cctether: event listener failed', e); }
     }
+    if (method === 'Network.loadingFailed' && isCertError(p.errorText)) this.certFailed(p);
   }
 
   /**
@@ -1335,6 +1400,8 @@ function applyResponse(e, r) {
     || Object.entries(r.headers ?? {}).some(([k, v]) => k.toLowerCase() === 'content-length' && String(v).trim() === '0');
   e.statusText = r.statusText ?? '';
   e.mimeType = r.mimeType ?? '';
+  // https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/
+  e.checked = Object.entries(r.headers ?? {}).some(([k, v]) => k.toLowerCase() === 'cf-mitigated' && v === 'challenge');
   // The headers actually received (applyResponseInfo) are better; keep them if they came first.
   if (!e.wireResponse) e.responseHeaders = redactHeaders(r.headers);
   e.fromCache ||= !!(r.fromDiskCache || r.fromPrefetchCache || r.fromServiceWorker);
@@ -1360,12 +1427,34 @@ function applyResponseInfo(e, info) {
 
 // ---- attach / detach -------------------------------------------------------------------------
 
+/** What a frame says of a page that failed, if it shows Chrome's own page about that (TabSession.errorPage). */
+const errorPageOf = (frame) => (frame.unreachableUrl ? { url: frame.unreachableUrl, loaderId: frame.loaderId } : null);
+
+/** Errors after which Chrome shows its warning about a site's certificate. */
+export const isCertError = (error) => /^net::ERR_CERT(IFICATE)?_/.test(error ?? '');
+
+/**
+ * Chrome says no to an extension because of what the tab shows right now, although its address is an
+ * ordinary one. denied: 'warning' (a page of Chrome's own), or 'frame' (another extension's, in the page).
+ */
+function deniedError(tabId, msg) {
+  const warning = /^Cannot attach to this target/i.test(msg);
+  if (!warning && !/chrome-extension:\/\/ URL of different extension/i.test(msg)) return null;
+  const e = new ToolError('restricted_url', warning
+    ? `Chrome shows a page of its own in tab ${tabId}, most likely a warning (about the site's certificate, for one), and no extension can see or use that. Ask the user to look at the tab, or open another address in it (navigate with \`url\`).`
+    : `Another extension of the user's has put a frame of its own into the page in tab ${tabId}, and while it is there, Chrome lets no other extension control that page. Use another page (navigate with \`url\`, or open_tab), or ask the user.`);
+  e.denied = warning ? 'warning' : 'frame';
+  return e;
+}
+
 async function attachErrorFor(tabId, msg) {
+  const denied = deniedError(tabId, msg);
+  if (denied) return denied;
   if (/No tab with/i.test(msg)) return new ToolError('no_tab', `Tab ${tabId} no longer exists. Call list_tabs.`);
   if (/already attached/i.test(msg)) {
     return new ToolError('debugger_busy', `Another debugger is attached to tab ${tabId} (DevTools or another extension), so cctether can't control it. Ask the user to close DevTools on that tab or turn off the other debugging extension, then try again.`);
   }
-  if (/Cannot access|Cannot attach|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
+  if (/Cannot access|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
     let url = '';
     try { const t = await chrome.tabs.get(tabId); url = t.pendingUrl || t.url; } catch { /* gone */ }
     return new ToolError('restricted_url', `${restrictedMessage(url)} Navigate tab ${tabId} to a web page first, or use open_tab.`);
@@ -1373,12 +1462,29 @@ async function attachErrorFor(tabId, msg) {
   return new ToolError('internal', `Could not attach the debugger to tab ${tabId}: ${msg}`);
 }
 
+/** The id of the frame that a tab began with. Chrome itself knows it, also while the page doesn't answer. */
+const firstFrame = async (tabId) => (await chrome.debugger.getTargets().catch(() => [])).find((t) => t.tabId === tabId && t.type === 'page')?.id ?? null;
+
 async function attach(tabId) {
   const target = { tabId };
   const began = epoch;
   const since = returnsSoFar();
+  // Every tab was let go of meanwhile (a pause), or the user took this one away for a moment.
+  const taken = () => epoch !== began || cameBackSince(tabId, since);
+  const takenError = () => detachedError(tabId, epoch !== began ? undefined : 'left_group');
+  const notShared = () => new ToolError('not_shared', `Tab ${tabId} is no longer shared with cctether: it left the "cctether" tab group. Ask the user to share it again, or use open_tab.`);
+  /** Once this has waited, what the caller knew of the tab is old. (If it is closed, Chrome says so.) */
+  const look = async () => {
+    const { tab, shared } = await sharedNow(tabId, () => { if (taken()) throw takenError(); });
+    if (taken()) throw takenError();
+    if (tab && shared === false) throw notShared();
+    if (shared === null) throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tabId} is still shared. Try again in a moment.`);
+  };
+  const wait = releasing.has(tabId) || kept.has(tabId);
   await releasing.get(tabId);
-  if (epoch !== began) throw detachedError(tabId);
+  // Of the session before, on a page where Chrome didn't let go of it.
+  if (kept.has(tabId)) await release(tabId);
+  if (wait) await look();
   try {
     await chrome.debugger.attach(target, PROTOCOL);
   } catch (e) {
@@ -1387,20 +1493,22 @@ async function attach(tabId) {
       // Possibly our own attachment, left over from an earlier service-worker instance.
       try {
         await chrome.debugger.detach(target);
-        if (epoch === began) await chrome.debugger.attach(target, PROTOCOL);
+        await look();
+        await chrome.debugger.attach(target, PROTOCOL);
         msg = null;
       } catch (e2) {
+        if (e2 instanceof ToolError || e2.detached) throw e2;
         msg = /not attached/i.test(chromeErrorText(e2)) ? msg : chromeErrorText(e2);
       }
     }
     if (msg) throw await attachErrorFor(tabId, msg);
   }
-  // Every tab was let go of meanwhile (a pause), or the user took this one away for a moment: let
-  // go of it too, before anything is sent to it.
-  if (epoch !== began || cameBackSince(tabId, since)) {
-    await chrome.debugger.detach(target).catch(() => {});
-    throw detachedError(tabId, epoch !== began ? undefined : 'left_group');
+  // Let go of it too, before anything is sent to it.
+  if (taken()) {
+    await release(tabId);
+    throw takenError();
   }
+  notKept(tabId);
   const s = new TabSession(tabId, since);
   sessions.set(tabId, s);
   notifyCount();
@@ -1411,7 +1519,7 @@ async function attach(tabId) {
   if (!(await isShared(now))) {
     await detach(tabId, now ? 'left_group' : 'tab_closed');
     if (s.endReason !== 'left_group') throw detachedError(tabId, s.endReason);
-    throw new ToolError('not_shared', `Tab ${tabId} is no longer shared with cctether: it left the "cctether" tab group. Ask the user to share it again, or use open_tab.`);
+    throw notShared();
   }
   // Console buffer starts empty; Runtime.enable replays messages logged before we attached.
   const steps = [
@@ -1432,10 +1540,9 @@ async function attach(tabId) {
   if (!s.mainFrameId && !s.closed) {
     // The debugger's target has the id of the frame that the tab began with. (Only a page that Chrome had
     // prepared in advance brings a frame of its own, and then no frame has that id any more.)
-    const targets = await chrome.debugger.getTargets().catch(() => []);
-    s.likelyFrame = targets.find((t) => t.tabId === tabId && t.type === 'page')?.id ?? null;
+    s.likelyFrame = await firstFrame(tabId);
   }
-  if (s.closed) throw detachedError(tabId, s.endReason);
+  if (s.closed) throw Object.assign(detachedError(tabId, s.endReason), s.warned && { was: s }); // (who asked can still say what it was)
   s.ready = true;
   s.touch();
   return s;
@@ -1469,7 +1576,10 @@ export async function session(tabId, { paused = () => false, since = Infinity, i
     // Begun before the tab was let go of, so it will fail: attach anew once it has.
     await running.p.catch(() => {});
   }
-  const mine = { epoch, since: returnsSoFar(), p: attach(tabId).finally(() => attaching.delete(tabId)) };
+  const mine = { epoch, since: returnsSoFar(), p: attach(tabId).finally(() => {
+    attaching.delete(tabId);
+    if (stirred.delete(tabId) && kept.has(tabId)) releaseAgain(tabId); // (it came to nothing)
+  }) };
   attaching.set(tabId, mine);
   return mine.p;
 }
@@ -1530,7 +1640,61 @@ async function endCutDrag(tabId) {
   } catch { return; } // gone, or somebody else's now
   const sent = chrome.debugger.sendCommand(target, ...dragCancel(cut)).then(() => true, () => false);
   if (await Promise.race([sent, sleep(DRAG_REST_MS)]) && cutDrags.get(tabId) === cut) cutDrags.delete(tabId);
-  await chrome.debugger.detach(target).catch(() => {});
+  await release(tabId);
+}
+
+/**
+ * Tell Chrome to let go of a tab. If it won't yet, that is noted (kept), and it is told once more in a
+ * moment, unless this was that time (last). Resolves to whether it has let go.
+ */
+async function release(tabId, last = false) {
+  let msg = null;
+  try { await chrome.debugger.detach({ tabId }); } catch (e) { msg = chromeErrorText(e); }
+  const refused = msg !== null && !/not attached|No tab with/i.test(msg);
+  notKept(tabId);
+  if (refused) kept.set(tabId, last ? null : setTimeout(releaseAgain, KEPT_AGAIN_MS, tabId, true));
+  return !refused;
+}
+
+/**
+ * Something has happened in a tab that may still be attached although no session is for it (or, last:
+ * nothing has, for a while): tell Chrome again. What has happened is not looked at. While somebody is
+ * telling it, or attaches (attach tells it, too), it is only noted, for when that is over.
+ */
+function releaseAgain(tabId, last = false) {
+  if (sessions.has(tabId)) return;
+  if (attaching.has(tabId) || releasing.has(tabId)) { stirred.add(tabId); return; }
+  holdOff(tabId, (async () => {
+    stirred.delete(tabId);
+    let free = await release(tabId, last);
+    while (!free && stirred.delete(tabId)) free = await release(tabId);
+  })());
+}
+
+/** Nobody attaches to the tab before `gone` is over. */
+async function holdOff(tabId, gone) {
+  releasing.set(tabId, gone);
+  await gone;
+  if (releasing.get(tabId) !== gone) return;
+  releasing.delete(tabId);
+  if (stirred.delete(tabId) && kept.has(tabId)) releaseAgain(tabId);
+}
+
+/**
+ * The page the tab goes to has failed because of its certificate, and in a moment Chrome shows a warning
+ * of its own instead. There a session is of no use, and Chrome wouldn't even let go of the tab: not when the
+ * user pauses either, or takes the tab back, and goes on to a page that is none of cctether's business. So
+ * this ends the session now, while that still works. before: comingsOf when it failed.
+ */
+function leaveWarning(s, error, before) {
+  const { tabId } = s;
+  s.warned = { url: s.goesTo, error };
+  if (!dropSession(tabId, 'chrome')) return;
+  holdOff(tabId, (async () => {
+    await release(tabId);
+    // Who attached now would be there when the warning comes.
+    for (const end = Date.now() + WARNING_MS; comingsOf(tabId) === before && Date.now() < end;) await sleep(20);
+  })());
 }
 
 /**
@@ -1544,12 +1708,9 @@ export async function detach(tabId, reason, { endDrag = true } = {}) {
   const gone = (async () => {
     if (s.dragAt && endDrag && !s.dialog) await Promise.race([s.mouseRest, sleep(DRAG_REST_MS)]); // what is on its way may begin the HTML drag
     if (s.picture) await Promise.race([s.picture, sleep(PICTURE_REST_MS)]);
-    try { await chrome.debugger.detach({ tabId }); } catch { /* already gone */ }
-    if (s.dragAt && endDrag) await endCutDrag(tabId);
+    if (await release(tabId) && s.dragAt && endDrag) await endCutDrag(tabId);
   })();
-  releasing.set(tabId, gone);
-  await gone;
-  if (releasing.get(tabId) === gone) releasing.delete(tabId);
+  await holdOff(tabId, gone);
 }
 
 /**
@@ -1572,7 +1733,7 @@ export async function releaseLeftovers() {
   const targets = await chrome.debugger.getTargets();
   await Promise.allSettled(targets
     .filter((t) => t.attached && t.tabId !== undefined && !sessions.has(t.tabId) && !attaching.has(t.tabId) && !releasing.has(t.tabId))
-    .map((t) => chrome.debugger.detach({ tabId: t.tabId })));
+    .map((t) => { releaseAgain(t.tabId); return releasing.get(t.tabId); }));
 }
 
 /** What the calls of a lane do (inTurn). */
@@ -1717,10 +1878,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.sessionId || source.tabId === undefined) return; // child targets are not used
   const s = sessions.get(source.tabId);
   if (s && !s.closed) s.handleEvent(method, params ?? {});
+  else releaseAgain(source.tabId);
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
+  notKept(source.tabId);
   // (A closed tab: onRemoved came first. "Cancel" in Chrome's bar pauses cctether, below.)
   dropSession(source.tabId, reason === 'canceled_by_user' ? 'paused' : 'chrome');
   if (reason === 'canceled_by_user' && Date.now() - lastCancelNotice > 1000) {
@@ -1734,6 +1897,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   dropSession(tabId, 'tab_closed');
   cutDrags.delete(tabId);
   unsettled.delete(tabId);
+  notKept(tabId);
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.
   emulationsReady().then(() => {
@@ -1773,6 +1937,7 @@ export const cameToPageAt = (tabId) => comings.get(tabId)?.at ?? 0;
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') comings.set(tabId, { n: comingsOf(tabId) + 1, at: Date.now() });
   if ('groupId' in info && sessions.has(tabId)) recheckScope([tabId]);
+  if (kept.has(tabId) || releasing.has(tabId) || attaching.has(tabId)) releaseAgain(tabId);
 });
 // Taken out and put back, perhaps before the check could see it: the session is over all the same,
 // with whatever is under way in it or still waits to be sent. The next call starts a new one.

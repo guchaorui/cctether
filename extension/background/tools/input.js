@@ -2,10 +2,10 @@
 // Input goes through CDP Input.* so the page sees real (trusted) events.
 
 import { ToolError, tooLateError } from './errors.js';
-import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
+import { q, untrusted, sleep, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
 import { isShared } from '../tabs.js';
 import { dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, crashedError, dragOver } from '../debugger.js';
-import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac, chromiumMajor } from './browser.js';
+import { tabSummary, arrivedSummary, waitTabComplete, lostTab, isMac, chromiumMajor, whoseDoing } from './browser.js';
 import { bringIn, pageZoom, shotPoint, whilePainting } from './page.js';
 
 const text = (t) => ({ type: 'text', text: t });
@@ -161,8 +161,10 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (hops === HOPS_MAX) { loading = true; break; }
   }
   if (st.committed) s.resetWorld();
+  const why = st.error && t.shared && !quiet ? await whoseDoing(s, st.error, t.url, st.loaderId) : '';
   let opened = [];
   let { shared } = t;
+  if (why) shared = await chrome.tabs.get(tabId).then(isShared, () => false); // (that took a moment)
   if (newTabs) {
     opened = await openedTabs(w, newTabs);
     newTabs.stop();
@@ -190,11 +192,12 @@ export async function settle(s, w, tabId, beforeUrl, { startMs = 400, loadMs = 1
     if (loading) {
       notes.push(`The page is navigating to ${where} (still loading${s.dialog ? '' : ` after ${Math.round((Date.now() - from) / 1000)} s`}).`);
     } else if (st.error) {
-      notes.push(`The page went to ${where}, but that could not be loaded: ${st.error}${status}.${quiet ? '' : localNote(t.url)}`);
+      notes.push(`The page went to ${where}, but that could not be loaded: ${st.error}${status}.${why && ` ${why}`}${quiet ? '' : localNote(t.url)}`);
     } else {
       notes.push(`${how} ${where}${status}${quiet ? '' : `: ${q(t.title || '(no title)', 100)}`}.`);
     }
     if (st.mime === 'application/pdf') notes.push(PDF_NOTE);
+    if (s.checked && st.committed && !loading) notes.push(checkNote(tabId));
     // Pages with a router change the address first, and then what they show.
     if (!another && st.sameDoc && !loading && t.title && t.title === beforeTitle && !onlyHash(beforeUrl, t.url)) {
       notes.push(`Its title is still the one from before, so the ${MAY_CHANGE}`);

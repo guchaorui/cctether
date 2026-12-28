@@ -24,7 +24,7 @@ Only the latest release gets security fixes.
 
 **A leaked connection code.** `cctether rotate` makes a new key; the old code stops working at once and the connected browser is dropped. Pair again with the new code.
 
-You stay in control: the toolbar icon shows the connection state, the popup lists recent actions, **Pause** stops every tool the moment you click it, running ones too (only what Chrome was already told to do can't be taken back; and if that cut a drag short, Chrome is still told to cancel the drag, or your own mouse would stay dead in that page), and Chrome shows its "started debugging this browser" bar whenever cctether is attached to a tab (clicking **Cancel** on it pauses cctether).
+You stay in control: the toolbar icon shows the connection state, the popup lists recent actions, **Pause** stops every tool the moment you click it, running ones too (only what Chrome was already told to do can't be taken back; and if that cut a drag short, Chrome is still told to cancel the drag, or your own mouse would stay dead in that page; on some warning pages of its own, such as "Form is not secure", Chrome refuses to detach an extension until you go on to another page: cctether then throws away what it still hears, the address of that next page included, and lets go as soon as Chrome allows it), and Chrome shows its "started debugging this browser" bar whenever cctether is attached to a tab (clicking **Cancel** on it pauses cctether).
 
 ## What it doesn't protect against
 

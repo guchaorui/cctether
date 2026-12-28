@@ -135,7 +135,7 @@ main { padding: 0 12px 14px; display: flex; flex-direction: column; gap: 14px; }
   border-radius: 8px;
   font-size: 14px;
   font-weight: 700;
-  color: hsl(var(--h) 45% 32%);
+  color: hsl(var(--h) 45% 30%);
   background: hsl(var(--h) 50% 93%);
 }
 .avatar.is-generic { color: var(--text-3); background: var(--neutral-soft); }

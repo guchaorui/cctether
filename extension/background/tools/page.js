@@ -3,16 +3,16 @@
 // tab's debugger session (debugger.js).
 
 import { ToolError, tooLateError } from './errors.js';
-import { untrusted, q, page, placesOf, beforeLogin, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE } from './util.js';
+import { untrusted, q, page, placesOf, beforeLogin, hasLogin, cutCheckTokens, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
-  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, enterSession, arrived, crashedNow, underWay, cameToPageAt, crashedError, PICTURE_LOST_MS,
+  dialogError, describeDialog, dialogHint, CdpError, isContextGone, detachedError, session, existingSession, enterSession, arrived, crashedNow, underWay, comingsOf, cameToPageAt, crashedError, PICTURE_LOST_MS,
   emulationsReady, saveEmulations, clearLostEmulation,
 } from '../debugger.js';
 import { SERIALIZE_FN } from '../page-scripts.js';
-import { tabSummary, arrivedSummary, lastKnown, noPage, waitTabComplete, lostTab, stillAllowed } from './browser.js';
+import { tabSummary, arrivedSummary, lastKnown, noPage, waitTabComplete, lostTab, stillAllowed, whoseDoing } from './browser.js';
 
 const text = (t) => ({ type: 'text', text: t });
 
@@ -72,22 +72,16 @@ async function navigateWithoutDebugger(ctx, args, timeoutMs) {
   }
   await sleep(100);
   const ok = await tabLoaded(ctx, timeoutMs);
-  const loadedAt = Date.now();
-  // From the moment it loaded: the tab starting to load again means another page (or perhaps a
-  // hash change; then "navigated again" is said wrongly, which is the harmless direction).
-  let reloading = false;
-  const onUpdated = (id, info) => { if (id === tab.id && info.status === 'loading') reloading = true; };
-  if (args.wait_for) chrome.tabs.onUpdated.addListener(onUpdated);
-  try {
-    return await afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, () => reloading);
-  } finally {
-    chrome.tabs.onUpdated.removeListener(onUpdated);
-  }
+  return afterRestrictedLoad(ctx, args, timeoutMs, started, ok, Date.now());
 }
 
-/** After a load that ended without the debugger. st: what the debugger had seen of it before it was gone. */
-async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, reloading, seen = null) {
+/**
+ * After a load that ended without the debugger, at loadedAt. seen: what the debugger had seen of it before
+ * it was gone. If the page sent the browser on by itself: hops, how often, and was, the session that saw it.
+ */
+async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, { seen = null, hops = 0, was = ctx.s } = {}) {
   const { tab, paused, since } = ctx;
+  const coming = comingsOf(tab.id);
   const now = await chrome.tabs.get(tab.id).catch(() => null);
   const came = cameToPageAt(tab.id) >= started;
   const t = await tabSummary(tab.id, now);
@@ -100,28 +94,100 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   const to = t.url;
   t.url = now.url || t.url;
   // Chrome can let go of the tab before the debugger tells of a page: extensions can't control it, or
-  // none came, as for an address that another program opens.
-  const none = ok && seen && !seen.committed && !came;
+  // none came, as for an address that another program opens. Without the debugger only the tab tells.
+  const none = ok && !came && (seen ? !seen.committed : t.url === (tab.url || ''));
+  const sent = none && !seen && args.url != null && /^https?:/i.test(normalizeUrl(args.url)); // (a site was asked)
+  const error = was?.warnedOf(t.url);
+  if (error) throw await notLoaded(was, t.url, error);
   const known = seen?.committed ? lastKnown(ctx.s, seen, t.url, ok) : null;
   const st = !ok && underWay(now) ? { ...known, pending: true } : known;
-  let msg = none ? `No new page came${args.url != null ? `: ${OTHER_PROGRAM}` : '.'} The tab shows ${t.url}.` : loadedText(t, st, ok, timeoutMs, to);
+  let msg = none && !sent ? `No new page came${args.url != null ? `: ${OTHER_PROGRAM}` : '.'} The tab shows ${t.url}.` : loadedText(t, sent ? { stopped: true } : st, ok, timeoutMs, to);
+  let look = null;
+  if (ok && !seen && !none) {
+    look = await lookAfterLoad(ctx, t.url, coming, !!args.wait_for);
+    const { shared } = await tabSummary(tab.id); // (that took a moment)
+    if (paused() || cameBackSince(tab.id, since) || !shared) throw detachedError(tab.id, paused() ? 'paused' : 'left_group');
+    // A page can send the browser on by itself right after it has loaded: the next one is meant then.
+    if (look.moved && hops < HOPS_MAX) {
+      const over = await tabLoaded(ctx, Math.max(1, started + timeoutMs - Date.now()));
+      return afterRestrictedLoad(ctx, args, timeoutMs, started, over, Date.now(), { hops: hops + 1, was: look.was ?? was });
+    }
+    if (look.unsure) msg = `Tab ${tab.id} went to ${t.url}: ${q(t.title || '(no title)', 100)}. But cctether can't tell whether that is the page or an error of Chrome's: ${look.unsure}`;
+    if (look.note) msg += `. ${look.note}`;
+  }
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
+    if (look?.blocked) return { content: [text(`${msg} So it did not wait for ${what}.`)], tab: t };
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
       msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
     } else if (none || st?.mime === 'application/pdf') {
       msg += ` So it did not wait for ${what}.`;
+    } else if (Date.now() >= started + timeoutMs) {
+      msg += ` ${noTimeLeft(what)}`; // (so there is no need to attach)
     } else {
       const s = await enterSession(tab.id, ctx);
       try {
-        msg += ` ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, reloading, loadedAt)}`;
+        msg += ` ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, () => comingsOf(tab.id) !== coming, loadedAt)}`;
       } finally {
         s.leave();
       }
     }
   }
   return { content: [text(msg)], tab: t };
+}
+
+/** On a page of Chrome's own about a failed load: its code, such as "ERR_CONNECTION_REFUSED", '' if it gives none, or 'empty'. Else null. */
+const ERROR_PAGE = "location.protocol !== 'chrome-error:' ? null : document.querySelector('.error-code')?.textContent.trim() ?? (document.body?.firstChild ? '' : 'empty')";
+
+/**
+ * A page has loaded without the debugger, and the tab doesn't tell whether it is the page asked for or
+ * Chrome's own about what went wrong. So look at it: throws if it is Chrome's. Else { unsure, moved, note,
+ * blocked, was }: unsure: why cctether can't tell; moved: because another page is there by now, or about to
+ * be (was: the session that heard so); note: what else there is to say; blocked: don't wait for anything on it.
+ * coming: comingsOf when the tab was at url. waits: the caller goes on to wait for something there,
+ * so without a session this throws, and a dialog is left to that.
+ */
+async function lookAfterLoad(ctx, url, coming, waits) {
+  const { tab } = ctx;
+  if (url === 'about:blank' || await isRestrictedUrl(url)) return {};
+  const warning = (e) => new ToolError('not_found', `Could not load ${url}. ${e.message}`);
+  // (Whatever is found out then is not about this one.)
+  const MOVED = { unsure: 'the tab has gone on to another page since.', moved: true, blocked: true };
+  const moved = () => comingsOf(tab.id) !== coming;
+  let s;
+  try {
+    await stillAllowed(ctx, tab.id);
+    s = await enterSession(tab.id, ctx);
+  } catch (e) {
+    const why = { paused: 'paused', not_shared: 'left_group', no_tab: 'tab_closed' }[e.code];
+    if (why && !e.detached) throw detachedError(tab.id, why); // (so that the answer says that the page may have loaded)
+    if (moved() || e.was) return { ...MOVED, was: e.was };
+    if (e.denied === 'warning') throw warning(e);
+    if (e.denied) return { note: e.message, blocked: true }; // another extension's frame: in a page, not in an error
+    if (e.code === 'timeout') return { unsure: 'the time for this call ran out before it could look.', blocked: true };
+    if (e.detached || waits) throw e;
+    return { unsure: e.message };
+  }
+  try {
+    // A dialog is a page's: Chrome's own have none.
+    const met = () => (waits ? {} : { note: `While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}` });
+    if (s.dialog) return moved() ? MOVED : met();
+    const r = await s.raceDialog(s.send('Runtime.evaluate', { expression: ERROR_PAGE, returnByValue: true }, { timeoutMs: 2000 })).catch((e) => {
+      if (e.detached && !s.warned) throw e;
+      return { denied: e.denied === 'warning' && e };
+    });
+    if (moved() || s.warned) return { ...MOVED, was: s };
+    if (r.denied) throw warning(r.denied);
+    if (s.dialog) return met();
+    const code = r.value?.result?.value;
+    if (code === null) return {};
+    if (typeof code !== 'string') return { unsure: 'it did not answer.' };
+    // (Empty is what is behind its question about a site without https.)
+    throw await notLoaded(s, url, code === 'empty' && url.startsWith('http:') ? 'net::ERR_BLOCKED_BY_CLIENT' : /^ERR_/.test(code) ? `net::${code}` : 'Chrome shows an error page');
+  } finally {
+    s.leave();
+  }
 }
 
 /** How many further pages navigate follows that a page sends the browser on to by itself after it has loaded. */
@@ -156,7 +222,7 @@ export async function navigate(ctx, args) {
   const w = s.navWatch({ own: true, to: goal });
   // Chrome answers the command once the new document is there or has failed. All else is seen in
   // the events, so nothing waits for that answer.
-  let refused = null;
+  let refused = null; // { error, status, url, loaderId }, or { thrown }
   let answered = false;
   const command = async () => {
     const wait = { timeoutMs: left() + 1000 };
@@ -165,12 +231,13 @@ export async function navigate(ctx, args) {
     const { errorText, loaderId } = await s.send('Page.navigate', { url, transitionType: 'typed' }, wait);
     if (errorText === 'net::ERR_ABORTED') w.calledOff();
     else if (errorText) {
-      refused = notLoaded(url, errorText, w.statusOf(loaderId));
+      refused = { error: errorText, status: w.statusOf(loaderId), url, loaderId };
       // Chrome's own page about it comes a moment later. It belongs to this call, not to the next one.
       if (!w.st.error) await s.waitFor((m, p) => m === 'Page.frameNavigated' && p.frame.loaderId === loaderId, 1000);
+      if (s.errorPage?.loaderId === loaderId) refused.url = s.errorPage.url; // where it had been sent on to
     } else if (!loaderId) w.within(); // only the #hash changed
   };
-  command().catch((e) => { if (!e.detached && !e.noAnswer) refused = e; }).then(() => { answered = true; w.look(); });
+  command().catch((e) => { if (!e.detached && !e.noAnswer) refused = { thrown: e }; }).then(() => { answered = true; w.look(); });
   const failed = () => refused && answered;
   const over = (st) => failed() || arrived(st);
   try {
@@ -182,18 +249,22 @@ export async function navigate(ctx, args) {
     for (let hops = 0; ; hops++) {
       if (args.wait_for) wait = await metWhileLoading(s, w, args.wait_for, end, failed);
       else await w.until(over, left());
-      if (refused) throw refused;
+      if (refused?.thrown?.denied && url != null) { // there is a page that Chrome keeps to itself
+        w.stop();
+        return await navigateWithoutDebugger({ ...ctx, s: null }, args, Math.max(1, end - Date.now()));
+      }
+      if (refused) throw refused.thrown ?? await notLoaded(s, refused.url, refused.error, refused.status, refused.loaderId);
       if (s.closed) {
         if (s.endReason !== 'chrome') throw detachedError(tab.id, s.endReason);
         // Chrome let go of the tab: it does for a PDF, and for a page extensions can't control. The
         // tab still tells when it has loaded.
         w.st.loaded = await tabLoaded(ctx, left());
-        return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), () => false, w.st);
+        return await afterRestrictedLoad(ctx, args, timeoutMs, started, w.st.loaded, Date.now(), { seen: w.st });
       }
       ({ t, st, to } = await arrivedSummary(s, w, tab.id));
       if (!t.shared || s.taken) throw takenAway(s);
       if (wait?.met && (wait.doc !== st.commits || st.pending)) wait = { met: false, looked: false }; // in a page that is being left
-      if (wait?.met || s.dialog || crashedNow(st) || arrived(st) || !left()) break;
+      if (wait?.met || s.dialog || crashedNow(st) || arrived(st) || (st.error && !st.pending) || !left()) break;
       // Else it goes on: a page that has loaded sends the browser to the next one by itself (a
       // refresh of 0 s), and that one is meant. But not for ever.
       endless = hops >= HOPS_MAX;
@@ -209,8 +280,10 @@ export async function navigate(ctx, args) {
       return { content: [text(msg)], tab: t };
     }
     if (crashedNow(st)) throw crashedError(tab.id); // (not the page before: s.crashed)
-    if (st.error) throw notLoaded(t.url, st.error, st.status);
+    if (st.error) throw await notLoaded(s, t.url, st.error, st.status, st.loaderId);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
+    // (Said of the page that is there, not of the one before when no new one came.)
+    if (s.checked && st.committed && !st.pending) msg += `${msg.endsWith('.') ? '' : '.'} ${checkNote(tab.id)}`;
     if (!args.wait_for) {
       // (The title tells nothing here: when going back, Chrome puts in the one it knows from then.)
       if (st.sameDoc && !st.committed && arrived(st) && !onlyHash(tab.url, t.url)) msg += `. The ${MAY_CHANGE}`;
@@ -228,13 +301,15 @@ export async function navigate(ctx, args) {
 }
 
 /** The page could not be loaded: Chrome shows its own error page. */
-function notLoaded(url, errorText, status = null) {
-  return new ToolError('not_found', `Could not load ${url}: ${errorText}${status ? ` (HTTP ${status})` : ''}. Check the address, and whether the site is reachable from the user's browser.${localNote(url)}`);
+async function notLoaded(s, url, errorText, status = null, loaderId = null) {
+  const why = await whoseDoing(s, errorText, url, loaderId);
+  return new ToolError('not_found', `Could not load ${url}: ${errorText}${status ? ` (HTTP ${status})` : ''}. ${why || "Check the address, and whether the site is reachable from the user's browser."}${localNote(url)}`);
 }
 
 // ---- read_page ---------------------------------------------------------------------------------
 
 const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
+const NO_PAGE = "(Chrome shows an empty page of its own here. It may be asking the user something that cctether can't see, such as whether to open a site without https: ask them to look at this tab, or use another source.)";
 const NOT_READABLE_PDF = `(${PDF_NOTE})`;
 const BODY_HIDDEN = 'the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot';
 
@@ -251,15 +326,17 @@ export async function readPage({ s }, args) {
   let labels = [];
   let unread = '';
   let after = '';
+  const take = (t, r) => { ({ text: body, lists: [own, labels] } = cutCheckTokens(t, r.own ?? [], r.heads ?? [])); };
   if (mode === 'text') {
     const r = await s.lib('readText', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
     if (r.frames || r.blind || r.pdfs) header += `\n${frameNote(r)}`;
     unread = blindText(r) + cappedText(r);
-    own = r.own ?? [];
-    labels = r.heads ?? [];
-    body = r.text || (!r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
-    if (!r.text) own = [[0, body.length]];
+    take(r.text, r);
+    if (!body) {
+      body = !sel && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`;
+      own = [[0, body.length]];
+    }
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
@@ -269,30 +346,31 @@ export async function readPage({ s }, args) {
       + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`
       + `${r.pdfs ? ` ${thereArePdfs(r)}: take a screenshot.` : ''}`;
     unread = blindText(r) + cappedText(r) + (r.total > r.shown ? ` (The list has only the first ${r.shown} of ${r.total} elements.)` : '');
-    body = r.lines.join('\n') || `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
-    own = r.lines.length ? r.own ?? [] : [[0, body.length]];
-    labels = r.heads ?? [];
+    take(r.lines.join('\n'), r);
+    if (!body) {
+      body = `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
+      own = [[0, body.length]];
+    }
     after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates or reloads.';
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
-    own = r.own ?? [];
+    take(r.html, r);
     unread = blindText(r) + (r.capped ? ' (There are more than 20 frames; only the first 20 were looked at.)' : '')
       + `${r.frames ? ` (The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} in it are not part of its HTML: pass a selector for the iframe.)` : ''}`
       + `${r.shadows ? ` (Neither is the shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'}: mode "text" and "interactive" read it.)` : ''}`;
     const removed = [r.scripts && `${r.scripts} inline <script> bodies`, r.styles && `${r.styles} <style> bodies`, r.attrs && `${r.attrs} long attribute values`]
       .filter(Boolean);
     if (removed.length) unread += ` (Left out, so not searched: ${removed.join(', ')}. Use evaluate to look in them.)`;
-    header = `Title: ${r.title}\nURL: ${r.url}\nHTML of ${sel || 'body'} (${r.html.length} characters)${removed.length ? `; shortened: ${removed.join(', ')}` : ''}.`
+    header = `Title: ${r.title}\nURL: ${r.url}\nHTML of ${sel || 'body'} (${body.length} characters)${removed.length ? `; shortened: ${removed.join(', ')}` : ''}.`
       + `${r.frames ? ` The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`
       + `${r.shadows ? ` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
-    body = r.html;
   }
   // (Little enough to be a PDF: all of it is in Chrome's viewer. Asked only then, as it is one more round trip.)
   const pdf = body.length < 1000 && offset === 0 && await s.lib('isPdf');
   if (pdf) body = NOT_READABLE_PDF;
   const from = args.from_text == null || pdf ? null : startAt(args, mode, body, own, labels, unread);
   const p = page(body, from?.offset ?? offset, max);
-  const out = untrusted(`${header}\n\n${p.slice}`) + [from?.note, p.note, after].filter(Boolean).map((x) => `\n${x}`).join('');
+  const out = untrusted(`${header}\n\n${p.slice}`) + [from?.note, p.note, after, s.checked && checkNote(s.tabId)].filter(Boolean).map((x) => `\n${x}`).join('');
   return { content: [text(out)] };
 }
 
@@ -303,10 +381,10 @@ export async function readPage({ s }, args) {
  * unread: what to add about parts of the page that couldn't be searched.
  */
 function startAt({ from_text: wanted, selector }, mode, body, own, labels, unread) {
-  let { at, loose } = placesOf(body, wanted, [...own, ...labels], mode);
+  let { at, ends, loose } = placesOf(body, wanted, [...own, ...labels], mode);
   let lines = mode === 'interactive';
   if (!at.length && labels.length) {
-    ({ at, loose } = placesOf(body, wanted, own, mode));
+    ({ at, ends, loose } = placesOf(body, wanted, own, mode));
     lines = true;
   }
   const starts = lines ? [...new Set(at.map((i) => body.lastIndexOf('\n', i) + 1))] : at;
@@ -318,8 +396,9 @@ function startAt({ from_text: wanted, selector }, mode, body, own, labels, unrea
       + `Check the words with ${mode === 'text' ? 'a screenshot' : 'mode "text" or a screenshot'}, use wait_for if they appear later, or read without from_text.`);
   }
   const [first, ...more] = starts.slice(0, 6).map((i) => (lines ? i : beforeLogin(body, i)));
+  const found = hasLogin(body, at[0], ends[0]) ? 'that text' : q(wanted, 100); // (a login isn't repeated)
   const others = starts.length === 1 ? 'the only one' : `the first of ${starts.length}; the ${more.length < starts.length - 1 ? 'next ones start' : more.length === 1 ? 'other one starts' : 'others start'} at offset ${more.join(', ')}`;
-  return { offset: first, note: `Started at the ${lines ? 'line' : 'place'} with ${q(wanted, 100)}${loose ? ', found by ignoring capitals and spaces' : ''} (${others}). To go on, pass offset without from_text.` };
+  return { offset: first, note: `Started at the ${lines ? 'line' : 'place'} with ${found}${loose ? ', found by ignoring capitals and spaces' : ''} (${others}). To go on, pass offset without from_text.` };
 }
 
 const cappedText = (r) => (r.capped ? ' (Only the first 20 frames were searched.)' : '');
@@ -1698,7 +1777,7 @@ async function look(s, c, deadline) {
       timeoutMs: end - Date.now(), check: () => { if (Date.now() >= end) throw late(); },
     }), end - Date.now(), late);
   } catch (e) {
-    if (e instanceof ToolError && (e.crashed || ['bad_args', 'dialog_open', 'stale_ref'].includes(e.code))) throw e;
+    if (e instanceof ToolError && (e.crashed || e.denied || ['bad_args', 'dialog_open', 'stale_ref'].includes(e.code))) throw e;
     return null; // (also when the tab was just lost, which the session may only hear a moment later)
   }
 }
@@ -1717,7 +1796,7 @@ const STILL_MET_MS = 500;
  */
 async function metWhileLoading(s, w, c, deadline, refused) {
   const { st } = w;
-  const over = () => refused() || (!st.pending && (st.loaded || st.stopped || st.crashed || (st.sameDoc && !st.committed)));
+  const over = () => refused() || (!st.pending && (st.loaded || st.error || st.stopped || st.crashed || (st.sameDoc && !st.committed)));
   const left = () => deadline - Date.now();
   let doc = 0; // the document looked at, by its commit
   let since = 0;
@@ -1735,7 +1814,7 @@ async function metWhileLoading(s, w, c, deadline, refused) {
       }
       let r;
       try { r = await look(s, c, deadline); } catch (e) {
-        if (s.dialog || s.closed || st.crashed) continue;
+        if (s.dialog || s.closed || st.crashed || (e.denied && over())) continue;
         throw e;
       }
       if (doc !== st.commits || st.pending) { found = null; continue; } // it may have been another one
@@ -1767,13 +1846,13 @@ async function waitUntil(ctx, s, c, deadline) {
     } finally {
       s.leave();
     }
-    if (s.endReason !== 'chrome' || tries === 20 || Date.now() >= deadline) throw detachedError(s.tabId, s.endReason);
-    s = await attachAgain(ctx, s);
+    if (s.endReason !== 'chrome' || tries === 20 || Date.now() >= deadline) throw now.denied ?? detachedError(s.tabId, s.endReason);
+    s = await attachAgain(ctx, s, now);
   }
 }
 
-/** The tab's new session after Chrome let go of it, or the old one if it is not to be had yet. */
-async function attachAgain(ctx, s) {
+/** The tab's new session after Chrome let go of it, or the old one if it is not to be had yet (now.denied: why, if Chrome says). */
+async function attachAgain(ctx, s, now) {
   const { tabId } = s;
   await sleep(250); // the frame that made Chrome let go of it is still loading
   const t = await chrome.tabs.get(tabId).catch(() => null);
@@ -1783,6 +1862,7 @@ async function attachAgain(ctx, s) {
   } catch (e) {
     if (ctx.paused()) throw detachedError(tabId, 'paused');
     if (e.code !== 'restricted_url' && !e.detached) throw e;
+    now.denied = e.denied ? e : null;
     return s;
   }
 }
@@ -1850,11 +1930,12 @@ export async function waitFor(ctx, args) {
   if (w.pdf) throw new ToolError('not_found', `Did not wait: tab ${tab.id} shows a PDF, whose text cctether can't read. Take a screenshot to see it, and scroll to see more.`);
   if (w.met) return { content: [text(metText(c, w))] };
   const what = waitWhat(c);
+  const checked = existingSession(tab.id)?.checked ? ` ${checkNote(tab.id)}` : '';
   if (!w.looked) {
-    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}. It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or close the tab and open its address again (close_tab, open_tab).`);
+    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}.${checked || ' It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or close the tab and open its address again (close_tab, open_tab).'}`);
   }
-  throw new ToolError('timeout', c.gone
-    ? `Waited ${timeoutMs} ms, but ${what} is still there.`
+  throw new ToolError('timeout', c.gone ? `Waited ${timeoutMs} ms, but ${what} is still there.${checked}`
+    : checked ? `Waited ${timeoutMs} ms, but ${what} did not appear.${checked}`
     : `Waited ${timeoutMs} ms, but ${what} did not appear.${blindText(w)} Check the page with read_page or screenshot, or wait longer with timeout_ms.`);
 }
 
@@ -1863,6 +1944,8 @@ function notMetText(what, w) {
   return w.looked ? `So far, ${what} has not appeared: use wait_for to keep waiting, there is no need to load it again.`
     : `But ${NOT_LOOKED} for ${what}: use wait_for.`;
 }
+
+const noTimeLeft = (what) => `There was no time left to wait for ${what}: use wait_for.`;
 
 /**
  * navigate's wait_for: after the load, wait for the condition in the time left. Not reaching it is
@@ -1873,7 +1956,7 @@ function notMetText(what, w) {
 async function afterLoad(ctx, s, cond, deadline, moved = () => false, loadedAt = null) {
   const c = { text: cond.text, selector: cond.selector, bound: true, moved, loadedAt };
   const what = waitWhat(c);
-  if (Date.now() >= deadline) return `There was no time left to wait for ${what}: use wait_for.`;
+  if (Date.now() >= deadline) return noTimeLeft(what);
   let w;
   try {
     w = await waitUntil(ctx, s, c, deadline);

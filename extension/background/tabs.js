@@ -421,10 +421,33 @@ export function onSharedTabsChanged(cb) {
 
 // Counts events that can change which tabs are shared (not debounced). A check that reads a tab
 // and its group in several calls compares it before and after, and starts again if it moved: a
-// rename or a move during the reads can't be seen in the reads themselves (browser.js stillAllowed).
+// rename or a move during the reads can't be seen in the reads themselves (sharedNow).
 let scopeEvents = 0;
 export const scopeEventCount = () => scopeEvents;
 const scopeChanged = () => { scopeEvents++; changed(); };
+
+/**
+ * Is this tab shared right now? { tab, shared }: tab is null if it is closed; shared is null if tab
+ * groups change so often that it can't be told. Read are the tab, its group, then the tab again (it may
+ * have left the group while the group was read). If a tab or group event came in meanwhile (a rename
+ * keeps the group id), all of it again. stop() can throw, to end it.
+ * Chrome can't check and change in one step: what remains is the time of one call.
+ */
+export async function sharedNow(tabId, stop = () => {}) {
+  const get = () => chrome.tabs.get(tabId).catch(() => null);
+  let tab = null;
+  for (let i = 0; i < 5; i++) {
+    const n = scopeEvents;
+    const t = await get();
+    const shared = !!t && await isShared(t);
+    tab = t && await get();
+    if (!tab) return { tab: null, shared: false };
+    stop();
+    if (!shared || tab.groupId !== t.groupId) return { tab, shared: false };
+    if (scopeEvents === n) return { tab, shared: true };
+  }
+  return { tab, shared: null };
+}
 
 // A tab that was taken out of its group and put back at once looks the same as before when cctether
 // gets to look at it. What was running on it is over all the same: the user has taken it away.

@@ -66,6 +66,7 @@ Page content, screenshots and other results only pass through the service on the
 
 - Pause: the popup's Pause button stops every tool at once. Clicking Cancel on Chrome's "started debugging this browser" bar also pauses cctether.
 - Unshare: drag a tab out of the cctether tab group, or use the popup's Stop sharing button.
+- An exception for both: on some warning pages of its own, such as "Form is not secure", Chrome lets go of an extension only when you go on to another page. Until then cctether discards whatever Chrome still tells it.
 - Unpair: remove the connection in the extension's settings. The stored key is deleted.
 - Rotate: run `cctether rotate` on the service computer to make a new key. The old code stops working at once.
 - Uninstall: removing the extension deletes everything it stored.

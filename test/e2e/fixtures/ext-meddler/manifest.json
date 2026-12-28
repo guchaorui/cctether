@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "meddler (cctether tests)",
+  "description": "What other extensions do to pages: blocks blocked.example, and puts a frame of its own into the pages of framed.example.",
+  "version": "1.0",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "declarative_net_request": { "rule_resources": [{ "id": "block", "enabled": true, "path": "rules.json" }] },
+  "content_scripts": [{ "matches": ["https://framed.example/*"], "js": ["frame.js"], "run_at": "document_end" }],
+  "web_accessible_resources": [{ "resources": ["frame.html"], "matches": ["<all_urls>"] }]
+}

@@ -1,7 +1,7 @@
 // Launch Chrome for Testing with unpacked extensions and a CDP connection.
 
 import { spawn } from 'node:child_process';
-import { mkdtemp, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, writeFile } from 'node:fs/promises';
 import { existsSync, readlinkSync, rmSync } from 'node:fs';
 import { constants, tmpdir, homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -64,10 +64,15 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => proce
  * @param {boolean} [opts.headless=true]
  * @param {string[]} [opts.args]
  * @param {object} [opts.env]
+ * @param {object} [opts.prefs] settings of the profile, as in Chrome's Preferences file
  */
-export async function launchChrome({ extensions = [], headless = true, args = [], env = {} } = {}) {
+export async function launchChrome({ extensions = [], headless = true, args = [], env = {}, prefs = null } = {}) {
   const exe = await findChrome();
   const userDataDir = await mkdtemp(join(tmpdir(), 'cctether-chrome-'));
+  if (prefs) {
+    await mkdir(join(userDataDir, 'Default'));
+    await writeFile(join(userDataDir, 'Default', 'Preferences'), JSON.stringify(prefs));
+  }
   const flags = [
     `--user-data-dir=${userDataDir}`,
     '--remote-debugging-pipe',

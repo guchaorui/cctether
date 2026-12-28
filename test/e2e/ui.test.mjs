@@ -702,9 +702,16 @@ test('small grey text, command pills and the chosen language stand out, in light
       const r = ratio([...bg, getComputedStyle(el).color], bg);
       if (r < 4.5) faint.push(r.toFixed(2) + ' ' + (el.className || el.id || el.localName) + ' "' + el.textContent.trim().slice(0, 30) + '"');
     }
+    // The colour of a site's letter comes from its name: any of them.
+    const avatar = document.querySelector('.avatar:not(.is-generic)');
+    for (let hue = 0; avatar && hue < 360; hue++) {
+      avatar.style.setProperty('--h', String(hue));
+      const r = ratio([...behind(avatar), getComputedStyle(avatar).color], behind(avatar));
+      if (r < 4.5) faint.push(r.toFixed(2) + ' avatar with hue ' + hue);
+    }
     const pill = document.querySelector('.status-body code, .conn-body code');
     const chosen = document.querySelector('.segmented [aria-checked="true"]');
-    return { faint, pill: pill && ratio(behind(pill), behind(pill.parentElement)),
+    return { faint, avatar: !!avatar, pill: pill && ratio(behind(pill), behind(pill.parentElement)),
       raised: chosen && light(mix(behind(chosen))) - light(mix(behind(chosen.parentElement))) };
   })()`;
   for (const dark of [false, true]) {
@@ -718,6 +725,7 @@ test('small grey text, command pills and the chosen language stand out, in light
       const look = await page.evaluate(LOOK);
       const what = `${url === POPUP ? 'popup' : 'settings'}, ${state.status?.conn ?? 'connected'}, ${dark ? 'dark' : 'light'}`;
       assert.deepEqual(look.faint, [], what);
+      if (url === POPUP) assert.ok(look.avatar, `${what}: a site with a letter`);
       if (state.status === REJECTED) assert.ok(look.pill > 1.08, `${what}: a command on the red card, ${look.pill}`);
       if (url === OPTIONS) assert.ok(look.raised > 0, `${what}: the chosen language is darker than what is around it`);
     }

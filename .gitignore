@@ -13,6 +13,9 @@ dist/
 coverage/
 test-results/
 
+# What Chrome makes of an extension's rules when it is loaded from here
+_metadata/
+
 # What scripts/e2e.sh leaves behind
 test-logs/
 
