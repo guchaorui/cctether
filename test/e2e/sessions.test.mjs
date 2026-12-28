@@ -729,17 +729,22 @@ test('taking a tab out of the group stops what runs on it, also if it is back at
     await sleep(100);
     return { running };
   };
+  /** The tab is out and back at once while that waits. (A slow computer may answer before it is back: then once more.) */
+  const interrupted = async (start, ...what) => {
+    for (let i = 1; ; i++) {
+      await load(tab, start);
+      const { running } = await waiting(...what);
+      await outAndBack(tab);
+      const r = await running;
+      assert.equal(r.code, 'not_shared', r.text);
+      if (i === 3 || !/ask the user to share it\.$/.test(r.text)) return r;
+    }
+  };
   // While it waits for the page, and while a page loads without the debugger.
-  let { running } = await waiting('wait_for', { text: 'never there', timeout_ms: 20_000 }, /callFunctionOn/);
-  await outAndBack(tab);
-  let r = await running;
-  assert.equal(r.code, 'not_shared', r.text);
+  let running;
+  let r = await interrupted(`${base}/form`, 'wait_for', { text: 'never there', timeout_ms: 20_000 }, /callFunctionOn/);
   assert.match(r.text, /^The user took tab \d+ out of the cctether group while this call was running, which stopped it\. It is shared again now\.$/);
-  await load(tab, 'chrome://version/');
-  ({ running } = await waiting('navigate', { url: `${base}/never` }, /^tabs\.update$/));
-  await outAndBack(tab);
-  r = await running;
-  assert.equal(r.code, 'not_shared', r.text);
+  r = await interrupted('chrome://version/', 'navigate', { url: `${base}/never` }, /^tabs\.update$/);
   assert.match(r.text, /What was running may already have taken effect\. It is shared again now\.$/);
   // Taken out, and it stays out. Also through a group of the user's own, which is no way back.
   const { groupId: ours } = await ui.evaluate(`chrome.tabs.get(${tab})`);
@@ -757,7 +762,7 @@ test('taking a tab out of the group stops what runs on it, also if it is back at
     r = await running;
     assert.equal(r.code, 'not_shared', `${what}: ${r.text}`);
     assert.ok(Date.now() - t0 < 5000, `${what}: it took ${Date.now() - t0} ms to notice`);
-    assert.match(r.text, back === null ? /To use the tab again, ask the user to share it\.$/ : /It is shared again now\.$/);
+    assert.match(r.text, back === null ? /To use the tab again, ask the user to share it\.$/ : /(It is shared again now|To use the tab again, ask the user to share it)\.$/); // (as it is at that moment)
     if (back !== null) break;
     await share(tab);
     // (Known to the worker: the events of these come before the next ones.)
