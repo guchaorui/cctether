@@ -7,7 +7,7 @@
 > **下一步：「点这一行的 Edit」，先出方案**，还没开始写代码（主人 2026-12-28 定的顺序，排在 0.14.0 后面）。从第二节「`click` 没法说『这一行的 Edit』」那一条读起。顺序：出方案（可以先做实验）→ 找 GPT 挑刺 → 用大白话讲给主人，主人同意了再改 SPEC、写代码。
 > - 之后还有两件，也都要先出方案、由主人定：遮住页面上的机密；嵌在别的网站框里的代码编辑器（最难）。
 
-> **2026-12-28：0.14.0，`read_page` 能带上链接的网址**（代码做完、审过，正在发布）。改的主要是插件，服务端加了参数和说明。规则在 SPEC §5.2「`read_page` 带上网址 `links`」，实验在 §11 第 28 条，经过在 §13 v0.37，测试在 `server/test/links.test.js`、`test/e2e/links.test.mjs`。
+> **2026-12-28：0.14.0，`read_page` 能带上链接的网址**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。改的主要是插件，服务端加了参数和说明。规则在 SPEC §5.2「`read_page` 带上网址 `links`」，实验在 §11 第 28 条，经过在 §13 v0.37，测试在 `server/test/links.test.js`、`test/e2e/links.test.mjs`。
 > - **起因**：查资料的子 agent 读搜索结果页拿不到网址，每次都要再跑一遍 `evaluate`。
 > - **做了什么**：`links: true` 时，网址写在链接文字后面，`标题 <https://…>`；没给的，说明里写有几个、为什么。`navigate`、`open_tab` 拒绝只有路径的地址（`/wiki/x`）。
 > - **顺带堵上的漏洞**（以前就有）：网页把 `postgres://用户:密码@主机` 的一截单独做成链接或上了颜色时，interactive 清单、`find`、`html`、重名报错会露出密码。
@@ -19,9 +19,10 @@
 >   - 走网页的文字时只读文本节点：注释也有 `data`，Vue、React 做的网页里到处都是。
 >   - 找账号密码的规则现在有三份一样的（`server/src/logins.js`、`tools/util.js`、`page-scripts.js`），`links.test.js` 会核对。
 > - **已知不管的**：一个元素的 `title` 复述的是旁边另一组密码，又只单独读这个元素时，不藏；`display: flex` 的容器里直接写的 `postgres://用户:` 和它后面的链接，显示时是两个格子，不当成连在一起的。
-> - **过审后要在主人的真 Mac 上看的**：谷歌结果页用 `links: true` 读一次，看每条结果后面有没有网址。
+> - **过审后要在主人的真 Mac 上看的**：谷歌结果页用 `links: true` 读一次，看每条结果后面有没有网址。0.13.2 那两条也要一起看（见下）。
+> - **发布时**：GitHub 上第一次有一条测试没过（`sessions` 里标签页移出组又马上放回的那条），是测试的计时问题，改了测试（`85f4a58`）再推的标签。
 
-> **2026-12-28：0.13.2，Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。改的是插件，服务端只换了版本号。规则在 SPEC §5.2「Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码」，实验在 §11 第 27 条，经过在 §13 v0.36，测试在 `test/e2e/warnings.test.mjs`。
+> **2026-12-28：0.13.2，Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码**（已发布：npm、GitHub Release、主人的服务器；商店随 0.14.0 一起传）。改的是插件，服务端只换了版本号。规则在 SPEC §5.2「Chrome 自己的警告页、打不开时是谁拦的，和分页处的账号密码」，实验在 §11 第 27 条，经过在 §13 v0.36，测试在 `test/e2e/warnings.test.mjs`。
 > - **起因**：反馈说有两个页面打不开。查的时候发现一个原版就有、和隐私有关的毛病：Chrome 自己的警告页上不许断开调试，用户按了暂停，接着打开的网页地址还会送到插件（没有交给 Claude）。
 > - **以后改这块要记住**（`extension/background/debugger.js`）：
 >   - **断开调试只走 `release()`**，不要直接调 `chrome.debugger.detach`：它会失败，失败了要记下来（`kept`）再试。（只有 `attach` 里收拾旧后台留下的那一处例外。）
@@ -179,11 +180,11 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.13.2 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
-| npm（`cctether`） | 0.13.2 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.13.2 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-28 核对过） |
-| Chrome 应用商店 | 0.13.1 | 2026-12-26 过审。0.13.2 的包等主人上传（2026-12-28）。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.13.2 | 2026-12-28 从 npm 装的，`cctether check` 全过 |
+| 仓库 `main` | 0.14.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.14.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.14.0 | 附插件 zip、npm 包和校验和；三个文件都和本地打的一致（2026-12-28 核对过） |
+| Chrome 应用商店 | 0.13.1 | 2026-12-26 过审。0.13.2、0.14.0 的包等主人上传（2026-12-28），传 0.14.0 的就行，它包含前一版的全部改动。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.14.0 | 2026-12-28 从 npm 装的，`cctether check` 全过 |
 | 主人的 Mac | 商店版 0.13.1 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
