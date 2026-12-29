@@ -3,8 +3,8 @@
 #
 #   scripts/e2e.sh                                 # all of test/e2e
 #   scripts/e2e.sh mouse pictures                  # these files
-#   scripts/e2e.sh 'mouse::another row'            # only the tests whose name matches
-#   scripts/e2e.sh 'mouse::!another row'           # all but those: the two together are the whole file, in two parts
+#   scripts/e2e.sh 'mouse::double click'           # only the tests whose name matches
+#   scripts/e2e.sh 'mouse::!double click'          # all but those: the two together are the whole file, in two parts
 #   scripts/e2e.sh server/test/setup.test.js       # a test file of the service
 #
 # The full output of each file is in test-logs/. The exit code is 0 if everything passed.

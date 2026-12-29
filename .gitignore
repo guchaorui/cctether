@@ -1,5 +1,5 @@
 # Personal, never commit (the repo will become public)
-CLAUDE.local.md
+*.local.md
 .env
 .env.*
 *.pem
