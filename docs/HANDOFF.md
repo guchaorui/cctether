@@ -5,10 +5,11 @@
 ## 零、现在到哪了（先看这里）
 
 > **下一步（主人 2026-12-29 定的顺序）：「存进文件」，单独一版。** 要做什么在第二节「第二批」。先出方案、找 GPT 挑刺，主人同意了再写代码；涉及安全，做完两家都审。
+> - **等主人做的**：把 `cctether-extension-0.16.0-store.zip`（在 GitHub Release 里）传到商店，顺便把 `tabs`、`storage` 两条权限理由和「网页浏览记录」的说明换成 `store/listing.md` 里新的；说一声小心模式要不要留一个「关掉」的办法。
 > - 0.16.0 过审以后，先在主人的真 Mac 上试一遍（下面这一条里写了试什么）。
 > - 再往后还有一件，也要先出方案：嵌在别的网站框里的代码编辑器（最难）。
 
-> **2026-12-29：0.16.0，小心模式**（发布情况见下面的表）。插件和服务端都改了，第 26 个工具 `careful_mode`，`open_tab` 加 `careful`。规则在 SPEC §5.2 末尾「小心模式」（一到九），实验在 §11 第 30 条，经过在 §13 v0.40。测试：`test/e2e/careful.test.mjs`、`server/test/careful.test.js`（规则和句子）、`careful-tabs.test.js`（哪些标签页是小心的）、`careful-exit.test.js`（出口）。
+> **2026-12-29：0.16.0，小心模式**（已发布：npm、GitHub Release、主人的服务器；商店的包等主人上传）。插件和服务端都改了，第 26 个工具 `careful_mode`，`open_tab` 加 `careful`。规则在 SPEC §5.2 末尾「小心模式」（一到九），实验在 §11 第 30 条，经过在 §13 v0.40。测试：`test/e2e/careful.test.mjs`、`server/test/careful.test.js`（规则和句子）、`careful-tabs.test.js`（哪些标签页是小心的）、`careful-exit.test.js`（出口）。
 > - **起因**：两次反馈。页面上有明文令牌时，截图和 `read_page` 都会把它带进对话。
 > - **做了什么**：对一个标签页打开以后，网页的字只给认得的普通字，其余写成 `‹hidden›`；截图换成照着文字和方框重新画的示意图。不去认哪些是密钥。
 > - **和主人同意的方案不同的一处**：打开以后不能关（原来是「谁打开的谁关」），要看原文就关掉标签页、用 `open_tab` 另开。理由在 SPEC §5.2。已经告诉主人，主人还没说要不要改回去。
@@ -226,12 +227,12 @@
 
 | 在哪 | 版本 | 说明 |
 |---|---|---|
-| 仓库 `main` | 0.15.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过；多了两处还没发布的小改进（第二节「第一批」） |
-| npm（`cctether`） | 0.15.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
-| GitHub Release | v0.15.0 | 附插件 zip、npm 包和校验和；两个 zip 和本地打的一致，npm 包和 npm 上的一致（2026-12-29 核对过） |
-| Chrome 应用商店 | 0.15.0 | 2026-12-29 过审。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
-| 主人的服务器 | 0.15.0 | 2026-12-29 从 npm 装的，`cctether check` 全过 |
-| 主人的 Mac | 商店版 0.15.0 | Chrome 158，连接正常（升级服务时断开十几秒后自己连回来） |
+| 仓库 `main` | 0.16.0 | 已公开（`guchaorui/cctether`），GitHub 上的测试全过 |
+| npm（`cctether`） | 0.16.0 | 2026-11-09 起由 GitHub Actions 可信发布，带来源证明（发布后几分钟 npm 才查得到） |
+| GitHub Release | v0.16.0 | 附插件 zip、npm 包和校验和；两个 zip 和本地打的一致，npm 包和 npm 上的一致（2026-12-29 核对过） |
+| Chrome 应用商店 | 0.15.0 | 2026-12-29 过审。**0.16.0 的包等主人上传**，两处说明文字也要改（见第零节）。只改服务端的版本不传商店，所以商店版可以落后于 npm。[商店页面](https://chromewebstore.google.com/detail/cctether/mbkadoolgknacadjkfjjajldmllbkdib)，插件 ID `mbkadoolgknacadjkfjjajldmllbkdib` |
+| 主人的服务器 | 0.16.0 | 2026-12-29 从 npm 装的，`cctether check` 全过 |
+| 主人的 Mac | 商店版 0.15.0 | Chrome 158，连接正常。0.16.0 过审后自动更新，在那之前用不了小心模式（会明说要更新插件，不会悄悄当普通标签页打开，2026-12-29 试过） |
 | 官网主页 | 已有卡片 | site-ops 做的。要改卡片交给 site-ops |
 
 - **测试**：0.16.0 时服务端 376 个，端到端 439 个（有 1 个平时跳过，要有界面的 Chrome）。哪个测试在哪（老的几批）：服务端 146 个（0.9.1 的：`mcp.test.js` 的 `lineSplitter`、`shim.test.js` 转发 6 MiB 的回话、`daemon.test.js` 超长行断开后不执行同一批里的请求；0.8.3 的在 `setup.test.js` 末尾：向导和 `check` 发现上传文件夹的问题、只在同意时改、核对不上不改不给命令、Ctrl+D；`uploads.test.js` 的 `uploadsDirStatus`；0.8.1 的在 `uploads.test.js` 末尾：沙盒里属主看不出来的几种情况，其中一个在开发机上用 `unshare --user --map-current-user` 真建命名空间，Ubuntu 24.04 这类不许建的地方会跳过；`setup.test.js` 末尾：npm 全局目录还没建出来、不能写时不提问；0.6.2 的在 `server/test/shim.test.js`：假的常驻服务 + 子进程跑的 `cctether mcp`；0.8.0 的上传目录在 `uploads.test.js`，分段协议在 `fragments.test.js`：带背压的限速转发、按规矩乱发的假服务）；端到端 96 个（95 个通过，1 个要有界面的 Chrome，GitHub 上会跳过；0.9.1 的截图测试搜 `rendered at 2×`、`busy content`、`another debugging client`）。静音的 5 个在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/sound.html`（点一下放一段 Web Audio）；「别的插件」用测试插件 `fixtures/ext-logger` 的 `act.html` 页面来静音；卡时间点的办法是在后台给 `chrome.tabGroups.get`、`chrome.debugger.attach` 打补丁。上传文件的两个测试在 `tools.test.mjs` 末尾，测试页 `fixtures/pages/upload.html`、`upload-one.html`，经真服务的一个在 `fullstack.test.mjs`；拖拽的在它们前面，测试页 `fixtures/pages/drag.html`；iframe 的再前面，测试页 `fixtures/pages/frames.html`、`frame-inner.html`（别的网站用 localhost 对 127.0.0.1 来模拟）。
