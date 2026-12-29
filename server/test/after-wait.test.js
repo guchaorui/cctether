@@ -15,6 +15,7 @@ function setUp(opts = {}) {
   const stuck = { on: false }; // calls get no further than the service: a large upload is going out
   const browser = {
     browser: { id: 'first' },
+    status: () => ({ connected: true, info: { extension: '0.17.0' } }),
     call: (tool, args, _ms, o) => new Promise((resolve, reject) => {
       if (!stuck.on) o.onSent?.();
       sent.push({
@@ -227,7 +228,7 @@ test('the wait ends while a file sent before the call is still read: it can stil
   const then = {
     nothing: [() => {}, ['wait_for', 'type', 'screenshot'], /^screenshot done/],
     cancelled: [(u, shot) => u.cancel(shot), ['wait_for', 'type'], /^Cancelled/],
-    'the client is gone': [(u) => u.s.close(), ['wait_for', 'type'], /^Cancelled/],
+    'the client is gone': [(u) => u.s.close(), ['wait_for'], /^Cancelled/],
     'another tab': [(u) => u.call('read_page', { tab: 8 }), ['wait_for', 'type', 'read_page 8'], /^Not done: /],
   };
   for (const [what, [act, tools, answer]] of Object.entries(then)) {

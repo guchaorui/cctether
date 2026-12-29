@@ -8,6 +8,7 @@ import { checkAddress } from './check.js';
 import { createMcpSession, isSessionId, lineSplitter } from './mcp.js';
 import { scriptsDir, ensureScriptsDir } from './evalfile.js';
 import { uploadsDir, ensureUploadsDir, uploadsDirStatus } from './uploads.js';
+import { savedDir, ensureSavedDir, savedDirStatus, savedLeft, savesOver, sweepSaved } from './saved.js';
 import { freePortAfter } from './system.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -53,6 +54,8 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
   ensureScriptsDir(scripts);
   const uploadDir = uploadsDir(P.dir);
   ensureUploadsDir(uploadDir);
+  const saveDir = savedDir(P.dir);
+  ensureSavedDir(saveDir);
   const uploads = { busy: false }; // one upload at a time, across all sessions
   const lastCalls = new Map(); // session id → when it last called the browser (mcp.js)
   let sessions = 0;
@@ -68,7 +71,8 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
         const write = (line) => { if (!socket.destroyed) socket.write(line + '\n'); };
         ensureScriptsDir(scripts); // again here: it may have been deleted meanwhile
         ensureUploadsDir(uploadDir);
-        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, uploads, sessionId, lastCalls, startedAt });
+        ensureSavedDir(saveDir);
+        const session = createMcpSession({ write, browser: gateway, version, log, scriptsDir: scripts, uploadsDir: uploadDir, savedDir: saveDir, uploads, sessionId, lastCalls, startedAt });
         const feed = lineSplitter((line) => {
           // Not after hanging up on an over-long line: requests that came in the same chunk
           // would run (a click, say) with nobody to get the result, and be retried.
@@ -88,9 +92,10 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
               browser: gateway.status(), mcpSessions: sessions,
             };
           case 'uploads':
-            // Can upload_file use its directory, as this service sees it (SPEC §8.2)? Only setup
-            // and check ask, separately from `status`, so a slow file system never delays that.
-            return { ok: true, uploads: await uploadsDirStatus(uploadDir) };
+            // Can upload_file and save_as use their directories, as this service sees them, and
+            // how much lies in the second (SPEC §8.2)? Only setup and check ask, separately from
+            // `status`, so a slow file system never delays that. (Before 0.17.0: `uploads` alone.)
+            return { ok: true, uploads: await uploadsDirStatus(uploadDir), saved: { ...await savedDirStatus(saveDir), ...await savedLeft(saveDir) } };
           case 'reload':
             return reload();
           case 'stop':
@@ -109,6 +114,9 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
     }
     throw e;
   }
+
+  // Only now: with the control socket ours, no other service works in this directory.
+  sweepSaved(saveDir).then((n) => { if (n) log(`removed ${n} unfinished file${n === 1 ? '' : 's'} from the saved directory`); });
 
   function reload() {
     const next = loadConfig(dir);
@@ -130,6 +138,7 @@ export async function runDaemon({ dir, version, log, port: portOverride, exitOnS
     log(`stopping (${why})`);
     await control.close();
     await gateway.close();
+    await savesOver(2000); // (their hidden files go away, now that no answer comes any more)
     if (exitOnSignal) process.exit(0);
   }
 

@@ -6,9 +6,10 @@ import { withoutCheckTokens } from './util.js';
 import { say, own, join, carefully } from '../said.js';
 import { HIDDEN } from '../words.js';
 import { isCareful, makeCareful, setShow, showFor, stayOf, othersThere, checkSaved } from '../careful.js';
-import { existingSession } from '../debugger.js';
+import { existingSession, quietDialogSince } from '../debugger.js';
 import { resolveTab, sharedTabs } from '../tabs.js';
 import { stillAllowed } from './browser.js';
+import { savedText, NONE_SAVED } from './save.js';
 
 const NOTE = 'Careful mode: text from the page is filtered. Secrets may still be visible.';
 export const SKETCH_NOTE = "Careful mode: this is a sketch drawn from the page's text and boxes, not a screenshot. Secrets may still be readable.";
@@ -62,20 +63,32 @@ function withheld(name, args) {
   return say`Careful mode was turned on for this tab meanwhile, so the result is not handed over. ${args?.clear ? say`The records may already have been cleared.` : say`Ask again.`}`;
 }
 
+/** In a quiet call's answer, if it tells Claude to look at the page. */
+const SHOWS = say`\nMind that the page may be showing the text, and a screenshot or read_page would bring it into this conversation. To check without that, use evaluate with a script that returns only true or false, or ask the user.`;
+const LOOKS = /\bscreenshot|\bread_page\b|\blook at\b|\bcheck the (?:page|field|terminal)\b|\bread the field\b/i;
+
 const LOOK_ALIKES = say`\nSome names are hidden. Don't go by the order to tell which is which: pass the names you know as \`show\` to careful_mode, use \`row\`, or ask the user.`;
 const QUESTION = say`\nA part of what the dialog says is hidden. If you can't tell what it asks, let the user answer it.`;
 
 /**
  * The only way out. touched: the tabs a call was about, each with whether it was careful by then, and its stay on the site.
+ * quiet: nothing of the page's is handed over, whether a tab is careful or not (../said.js isQuiet); it can be set until then.
  * Nothing is awaited here: how things are now is what counts.
  */
 export class Exit {
-  constructor(name, args, sessionId) {
-    Object.assign(this, { name, args, sessionId, touched: new Map(), used: new Map() });
+  constructor(name, args, sessionId, quiet = false) {
+    Object.assign(this, { name, args, sessionId, quiet, touched: new Map(), used: new Map(), since: Date.now(), met: false });
+  }
+
+  /** evaluate with `save`: its text goes to a file, and is in no answer. */
+  get saves() {
+    return this.name === 'evaluate' && this.args?.save === true;
   }
 
   touch(tabId) {
-    if (tabId != null && !this.touched.has(tabId)) this.touched.set(tabId, { was: isCareful(tabId), stay: stayOf(tabId) });
+    if (tabId == null || this.touched.has(tabId)) return;
+    this.touched.set(tabId, { was: isCareful(tabId), stay: stayOf(tabId) });
+    this.met ||= quietDialogSince(tabId, this.since); // (once the tab is closed, nothing is known of it)
   }
 
   /** What Claude named with `show` for this tab, if it has been on that site all the while: what the call has got is from there. */
@@ -91,14 +104,14 @@ export class Exit {
     return words;
   }
 
-  /** null, or how to filter: { show, cut } */
+  /** null, or how to filter: see carefully in ../said.js */
   how(tab) {
     this.touch(tab?.id);
     const careful = [...this.touched].filter(([id]) => isCareful(id));
-    if (!careful.length) return null;
+    if (!careful.length) return this.quiet ? { quiet: true, usual: true } : null;
     // (Of several tabs nothing says which one a word is from.)
     const [first, ...others] = careful.map(([id]) => this.words(id));
-    return { show: new Set([...first].filter((w) => others.every((o) => o.has(w)))), cut: careful.some(([, { was }]) => !was) };
+    return { show: new Set([...first].filter((w) => others.every((o) => o.has(w)))), cut: careful.some(([, { was }]) => !was), quiet: this.quiet };
   }
 
   /** Is a dialog open now, and a part of what it says hidden? */
@@ -109,34 +122,56 @@ export class Exit {
     });
   }
 
-  /** onGiven: what to do once the content is handed over as it is. */
-  result({ onGiven, ...result }) {
+  /** Is this made of what the page said before the mode was turned on? */
+  isOld(how) {
+    return how.cut && !how.quiet && !TELLS.has(this.name);
+  }
+
+  /**
+   * Does the popup's recent activity leave out the title and the address? Also for a call that meets the dialog of a
+   * quiet one, closed or not by now: the page can have the text in them.
+   */
+  get unnamed() {
+    return this.quiet || this.met || [...this.touched.keys()].some((id) => quietDialogSince(id, this.since));
+  }
+
+  /** onGiven: what to do once the content is handed over as it is. value: see saves; there is none for any other call. */
+  result({ onGiven, value, ...result }) {
+    if (this.unnamed) result.quiet = true;
+    if (this.saves) result.value = savedText(value);
     const how = this.how(result.tab);
     const content = result.content.filter((c) => c.type === 'text' || !how || c.sketch);
     if (!how) {
       onGiven?.();
       return { ...result, content: content.map((c) => (c.type === 'text' ? { ...c, text: withoutCheckTokens(String(c.text)) } : c)) };
     }
-    if (how.cut && !TELLS.has(this.name)) throw new ToolError('careful', withheld(this.name, this.args));
+    if (this.isOld(how)) throw new ToolError('careful', withheld(this.name, this.args));
     for (const [id, stay] of this.used) {
       if (stay !== stayOf(id)) throw new ToolError('careful', say`Tab ${id} went to another site while this was made for the one before, so it is not handed over. ${MAY_HAVE.has(this.name) ? say`What was running may already have taken effect: look at the page before you repeat it.` : say`Ask again.`}`);
     }
     const texts = content.filter((c) => c.type === 'text').map((c) => withoutCheckTokens(carefully(c.text, how)));
     const sketch = content.filter((c) => c.type !== 'text').map(({ sketch: _, ...c }) => c);
     if (['find', 'read_page'].includes(this.name) && this.args?.mode !== 'text' && (this.name === 'find' || this.args?.mode) && texts.some((t) => t.includes(HIDDEN))) texts[texts.length - 1] += LOOK_ALIKES;
-    else if (this.asks(how)) texts[texts.length - 1] += QUESTION;
-    return { ...result, content: [{ type: 'text', text: `${sketch.length ? SKETCH_NOTE : NOTE}\n${texts.join('\n')}` }, ...sketch] };
+    else if (texts.length && this.asks(how)) texts[texts.length - 1] += QUESTION;
+    const said = [...(how.usual ? [] : [sketch.length ? SKETCH_NOTE : NOTE]), ...texts].join('\n');
+    return { ...result, content: [...(said ? [{ type: 'text', text: this.minding(said) }] : []), ...sketch] };
+  }
+
+  /** What is said, and with it that looking at the page now can undo what a quiet call is for. */
+  minding(said) {
+    return this.quiet && LOOKS.test(said) ? `${said}${SHOWS}` : said;
   }
 
   /** The words of an error, as a string. */
   error(e) {
     const how = this.how(e.tab);
     if (!how) return withoutCheckTokens(String(e.said));
-    if (e.code !== 'careful' && how.cut && !TELLS.has(this.name)) return String(withheld(this.name, this.args));
+    if (e.code !== 'careful' && this.isOld(how)) return String(withheld(this.name, this.args));
     const text = withoutCheckTokens(carefully(e.said, how));
     if (e.code === 'careful') return text;
     const more = e.code === 'ambiguous' && text.includes(HIDDEN) ? LOOK_ALIKES : e.code === 'dialog_open' && this.asks(how) ? QUESTION : '';
-    return `${NOTE}\n${text}${more}`;
+    const none = this.saves && !/\bwas (?:run or )?saved\b/.test(text) ? NONE_SAVED : '';
+    return this.minding(`${how.usual ? '' : `${NOTE}\n`}${text}${none}${more}`);
   }
 }
 

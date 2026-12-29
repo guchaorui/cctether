@@ -128,7 +128,7 @@ Run `cctether help` for the full text.
 | `cctether setup` | Sets everything up, step by step. Start here. Safe to run again. |
 | `cctether init [--port N] [--url URL]` | Creates the key and settings. Done automatically on first use. |
 | `cctether pair [--url URL]` | Shows the connection code to paste into the extension. |
-| `cctether check` | Tests that the extension's address reaches this computer's service, that the background service and Claude Code start this copy of cctether, and that `upload_file` can use its folder. |
+| `cctether check` | Tests that the extension's address reaches this computer's service, that the background service and Claude Code start this copy of cctether, and that `upload_file` and `save_as` can use their folders. It also says if files saved with `save_as` are still there. |
 | `cctether status [--json]` | Is the service running? Is a browser connected? |
 | `cctether rotate` | Makes a new key. The old connection code stops working at once. |
 | `cctether daemon [--takeover]` | Runs the service in the foreground. The systemd service runs it with `--takeover`, so it replaces a copy that Claude Code started. |
@@ -158,14 +158,14 @@ Claude gets these 26 tools:
 | `resize_viewport` | Resizes a tab's viewport (for example to a phone width) without resizing the browser window. |
 | `set_color_scheme` | Makes a tab see a dark or light color scheme (to check dark mode) without changing the browser's own setting. |
 | `click` | Clicks an element (by number, selector or visible text) or a point with real mouse events. For buttons that every row has: the "Edit" in the row that shows "disk-1". When it isn't clear which one is meant, nothing is clicked and the candidates are listed. |
-| `type` | Types text into an element or the focused element. A long text can come from a file in the uploads folder (see `upload_file`). |
+| `type` | Types text into an element or the focused element. A long text can come from a file in the uploads folder (see `upload_file`); the answer then doesn't show it. |
 | `press_key` | Presses a key or combination, such as `Enter` or `Control+A` (`Meta+A` when the browser is on a Mac). |
 | `scroll` | Scrolls the page, or scrolls an element into view. |
 | `hover` | Moves the mouse over an element or a point. |
 | `drag` | Drags with the mouse from an element or point to another: sortable lists, sliders, splitters, HTML drag and drop. |
 | `select_option` | Chooses options in a `<select>`, or in a custom dropdown that declares itself (`role=combobox` / `listbox`). |
 | `wait_for` | Waits until text or an element appears (or disappears), for up to 10 minutes. |
-| `evaluate` | Runs JavaScript in the page and returns the result as JSON (a returned Promise is awaited). A long script can be saved once in cctether's scripts directory and then run by its file name. |
+| `evaluate` | Runs JavaScript in the page and returns the result as JSON (a returned Promise is awaited). A long script can be saved once in cctether's scripts directory and then run by its file name. With `save_as`, the text the script gives goes into a private file instead of the answer (see [Values that stay out of the conversation](#values-that-stay-out-of-the-conversation)). |
 | `upload_file` | Gives files to a file input on the page, or drops them on a drop zone. The files come from cctether's uploads folder on the computer that runs Claude Code (`~/.config/cctether/uploads`): Claude copies a file there first. Up to 20 MiB at a time. |
 | `console_messages` | Reads console messages and uncaught errors. |
 | `network_requests` | Lists network requests, or shows one in detail: the headers actually sent and received, the cookies sent (names, expiry, flags; never values) and the body. Either half can be left out. |
@@ -195,6 +195,7 @@ When you install it, Chrome warns that the extension can "Read and change all yo
 - To another computer, the extension only connects over `wss://`. Plain `ws://` is only allowed to this computer.
 - Claude can only use tabs in the cctether tab group. You can pause at any time.
 - `upload_file`, and `type` when it types a file, read only from cctether's own uploads folder, not from anywhere else on the computer. `upload_file` gives the files only to the site Claude names for that tab. Files stay in the folder until you or Claude delete them, so don't leave anything secret there.
+- `evaluate` with `save_as` writes only into cctether's `saved` folder. It replaces no file there, and cctether deletes no saved file by itself.
 - The service accepts only this extension, rate-limits failed attempts, and serves only the path `/cctether`.
 - No analytics, no telemetry. Nothing is sent anywhere except to your own service.
 - The connection code is a secret. If it leaks, run `cctether rotate` on the server, then pair again.
@@ -209,6 +210,19 @@ Some pages show secrets in plain text: an API token that is displayed once, a ta
 - Tabs without it work as always, with no new protection.
 
 What exactly it lets through is in [SECURITY.md](SECURITY.md#careful-mode).
+
+### Values that stay out of the conversation
+
+Sometimes a page shows a value that another program needs, such as a token for a server's settings. Or a value in a file has to go into a field on a page. Neither has to pass through the conversation:
+
+- **From a page to a file:** `evaluate` with `save_as`. The text the script gives is written to a private file of that name in `~/.config/cctether/saved` on the computer that runs Claude Code, and the answer only says where. It tells Claude to let the program that needs the text read the file, not to print it, and to delete it after use.
+- **From a file to a page:** `type` with `file`, from the uploads folder. The answer doesn't repeat the text; where it can check the field, it says whether it holds the same.
+
+The answers of these calls hold no text from the page at all, since a page can repeat a value anywhere, also in its title or address. Of an error in the script Claude is told only its kind and place, so try the script on made-up data first. Both work in careful mode, too.
+
+This is meant against accidents and is not a guarantee. **It keeps the value out of those answers, not off the page:** while the page still shows it, a screenshot or `read_page` brings it into the conversation, and if it is in the address or title, `list_tabs` does. For such a page turn on careful mode first (no guarantee either). What else isn't covered is in [SECURITY.md](SECURITY.md#values-that-stay-out-of-the-conversation).
+
+Both need version 0.17.0 or later of the extension and of the service. With an older extension these two calls are refused. An older service has no `save_as`, and its `type` still repeats what it typed from a file, so update the service, too.
 
 ### What to keep in mind
 
@@ -250,7 +264,7 @@ Your pairing is kept either way.
 
 ## Does it cost much?
 
-- **Claude's context:** the 26 tool descriptions take about 6,400 tokens, a little over 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 150 tokens) sit in the context.
+- **Claude's context:** the 26 tool descriptions take about 6,500 tokens, a little over 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 150 tokens) sit in the context.
 - **Memory on the Claude Code computer:** the service uses about 75 MB, and each open Claude Code window adds a small relay process of about 55 MB.
 - **The browser:** the extension does nothing while Claude isn't using it, apart from a tiny heartbeat every 10 seconds.
 
@@ -282,7 +296,7 @@ Both should work, but nobody has tried them yet. Feedback is welcome: [open an i
 1. `claude mcp remove -s user cctether`, and if setup added it, delete the cctether note in `~/.claude/CLAUDE.md`. Then close the Claude Code sessions that are open: they would start the service again.
 2. If you installed the background service: `systemctl --user disable --now cctether`, then delete `~/.config/systemd/user/cctether.service`.
 3. `cctether stop`, then `npm uninstall -g cctether`. Don't leave out the first: otherwise the service goes on running and keeps its port, and cctether can't start when you install it again.
-4. Delete the config folder: `~/.config/cctether` (or `$CCTETHER_HOME` if you set it). It also holds the scripts and uploads folders.
+4. Delete the config folder: `~/.config/cctether` (or `$CCTETHER_HOME` if you set it). It also holds the scripts, uploads and saved folders, so the files saved with `save_as` go with it.
 5. In Chrome, remove the extension on `chrome://extensions`. If you loaded it yourself, also delete the `cctether-extension` folder.
 
 ## Development

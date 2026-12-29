@@ -4,16 +4,18 @@
 // Expected failures throw ToolError(code, message) with these codes:
 //   no_tab, not_shared, restricted_url, dialog_open, debugger_busy, no_element, stale_ref,
 //   ambiguous, stale_screenshot, timeout, js_error, navigated, bad_args, not_found,
-//   emulation_changed, busy, not_own_mute, paused, internal
+//   emulation_changed, busy, not_own_mute, careful, old_page, not_saved, paused, internal
 // (A pause before the call starts, and "not connected", are handled by the caller.) When the failing call had resolved
 // a tab, the error carries it as `error.tab` ({ id, title, url }).
+// evaluate with `save` gives { content, value } (value: the text the script gave). For a quiet call (../said.js)
+// `quiet: true` is in the result, or on the error: nothing about the page is to be noted anywhere then.
 
 import { ToolError, sayMore, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
 import {
   resolveTab, currentTab, setCurrentTab, chooses, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince, scopeEventCount,
 } from '../tabs.js';
-import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach } from '../debugger.js';
+import { session, inTurn, dialogError, detachedError, takeLostEmulation, underWay, crashedError, existingSession, detach, hush } from '../debugger.js';
 import { listTabs, openTab, closeTab, muteTab, listExtensions, reloadExtension, noPage, tabSummary } from './browser.js';
 import {
   navigate, readPage, find, screenshot, resizeViewport, setColorScheme, evaluate, waitFor,
@@ -21,7 +23,7 @@ import {
 import { checkRow, click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
 import { consoleMessages, networkRequests, handleDialog } from './logs.js';
 import { uploadFile, uploadFiles } from './upload.js';
-import { say, own, at } from '../said.js';
+import { say, own, at, isQuiet } from '../said.js';
 import { carefulMode, checkShow, Exit, refuseCareful, refuseMarker, SHOW_MAX } from './careful.js';
 import { carefulKnown } from '../careful.js';
 
@@ -184,7 +186,8 @@ const TOOLS = {
   },
   evaluate: {
     kind: 'page', reads: true, waitMs: (a) => (a.timeout_ms ?? 10000) + 5000,
-    args: { expression: str(1, 200000), world: oneOf('page', 'isolated'), timeout_ms: A.timeout(120000), tab: A.tab },
+    // save: its text is for a file on the service's side (save.js).
+    args: { expression: str(1, 200000), save: bool(), world: oneOf('page', 'isolated'), timeout_ms: A.timeout(120000), tab: A.tab },
     required: ['expression'],
     run: evaluate,
   },
@@ -404,7 +407,11 @@ async function runPageTool(def, args, ctx) {
         if (Date.now() > deadline) throw tooLateError();
         refuseCareful(name, args, tab.id); // (another call may have turned it on meanwhile)
         began = true;
-        return def.run({ tab, s, ...ctx }, args);
+        // Who answers a dialog of a quiet call's is one, too: the page may go on to an address with the text in it.
+        if (s?.dialog?.quiet) ctx.goQuiet();
+        if (!s || !ctx.quiet) return def.run({ tab, s, ...ctx }, args);
+        const over = hush(tab.id); // (not while it waited for its turn: what the page said then was another call's)
+        try { return await def.run({ tab, s: s.quietly(), ...ctx }, args); } finally { over(); }
       };
       const result = await (s && def.lane ? inTurn(s, def.lane, deadline, run) : run());
       result.tab ??= await tabSummary(tab.id);
@@ -448,31 +455,33 @@ let calls = 0;
  * paused(): whether the user has paused cctether since the call started; live(): whether the
  * connection the call came on is still up; cancelled(): whether the client cancelled the call;
  * sessionId: the Claude Code session it comes from (null: an older service, which doesn't say);
- * startedAt: when it reached the extension.
+ * startedAt: when it reached the extension; fromFile: type's text comes from a file (the call is a quiet one then).
  * The call must be over by its deadline, a little before the service stops waiting: after it,
  * nothing new is sent to the page.
  */
-export async function runTool(name, args, { paused = () => false, live = () => true, cancelled = () => false, sessionId = null, startedAt = Date.now() } = {}) {
+export async function runTool(name, args, { paused = () => false, live = () => true, cancelled = () => false, sessionId = null, startedAt = Date.now(), fromFile = false } = {}) {
   const order = ++calls;
   const since = returnsSoFar(); // what the user takes away from now on is no longer this call's (tabs.js)
   const def = typeof name === 'string' && Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
   if (!def) throw new ToolError('bad_args', say`Unknown tool ${JSON.stringify(String(name)).slice(0, 80)}. Tools: ${own(TOOL_NAMES.join(', '))}.`);
-  const exit = new Exit(name, args, sessionId);
+  const exit = new Exit(name, args, sessionId, isQuiet(name, args, fromFile));
   try {
     const clean = checkArgs(name, args, def.args, def.required);
     refuseMarker(clean);
     def.check?.(clean);
     if (!TABLESS.has(name)) await carefulKnown();
-    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since, name, touch: (id) => exit.touch(id), showFor: (id, url) => exit.showFor(id, url) };
+    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since, name,
+      get quiet() { return exit.quiet; }, goQuiet: () => { exit.quiet = true; }, touch: (id) => exit.touch(id), showFor: (id, url) => exit.showFor(id, url) };
     const result = def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
     return exit.result(result);
   } catch (e) {
     let err = e;
     if (!(e instanceof ToolError)) {
-      err = new ToolError('internal', say`${own(name)} failed unexpectedly: ${e?.message ?? e}${e?.note ? say`\n${e.note}` : ''}`);
+      err = new ToolError('internal', say`${own(name)} failed unexpectedly: ${e?.message ?? e}${e?.more ?? ''}${e?.note ? say`\n${e.note}` : ''}`);
       if (e?.tab) err.tab = e.tab;
     }
     err.say(exit.error(err));
+    err.quiet = exit.unnamed;
     throw err;
   }
 }

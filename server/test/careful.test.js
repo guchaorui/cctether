@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { filterText, spans, hostOf, HIDDEN } from '../../extension/background/words.js';
 import { ENGLISH, WEB, NAMES } from '../../extension/background/vocab.js';
 import { readFileSync } from 'node:fs';
-import { say, own, q, cut, at, untrusted, join, carefully, either, capital, useMark, withoutMarks } from '../../extension/background/said.js';
+import { say, own, q, cut, at, site, given, untrusted, join, carefully, either, capital, useMark, withoutMarks, isQuiet } from '../../extension/background/said.js';
+import { textOf, threw, SAVE_URL } from '../../extension/background/tools/save.js';
 
 const H = HIDDEN;
 const show = (...words) => new Set(words);
@@ -270,4 +271,54 @@ test('what the page library cuts begins like the whole of it, and shows no more'
       }
     }
   }
+});
+
+// ---- quiet calls (SPEC §5.2, 存进文件，和不出声的调用) ----
+
+test('which calls are quiet: a text from a file, and a script whose text goes into one', () => {
+  for (const [tool, args, fromFile] of [['type', { text: 'x' }, true], ['evaluate', { save: true }, false], ['evaluate', { save: true }, undefined]]) assert.equal(isQuiet(tool, args, fromFile), true);
+  for (const [tool, args, fromFile] of [['type', { text: 'x' }, undefined], ['type', { text: 'x', fromFile: true }, false], ['type', {}, 'true'], ['evaluate', {}, true], ['evaluate', { save: 'true' }, true], ['evaluate', null, true], ['click', { save: true }, true], [undefined, undefined, true]]) {
+    assert.equal(isQuiet(tool, args, fromFile), false, `${tool} ${JSON.stringify(args)} ${fromFile}`);
+  }
+});
+
+test('nothing of the page is left in a quiet sentence, not even ordinary words, hosts or how long it was', () => {
+  const quiet = (text, usual = true) => carefully(text, { quiet: true, usual });
+  const all = say`Clicked ${q('Save')} at ${at('https://a.example/b')} on ${site('a.example')}: ${cut('Save it now', 6)}. ${'Save'}${'d'} ${q('')}${''}`;
+  assert.equal(quiet(all), `Clicked "${H}" at ${H} on ${H}: ${H}. ${H} ""`);
+  assert.equal(quiet(say`${given('#f')} ${5} ${own('words')}`), '"#f" 5 words');
+  assert.equal(quiet(either(say`${5} of them`, 'some')), '5 of them');
+  assert.equal(quiet(either(say`${5} of them`, say`some`), false), 'some');
+  assert.equal(quiet(capital('save')), H);
+  // The page library marks its own words for such a call, also on a tab that is not careful: String() must not have the marks.
+  useMark('\uE000made-up');
+  const theirs = '\uE000made-up<button "\uE000made-up>Save\uE000made-up<"\uE000made-up>';
+  assert.equal(quiet(say`Clicked ${theirs}.`), `Clicked button "${H}".`);
+  assert.equal(String(say`Clicked ${theirs}, ${cut(theirs, 9)}, ${q(theirs)}.`), 'Clicked button "Save", button "…, "button \\"Save\\"".');
+  useMark(null);
+});
+
+test('of what a script threw nothing is told but its kind, its place, and what such an error usually means', () => {
+  const S = 'madeUpKey';
+  const err = (description, more = {}) => ({ exception: { type: 'object', subtype: 'error', className: 'Error', description }, scriptId: '5', url: '', lineNumber: 0, columnNumber: 0, stackTrace: { callFrames: [{ url: '', lineNumber: 8, columnNumber: 8 }, { url: SAVE_URL, lineNumber: 1, columnNumber: 6 }] }, ...more });
+  const told = (d, how) => { const e = threw(d, how); assert.equal(e.code, 'js_error'); const t = carefully(e.said, { quiet: true, usual: true }); assert.ok(!t.includes(H) && !t.includes(S) && !/undefined[^,]|false/.test(t), t); return t.replace(/ What the error says is left out.*$/s, ''); };
+  assert.equal(told(err(`TypeError: ${S}.trimm is not a function\n    at x`)), 'The script failed: TypeError at line 2, column 7 (it calls something that is no function).');
+  assert.equal(told(err(`SyntaxError: "${S}" is not valid JSON\n    at JSON.parse (<anonymous>)`)), 'The script failed: SyntaxError at line 2, column 7 (what it parses is not valid JSON).');
+  assert.equal(told(err(`${S}: x\n    at y`)), 'The script failed: an error of its own kind at line 2, column 7.');
+  assert.equal(told(err(`Error: ${S}\n    at f (${SAVE_URL}:3:4)\n    at ${SAVE_URL}:5:6`, { stackTrace: undefined })), 'The script failed: Error at line 3, column 4.');
+  assert.equal(told(err(`Error: ${S}\n    at ${S} (https://a.example/${S}.js:3:4)`, { stackTrace: { callFrames: [{ url: `https://a.example/${S}`, functionName: S, lineNumber: 1, columnNumber: 1 }] } })), 'The script failed: Error.');
+  // (Of endless recursion Chrome gives the place as the start of the script; the error itself knows better.)
+  assert.equal(told(err(`RangeError: Maximum call stack size exceeded\n    at f (${SAVE_URL}:3:4)`, { stackTrace: undefined, url: SAVE_URL })), 'The script failed: RangeError at line 3, column 4 (it calls itself without an end).');
+  assert.equal(told({ exception: { type: 'string', value: S } }), 'The script failed: a text was thrown.');
+  assert.equal(told({ exception: { type: 'object', className: S, description: S } }), 'The script failed: a value that is no error was thrown.');
+  assert.equal(told({ exceptionId: 1, text: S }), 'The script failed: an error of its own kind.');
+  const syntax = err(`SyntaxError: Unexpected token '${S}'`, { stackTrace: undefined, lineNumber: 1, columnNumber: 4 });
+  syntax.exception.className = 'SyntaxError';
+  assert.equal(told(syntax), 'Nothing was run or saved: the script is not valid JavaScript (see line 2, column 5).');
+  assert.match(told(syntax, { awaited: true }), /^The script failed: SyntaxError/);
+  assert.match(told({ ...syntax, scriptId: undefined }), /^The script failed: SyntaxError/);
+  // What is no text: its kind is from Chrome's own list, or it isn't told.
+  const kind = (o) => { try { return textOf(o); } catch (e) { assert.equal(e.code, 'not_saved'); return /but it gave (.*), not a text/.exec(carefully(e.said, { quiet: true, usual: true }))[1]; } };
+  assert.equal(kind({ type: 'string', value: S }), S);
+  assert.deepEqual([{ type: 'number', value: 5 }, { type: 'object', subtype: 'null', value: null }, { type: 'object', className: S, description: S }, { type: 'object', subtype: S }, { type: 'constructor' }].map(kind), ['a number', 'null', 'an object', 'another kind of value', 'another kind of value']);
 });

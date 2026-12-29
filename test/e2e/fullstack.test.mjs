@@ -362,6 +362,54 @@ test('type file: a text from the uploads directory gets into the field, over the
   await mcp.call('close_tab', { tab });
 });
 
+test('save_as and type file: a text goes from the page into a private file and back, and is in no answer and not in the log', async () => {
+  const { readFileSync, readdirSync, statSync, copyFileSync } = await import('node:fs');
+  // Made up. (With what a text can lose on its way: quotes, a line break, a letter of four bytes, white space at the end.)
+  const KEY = 'sk_test_FAKE7Qm2Zr9XwLp4';
+  const secret = `${KEY} "\\" 密钥 \u{1F511}\r\n `;
+  const dir = join(home, 'saved');
+  const listed = await mcp.request('tools/list', {});
+  assert.ok(listed.result.tools.find((x) => x.name === 'evaluate').inputSchema.properties.save_as.description.includes(dir));
+  const tab = Number(text(await mcp.call('open_tab', { url: `${base}/other?save` })).match(/\d+/)[0]);
+  const said = [];
+  const call = async (name, args) => {
+    const r = await mcp.call(name, { tab, ...args });
+    said.push(text(r));
+    return r;
+  };
+  await mcp.call('evaluate', { tab, expression: `window.runs = 0; document.body.innerHTML = '<textarea id="t" aria-label="Token"></textarea>'; 1` });
+  const script = `runs++; ${JSON.stringify(secret)}`;
+
+  const saved = await call('evaluate', { expression: script, save_as: 'tunnel-token' });
+  assert.ok(!saved.isError, text(saved));
+  assert.ok(text(saved).startsWith(`Saved: the text the script gave is in ${join(dir, 'tunnel-token')}, which only this user can read.`), text(saved));
+  assert.equal(readFileSync(join(dir, 'tunnel-token'), 'utf8'), secret);
+  assert.deepEqual([dir, join(dir, 'tunnel-token')].map((p) => statSync(p).mode & 0o777), [0o700, 0o600]);
+
+  const taken = await call('evaluate', { expression: script, save_as: 'tunnel-token' });
+  assert.equal(taken.isError, true);
+  assert.match(text(taken), /^Nothing was run: There is a "tunnel-token" in the saved directory already/);
+  assert.match(text(await mcp.call('evaluate', { tab, expression: 'runs' })), /\n1\n/, 'the script did not run a second time');
+
+  const failed = await call('evaluate', { expression: `JSON.parse(${JSON.stringify(secret)})`, save_as: 'other' });
+  assert.equal(failed.isError, true);
+  assert.match(text(failed), /^The script failed: SyntaxError at line 1, column 6 \(what it parses is not valid JSON\)\. .*Nothing was saved/);
+  assert.deepEqual(readdirSync(dir), ['tunnel-token'], 'nothing else is left there');
+
+  copyFileSync(join(dir, 'tunnel-token'), join(home, 'uploads', 'token'));
+  const typed = await call('type', { selector: '#t', file: 'token' });
+  assert.ok(!typed.isError, text(typed));
+  assert.match(text(typed), /The field now holds exactly the text from the file\.$/);
+  assert.match(text(await mcp.call('evaluate', { tab, expression: `t.value === ${JSON.stringify(secret.replace('\r\n', '\n'))}` })), /\ntrue\n/);
+
+  const log = readFileSync(join(home, 'daemon.log'), 'utf8');
+  assert.match(log, /browser connected/);
+  for (const [what, all] of [['an answer', said.join('\n')], ['the log', log]]) {
+    for (let i = 0; i + 6 <= KEY.length; i++) assert.ok(!all.includes(KEY.slice(i, i + 6)), `${KEY.slice(i, i + 6)} is in ${what}:\n${all}`);
+  }
+  await mcp.call('close_tab', { tab });
+});
+
 test('what is read along with a wait_for shows the page as it is after it', async () => {
   // As Claude Code sends them for two calls in one message: the second without waiting for the first.
   const tab = Number(text(await mcp.call('open_tab', { url: `${base}/slow` })).match(/tab (\d+)/)[1]);

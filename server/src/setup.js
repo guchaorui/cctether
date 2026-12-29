@@ -18,6 +18,7 @@ import { spawnDaemon } from './shim.js';
 import { checkAddress, explainCheck } from './check.js';
 import { createText, pickLanguage } from './text.js';
 import { uploadsDir } from './uploads.js';
+import { savedDir } from './saved.js';
 import * as sys from './system.js';
 
 const MODES = ['local', 'ssh', 'https'];
@@ -877,7 +878,7 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   if (localPort(cfg) !== cfg.port) {
     out.line(t('check.localPort', { url: cfg.publicUrl, local: localPort(cfg), port: cfg.port, cmd: localCommand(cfg, how) }));
   }
-  await uploadsReport({ t, out, style, P, dir, ask: null });
+  await uploadsReport({ t, out, style, P, dir, ask: null, left: true });
   const b = st.browser;
   if (b?.connected) out.line(t('check.browser.connected', { browser: b.info?.browser ?? '?', extension: b.info?.extension ?? '?' }));
   else out.line(t('check.browser.none'));
@@ -885,7 +886,7 @@ export async function runCheck({ dir, version, cliPath, write, color, lang, env 
   return r.localOk && (!publicUrl || r.publicOk) && !badUnit?.gone && !badEntry?.gone ? 0 : 1;
 }
 
-// --- upload_file's folder (SPEC §8.1 step 6, §8.2) ---------------------------------------------
+// --- the folders of upload_file and save_as (SPEC §8.1 step 6, §8.2) ----------------------------
 
 /**
  * A promise's value, or `fallback` after `ms`; `late` gets the value if it comes afterwards. (The
@@ -902,10 +903,10 @@ function within(promise, ms, fallback = null, late = () => {}) {
 
 const closeSoon = (fh) => { fh?.close().catch(() => {}); };
 
-/** Ask the running service whether upload_file can use its folder. null: no answer (an older service, a timeout). */
-async function askUploads(P) {
+/** Ask the running service whether upload_file and save_as can use their folders. null: no answer (an older service, a timeout). */
+async function askFolders(P) {
   const r = await adminRequest(P.socket, { cmd: 'uploads' }, 5000);
-  return r?.ok ? r.uploads : null;
+  return r?.ok ? r : null;
 }
 
 /** The service's answer if it has the expected shape (strings where strings go); else null. */
@@ -916,10 +917,29 @@ function wellFormed(u) {
   return typeof u.code === 'string' && ['path', 'dev', 'ino', 'message'].every(str) ? u : null;
 }
 
+/** What can be wrong with one of the two folders alone. All else is about the folders above, which they share. */
+const OWN_TROUBLE = new Set(['not_private', 'not_usable', 'missing']);
+
+/**
+ * The service's answer about both: { uploads, saved, both }. Each of the two is null if it says nothing
+ * usable about it (a service older than 0.17.0 has no `saved`); `both`: they have the same trouble, so
+ * it is told once. null if there is neither.
+ */
+function readFolders(r) {
+  const uploads = wellFormed(r?.uploads);
+  const saved = wellFormed(r?.saved);
+  if (!uploads && !saved) return null;
+  const both = !!uploads && !!saved && !uploads.ok && uploads.code === saved.code && uploads.path === saved.path && !OWN_TROUBLE.has(uploads.code);
+  return { uploads, saved, both };
+}
+
+/** Whom the trouble `u` is about, for the texts: 'both', 'upload' or 'save'. */
+const whose = (f, u) => (f.both ? 'both' : u === f.saved ? 'save' : 'upload');
+
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/; // a path with these can't be shown as a command to copy
 
 /**
- * The only directories setup may change: those above the uploads folder by the configured path as
+ * The only directories setup may change: those above the two folders by the configured path as
  * written (no links followed). Whatever answers on the control socket, a fix can't reach anything
  * else (a socket swapped through a writable directory above could name any folder).
  */
@@ -987,21 +1007,37 @@ async function openFixTarget(u, allowed) {
 }
 
 /**
- * Say whether upload_file can use its folder, as the running service sees it. When a directory
- * above is the problem only because its group or everyone may write to it, and it is this user's:
- * with `ask` (setup, at a terminal), offer `chmod go-w` on it, one directory at a time, asking the
- * service again before and after each change; without (check, --yes), print the command. Nothing
- * here fails setup.
+ * Say whether upload_file and save_as can use their folders, as the running service sees it. When a
+ * directory above is the problem only because its group or everyone may write to it, and it is this
+ * user's: with `ask` (setup, at a terminal), offer `chmod go-w` on it, one directory at a time, asking
+ * the service again before and after each change; without (check, --yes), print the command. `left`
+ * (check): also say how many saved files are still there. Nothing here fails setup.
  */
-export async function uploadsReport({ t, out, style, P, dir, ask, query: rawQuery = () => askUploads(P) }) {
-  const query = async () => wellFormed(await rawQuery().catch(() => null));
-  let u = await query();
-  if (!u) return;
+export async function uploadsReport({ t, out, style, P, dir, ask, left = false, query: rawQuery = () => askFolders(P) }) {
+  const query = async () => readFolders(await rawQuery().catch(() => null));
+  const writable = (f) => [f.uploads, f.saved].find((x) => x?.code === 'above_writable');
+  let f = await query();
+  if (!f) return;
   const allowed = lexicalAbove(dir);
   let explained = false;
+  let fixed = false;
   const why = () => { if (!explained) out.line(style.dim(t('uploads.writableWhy'))); explained = true; };
-  for (let round = 0; round < 20 && !u.ok; round++) {
-    const fh = u.code === 'above_writable' ? await openFixTarget(u, allowed) : null;
+  /** How it is with the two folders: one line for both, or one each. Not again for the one whose trouble was `told`. */
+  const tell = async (told = null) => {
+    const { uploads, saved } = f;
+    if (uploads?.ok && saved?.ok && dirname(uploads.dir) === dirname(saved.dir)) {
+      return out.line(t(fixed ? 'uploads.fixedBoth' : 'uploads.okBoth', { path: dirname(saved.dir) }));
+    }
+    if (f.both) return told ? undefined : explainFolder({ t, out, style, u: uploads, who: 'both', explained });
+    for (const [u, who, mine] of [[uploads, 'upload', uploadsDir(dir)], [saved, 'save', savedDir(dir)]]) {
+      if (!u || u === told) continue;
+      if (u.ok) out.line(t(fixed ? 'uploads.fixed' : 'uploads.ok', { tool: t(`tool.${who}`), path: u.dir }));
+      else await explainFolder({ t, out, style, u, who, mine, explained });
+    }
+  };
+  for (let round = 0; round < 20; round++) {
+    const u = writable(f);
+    const fh = u ? await openFixTarget(u, allowed) : null;
     if (!fh) break;
     closeSoon(fh); // only told whether to offer; the change goes through a handle opened afresh
     const cmd = shellJoin(['chmod', 'go-w', '--', u.path]);
@@ -1011,23 +1047,23 @@ export async function uploadsReport({ t, out, style, P, dir, ask, query: rawQuer
       closeSoon(again);
       return again ? t('uploads.hint', { cmd }) : t('uploads.manual');
     };
-    out.line(t('uploads.writable', { path: u.path }));
+    out.line(t('uploads.writable', { off: t(`off.${whose(f, u)}`), path: u.path }));
     why();
     if (!ask) {
       out.line(await later());
-      return;
+      return tell(u);
     }
     if (!(await ask(t('uploads.ask', { cmd })))) {
       const again = await openFixTarget(u, allowed);
       closeSoon(again);
       out.line(again ? t('uploads.declinedHint', { cmd }) : `${t('uploads.declined')}\n${t('uploads.manual')}`);
-      return;
+      return tell(u);
     }
     // Time has passed: the service must still name this directory, and the path still lead to it.
     const now = await query();
     if (!now) return;
-    if (!sameTarget(now, u)) {
-      u = now;
+    if (!sameTarget(writable(now), u)) {
+      f = now;
       continue;
     }
     const target = await openFixTarget(u, allowed);
@@ -1055,20 +1091,28 @@ export async function uploadsReport({ t, out, style, P, dir, ask, query: rawQuer
       out.line(t('uploads.manual'));
       return;
     }
-    u = await query();
-    if (!u) return;
-    if (u.ok) {
-      out.line(t('uploads.fixed', { path: u.dir }));
-      return;
-    }
+    f = await query();
+    if (!f) return;
+    fixed = true;
   }
-  if (u.ok) out.line(t('uploads.ok', { path: u.dir }));
-  else await explainUploads({ t, out, style, u, dir, explained });
+  await tell();
+  const { files, oldest } = f.saved?.ok ? f.saved : {};
+  if (left && Number.isSafeInteger(files) && files > 0 && Number.isFinite(oldest)) {
+    out.line(t(files === 1 ? 'saved.leftOne' : 'saved.left', { n: files, path: savedDir(dir), date: day(oldest) }));
+  }
 }
 
-async function explainUploads({ t, out, style, u, dir, explained }) {
-  const mine = uploadsDir(dir);
-  const other = () => out.line(t('uploads.other', { why: u.message ?? u.code }));
+/** 2026-01-31, in this computer's time. */
+function day(ms) {
+  const d = new Date(ms);
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+}
+
+/** who: see whose(); mine: the folder itself (not with 'both', which is always about one above). */
+async function explainFolder({ t, out, style, u, who, mine, explained }) {
+  const off = t(`off.${who}`);
+  const tool = t(`tool.${who}`);
+  const other = () => out.line(t('uploads.other', { off, why: u.message ?? u.code }));
   const shown = (p) => typeof p === 'string' && !CONTROL_CHARS.test(p);
   switch (u.code) {
     case 'above_writable':
@@ -1076,25 +1120,25 @@ async function explainUploads({ t, out, style, u, dir, explained }) {
       // folder the service checked any more, or no answer in time). Nothing more is claimed about
       // whatever is at that path now, and no command (it could hit something else).
       if (!shown(u.path)) return other();
-      out.line(t('uploads.writable', { path: u.path }));
+      out.line(t('uploads.writable', { off, path: u.path }));
       if (!explained) out.line(style.dim(t('uploads.writableWhy')));
       return out.line(t('uploads.manual'));
     case 'above_owner':
     case 'above_not_dir':
-      return shown(u.path) ? out.line(t('uploads.notMine', { path: u.path })) : other();
+      return shown(u.path) ? out.line(t('uploads.notMine', { off, path: u.path })) : other();
     case 'above_unknown':
-      return shown(u.path) ? out.line(t('uploads.unknown', { path: u.path })) : other();
+      return shown(u.path) ? out.line(t('uploads.unknown', { off, path: u.path })) : other();
     case 'not_private':
-      return out.line(t('uploads.notPrivate', { path: mine }));
+      return out.line(t('uploads.notPrivate', { off, path: mine }));
     case 'not_usable': {
       // Only for the very directory the service checked, at the configured path, still private.
       const me = process.getuid?.();
       const fh = me && me !== 0 && u.path === mine ? await openNamed(mine, u, (st) => Number(st.uid) === me && (Number(st.mode) & 0o077) === 0) : null;
       closeSoon(fh);
-      return fh ? out.line(t('uploads.notUsable', { path: mine, cmd: shellJoin(['chmod', '700', '--', mine]) })) : other();
+      return fh ? out.line(t('uploads.notUsable', { tool, path: mine, cmd: shellJoin(['chmod', '700', '--', mine]) })) : other();
     }
     case 'missing':
-      return out.line(t('uploads.missing', { path: mine }));
+      return out.line(t('uploads.missing', { tool, path: mine }));
     default:
       return other();
   }

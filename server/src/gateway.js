@@ -171,10 +171,11 @@ export class Gateway extends EventEmitter {
 
   /**
    * Run a tool in the browser. `session`: which client session it comes from, for the extension.
+   * `fromFile`: type's text comes from a file, so nothing of it may be in the answer (SPEC §5.2).
    * `onSent`: called once the call goes out (at once, unless a large message is being sent).
    * @returns {Promise<{ ok: true, data: any } | { ok: false, error: { code: string, message: string } }>}
    */
-  call(tool, args, timeoutMs, { session, connection, fragments = false, signal, onSent } = {}) {
+  call(tool, args, timeoutMs, { session, connection, fragments = false, fromFile = false, signal, onSent } = {}) {
     if (!this.#browser) {
       return Promise.reject(new GatewayError('no_browser', 'No browser is connected.'));
     }
@@ -182,7 +183,7 @@ export class Gateway extends EventEmitter {
     if (connection !== undefined && connection !== this.#browser) {
       return Promise.reject(new GatewayError('disconnected', 'The browser connection changed while cctether was preparing the call, so nothing was run.'));
     }
-    return this.#browser.call(tool, args, timeoutMs, { session, fragments, signal, onSent });
+    return this.#browser.call(tool, args, timeoutMs, { session, fragments, fromFile, signal, onSent });
   }
 
   async close() {
@@ -409,16 +410,16 @@ export class BrowserConnection extends EventEmitter {
   /**
    * Run a tool in the browser. `fragments`: the call is sent in fragments if it is bigger than one
    * (upload_file only; the caller checked that the extension takes them). `signal` (an
-   * AbortSignal, upload_file only): the client cancelled. Before the whole call is out, it is
-   * not sent (or, part sent, the connection is dropped); after, the extension is told, and the
-   * answer says whether it stopped in time.
+   * AbortSignal): the client cancelled. Before the whole call is out, it is not sent (or, part
+   * sent, the connection is dropped); after, the extension is told, and the answer says whether it
+   * stopped in time (upload_file only).
    */
-  call(tool, args, timeoutMs, { session, fragments = false, signal, onSent } = {}) {
+  call(tool, args, timeoutMs, { session, fragments = false, fromFile = false, signal, onSent } = {}) {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       if (this.#closed || this.#leaving) return reject(new GatewayError('disconnected', 'The browser disconnected. Nothing was run.'));
       if (signal?.aborted) return reject(cancelledError());
-      const text = JSON.stringify({ t: 'call', id, tool, args, session });
+      const text = JSON.stringify({ t: 'call', id, tool, args, session, ...(fromFile && { fromFile: true }) });
       let plain = null;
       let slices = null;
       try {

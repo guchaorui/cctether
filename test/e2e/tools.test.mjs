@@ -248,6 +248,8 @@ test('tool names and arguments match the server definitions', async () => {
     for (const t of TOOLS) {
       // serverOnly arguments are handled by the service and never reach the extension.
       const props = Object.keys(t.inputSchema.properties).filter((k) => !(t.serverOnly ?? []).includes(k));
+      // `save` is what the service makes of `save_as`: Claude's arguments don't have it.
+      if (t.name === 'evaluate') props.push('save');
       assert.deepEqual([...ext.TOOL_ARGS[t.name]].sort(), props.sort(), `arguments of ${t.name}`);
       // How long the service waits for an answer: the extension's deadlines count on it.
       const file = (chars) => ({ files: [{ data: 'A'.repeat(chars) }, { data: 'AAAA' }] });

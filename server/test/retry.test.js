@@ -2,7 +2,7 @@
 // answers of the service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RETRY_KINDS, TRY_AGAIN, looksOnly, retryAdvice } from '../src/retry.js';
+import { RETRY_KINDS, TRY_AGAIN, isQuiet, looksOnly, retryAdvice } from '../src/retry.js';
 import { TOOLS, TOOL_NAMES } from '../src/tools.js';
 import { createMcpSession } from '../src/mcp.js';
 import { GatewayError } from '../src/gateway.js';
@@ -10,6 +10,8 @@ import { GatewayError } from '../src/gateway.js';
 const ACT = /^It may already have taken effect\. Look at the page first \(read_page or screenshot\) and repeat it only if nothing changed\.$/;
 const TABS = /^It may have happened already\. Look at list_tabs first/;
 const TABS_AND_PAGE = /^It may have happened already\. Look at list_tabs and at the page \(read_page or screenshot\) first/;
+const SAVED = /^The script may have run, and its text may have been saved: see whether the file "tunnel-token" is in cctether's saved directory \(don't print it\) before you run it again\. If it isn't there, a secret that is shown only once may have to be made anew\.$/;
+const FROM_FILE = /^All of the text, or part of it, may have been typed already\. Don't look with screenshot or read_page: .* Ask the user what is there, or have evaluate answer with true or false only, and repeat the call only if nothing was typed\.$/;
 const CLEARED = /may have been cleared already: try again without `clear` first/;
 
 // Every tool, with arguments that the browser would accept: [arguments, only looks, advice].
@@ -31,14 +33,14 @@ const EXPECTED = {
   resize_viewport: [[{ width: 400 }, false, TRY_AGAIN]],
   set_color_scheme: [[{ scheme: 'dark' }, false, TRY_AGAIN]],
   click: [[{ ref: 1 }, false, ACT]],
-  type: [[{ text: 'a' }, false, ACT]],
+  type: [[{ text: 'a' }, false, ACT], [{ file: 'secret.txt', submit: true }, false, FROM_FILE]],
   press_key: [[{ key: 'Enter' }, false, ACT]],
   scroll: [[{ direction: 'down' }, false, /^It may have scrolled already\. Look where the page is first \(screenshot\)\.$/]],
   hover: [[{ ref: 1 }, false, ACT]],
   drag: [[{ from: { ref: 1 }, to: { ref: 2 } }, false, ACT]],
   select_option: [[{ ref: 1, value: 'a' }, false, ACT]],
   wait_for: [[{ text: 'a' }, true, TRY_AGAIN]],
-  evaluate: [[{ expression: '1' }, false, ACT]],
+  evaluate: [[{ expression: '1' }, false, ACT], [{ file: 'a.js' }, false, ACT], [{ expression: '1', save_as: 'tunnel-token' }, false, SAVED], [{ file: 'a.js', save_as: 'tunnel-token' }, false, SAVED]],
   upload_file: [[{ files: ['a.pdf'], tab: 1, origin: 'https://example.com' }, false, /^The files may or may not have been given to the page: check the page/]],
   console_messages: [[{}, true, TRY_AGAIN], [{ clear: false }, true, TRY_AGAIN], [{ clear: true }, false, CLEARED]],
   network_requests: [[{ id: 3 }, true, TRY_AGAIN], [{ clear: true }, false, CLEARED]],
@@ -68,7 +70,11 @@ test('an unknown tool and odd arguments get the careful advice', () => {
     assert.match(retryAdvice(tool, {}), ACT);
     assert.equal(looksOnly(tool, {}), false);
   }
+  // The name of a file is repeated only if it is one (the shim gets the arguments unchecked).
+  for (const save_as of ['', 'a b', '../x', 'x'.repeat(65), 5, null, ['a'], { a: 1 }]) assert.match(retryAdvice('evaluate', { save_as }), /: see whether the file is in cctether's saved directory/);
   for (const args of [undefined, null, 'x', 7]) {
+    assert.match(retryAdvice('evaluate', args), ACT);
+    assert.match(retryAdvice('type', args), ACT);
     assert.equal(retryAdvice('read_page', args), TRY_AGAIN);
     assert.match(retryAdvice('navigate', args), TABS);
     assert.equal(retryAdvice('network_requests', args), TRY_AGAIN);
@@ -97,6 +103,7 @@ test('a call without an answer: "try again" only where a second run does no harm
     for (const [tool, cases] of Object.entries(EXPECTED)) {
       if (tool === 'upload_file') continue; // its own path, in mcp.test.js
       for (const [args] of cases) {
+        if (isQuiet(tool, args) || args.file) continue; // they read and write files: save-as.test.js
         const text = await call(tool, args);
         assert.ok(text.startsWith(e.message), text);
         assert.ok(text.endsWith(` ${retryAdvice(tool, args)}`), `${tool}: ${text}`);

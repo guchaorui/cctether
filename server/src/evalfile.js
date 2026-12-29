@@ -135,7 +135,6 @@ export async function expandEvalFile(args, dir) {
     const { text } = await readEvalFile(file, dir);
     return { args: { ...rest, expression: text } };
   } catch (e) {
-    if (e instanceof EvalFileError) return { error: e.message };
-    throw e;
+    return { error: e instanceof EvalFileError ? e.message : `The script couldn't be read (${e.code || 'error'}).` };
   }
 }

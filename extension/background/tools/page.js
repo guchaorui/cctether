@@ -9,6 +9,7 @@ import { notInMarker } from '../words.js';
 import { isCareful } from '../careful.js';
 import { drawSketch } from './sketch.js';
 import { exceptionToText } from './format.js';
+import { SAVE_URL, textOf, threw } from './save.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
   inTurn,
@@ -1754,6 +1755,7 @@ function carefulResult(o, show) {
 
 export async function evaluate(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
+  const { save = false } = args; // its text goes into a file: it is in `value` and nowhere else (save.js)
   const world = args.world ?? 'page';
   const group = `cctether-eval-${++evalSeq}`;
   const uniqueContextId = await scriptContext(ctx, world);
@@ -1762,12 +1764,12 @@ export async function evaluate(ctx, args) {
   if (Date.now() > deadline) throw tooLateError();
   const timeoutMs = Math.max(1, Math.min(args.timeout_ms ?? 10000, deadline - Date.now()));
   const params = {
-    expression: args.expression,
+    expression: save ? `${args.expression}\n//# sourceURL=${SAVE_URL}` : args.expression,
     uniqueContextId,
     replMode: true,
     awaitPromise: true,
     returnByValue: false,
-    generatePreview: !isCareful(tab.id), // of what it throws
+    generatePreview: !save && !isCareful(tab.id), // of what it throws
     userGesture: true,
     timeout: timeoutMs,
     objectGroup: group,
@@ -1778,6 +1780,7 @@ export async function evaluate(ctx, args) {
     if (s.taken || !t.shared) return takenAway(s);
     // Chrome may hold everything for the page back then (see scriptContext).
     if (underWay(now)) return new ToolError('timeout', say`The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page ("${at(t.url, 300)}"), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
+    if (save) return new ToolError('timeout', say`The script did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Nothing was saved, but what it has done by now stays done: before you run it again with a larger timeout_ms, think of what a second run does. A secret that is shown only once may have to be made anew.`);
     return new ToolError('timeout', say`The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
   };
   let r;
@@ -1794,9 +1797,11 @@ export async function evaluate(ctx, args) {
     if (e instanceof CdpError && Date.now() - t0 >= timeoutMs * 0.9) throw await timeoutError();
     throw e;
   }
-  const dialogResult = (d) => ({
-    content: [text(say`The expression opened a JavaScript ${own(d.type)} dialog (${q(d.message, 200)}), so its result is not available. The page is frozen until the dialog is closed: call handle_dialog.`)],
-  });
+  const dialogResult = (d) => {
+    if (save) throw new ToolError('dialog_open', say`Nothing was saved: ${describeDialog(d)} opened while the script ran, so what the script gives is lost. ${dialogHint(d)} The script goes on after that.`);
+    return { content: [text(d.quiet ? say`The expression opened ${describeDialog(d)}, so its result is not available. ${dialogHint(d)}`
+      : say`The expression opened a JavaScript ${own(d.type)} dialog (${q(d.message, 200)}), so its result is not available. The page is frozen until the dialog is closed: call handle_dialog.`)] };
+  };
   if (r.dialog) return dialogResult(r.dialog);
   let res = r.value;
   let awaited = false;
@@ -1808,7 +1813,7 @@ export async function evaluate(ctx, args) {
       if (left <= 0) throw await timeoutError();
       let ar;
       try {
-        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: !isCareful(tab.id) }, { timeoutMs: left }));
+        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: !save && !isCareful(tab.id) }, { timeoutMs: left }));
       } catch (e) {
         if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
         if (isContextGone(e)) throw navigatedError();
@@ -1818,6 +1823,11 @@ export async function evaluate(ctx, args) {
       res = ar.value;
       awaited = true;
     }
+    if (res.exceptionDetails && save) {
+      if (!res.exceptionDetails.exception && /terminat/i.test(res.exceptionDetails.text ?? '')) throw await timeoutError(); // (nothing was thrown)
+      if (!awaited && nameTaken(res.exceptionDetails)) throw new ToolError('js_error', say`Nothing was run or saved: the script declares a name that is taken. ${NAME_TAKEN}`);
+      throw threw(res.exceptionDetails, { awaited });
+    }
     if (res.exceptionDetails) {
       const msg = exceptionToText(res.exceptionDetails, { whole: isCareful(tab.id) });
       if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw await timeoutError();
@@ -1825,6 +1835,7 @@ export async function evaluate(ctx, args) {
       throw new ToolError('js_error', say`The expression threw an error.\n${untrusted(msg)}`);
     }
     const o = res.result;
+    if (save) return { content: [], value: textOf(o) };
     if (isCareful(tab.id)) return { content: [text(carefulResult(o, ctx.showFor(tab.id)))] };
     let type = o.subtype && o.subtype !== 'null' ? o.subtype : o.type;
     if (o.subtype === 'null') type = 'null';

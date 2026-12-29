@@ -617,7 +617,7 @@ test('setup and check point out a group-writable folder above the uploads folder
   const sb = await sandbox(t, { systemd: false, claude: false });
   const first = await sb.setup({ yes: true, mode: 'local' });
   assert.equal(first.code, 0, first.out);
-  assert.match(first.out, new RegExp(`upload_file can use its folder: ${sb.dir}/uploads`));
+  assert.match(first.out, new RegExp(`✓ upload_file and save_as can use their folders in ${sb.dir}: uploads, saved\\n`));
   const mode = (p) => statSync(p).mode & 0o7777;
   // Like ~/.config on Debian and Ubuntu: the folders above, writable by the group.
   chmodSync(sb.root, 0o770);
@@ -626,7 +626,8 @@ test('setup and check point out a group-writable folder above the uploads folder
   // --yes: says so and prints the command, changes nothing; not a failure.
   const y = await sb.setup({ yes: true, mode: 'local' });
   assert.equal(y.code, 0, y.out);
-  assert.match(y.out, new RegExp(`upload_file is off: others can change ${sb.root} too`));
+  assert.match(y.out, new RegExp(`upload_file and save_as are off: others can change ${sb.root} too, so files there could be swapped\\.`));
+  assert.equal((y.out.match(/are off|is off/g) ?? []).length, 1, 'one folder above keeps both from working: told once');
   assert.match(y.out, /umask 002/);
   assert.match(y.out, new RegExp(`To fix it, run:\\n\\s+chmod go-w -- ${sb.root}`));
   assert.equal(mode(sb.root), 0o770);
@@ -651,7 +652,7 @@ test('setup and check point out a group-writable folder above the uploads folder
   assert.match(a.prompts[1], new RegExp(`chmod go-w -- ${sb.dir}`));
   assert.equal(mode(sb.root), 0o750);
   assert.equal(mode(sb.dir), 0o750);
-  assert.match(a.out, new RegExp(`Done\\. upload_file can use its folder now: ${sb.dir}/uploads`));
+  assert.match(a.out, new RegExp(`Done\\. upload_file and save_as can now use their folders in ${sb.dir}: uploads, saved\\n`));
   assert.equal((a.out.match(/umask 002/g) ?? []).length, 1, 'the explanation once');
 });
 
@@ -667,7 +668,8 @@ test('the uploads report: what it offers, and what it never touches', async (t) 
     const asked = [];
     await uploadsReport({
       t: tx, style, dir, out: { line: (l) => lines.push(l) },
-      ask: async (q) => { asked.push(q); return ask(q); }, query: async () => answers.shift() ?? null,
+      // As a service older than 0.17.0 answers, which has no `saved`.
+      ask: async (q) => { asked.push(q); return ask(q); }, query: async () => (answers.length ? { ok: true, uploads: answers.shift() } : null),
     });
     return { out: lines.join('\n'), asked };
   };
@@ -740,6 +742,73 @@ test('the uploads report: what it offers, and what it never touches', async (t) 
   // An answer of the wrong shape is no answer.
   assert.deepEqual(await run(conf, [{ ok: false, code: 'cant_bind', message: { toString: 1 } }]), { out: '', asked: [] });
   assert.deepEqual(await run(conf, [{ ok: true, dir: 5 }]), { out: '', asked: [] });
+});
+
+test('the uploads report: what upload_file and save_as share is told once, the rest one by one', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root');
+  if (process.platform !== 'linux') return t.skip('the fix is offered on Linux only');
+  const { createText, MESSAGES } = await import('../src/text.js');
+  const { createStyle } = await import('../src/setup.js');
+  const style = createStyle(false);
+  const run = async (dir, answers, { ask = null, left = true, lang = 'en' } = {}) => {
+    const lines = [];
+    await uploadsReport({ t: createText(lang, style), style, dir, out: { line: (l) => lines.push(l) }, ask, left, query: async () => answers.shift() ?? null });
+    for (const l of lines) assert.doesNotMatch(l, /\{\w+\}|undefined|NaN/, l);
+    return lines;
+  };
+  const here = mkdtempSync(join(tmpdir(), 'cct-rep2-'));
+  t.after(() => rmSync(here, { recursive: true, force: true }));
+  const conf = join(here, 'conf');
+  const ok = (name, more) => ({ ok: true, dir: join(conf, name), ...more });
+  const fine = { uploads: ok('uploads'), saved: ok('saved', { files: 0, oldest: null }) };
+  const own = { ok: false, code: 'not_private', message: 'm' };
+  const both = `✓ upload_file and save_as can use their folders in ${conf}: uploads, saved`;
+  assert.deepEqual(await run(conf, [fine]), [both]);
+  // Each its own: one line for each.
+  assert.deepEqual(await run(conf, [{ ...fine, saved: own }]), [
+    `✓ upload_file can use its folder: ${conf}/uploads`,
+    `! save_as is off: ${conf}/saved should be a plain folder only you can use (mode 700). Look at what’s in it, move it away, and restart the service: it makes a new one.`,
+  ]);
+  assert.deepEqual((await run(conf, [{ uploads: { ...own, code: 'missing' }, saved: { ...own, code: 'missing' } }])).map((l) => l.split(':')[0]), ['! upload_file’s folder isn’t there', '! save_as’s folder isn’t there']);
+  assert.deepEqual(await run(conf, [{ saved: { ok: true, dir: 5 }, uploads: ok('uploads') }]), [`✓ upload_file can use its folder: ${conf}/uploads`], 'an answer that makes no sense is none');
+  // The same thing above: once, whichever it is.
+  for (const [code, re] of [['above_owner', /^! upload_file and save_as are off: \/srv can be changed/], ['above_unknown', /^! upload_file and save_as are off in the background service: its sandbox/], ['cant_bind', /^! upload_file and save_as are off: m$/]]) {
+    const u = { ok: false, code, message: 'm', ...(code !== 'cant_bind' && { path: '/srv' }) };
+    const lines = await run(conf, [{ uploads: u, saved: { ...u } }]);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], re);
+  }
+  // Above, and one's own: both are told at once, also without asking.
+  chmodSync(here, 0o770);
+  const st = statSync(here, { bigint: true });
+  const above = { ok: false, code: 'above_writable', level: 2, path: here, dev: String(st.dev), ino: String(st.ino), message: 'm' };
+  for (const [answer, first, second] of [[{ uploads: above, saved: own }, 'upload_file', 'save_as'], [{ uploads: own, saved: above }, 'save_as', 'upload_file']]) {
+    for (const ask of [null, async () => false]) {
+      const lines = await run(conf, [answer], { ask });
+      assert.ok(lines[0].startsWith(`! ${first} is off: others can change ${here} too`), lines[0]);
+      assert.match(lines.at(-2), /chmod go-w -- /);
+      assert.ok(lines.at(-1).startsWith(`! ${second} is off: ${conf}/`), lines.at(-1));
+    }
+  }
+  // Repaired for the one, and the other has its own trouble.
+  assert.deepEqual((await run(conf, [{ uploads: above, saved: own }, { uploads: above, saved: own }, { uploads: ok('uploads'), saved: own }], { ask: async () => true })).slice(-2).map((l) => l.split(': ').slice(0, 2).join(': ')), [
+    '✓ Done. upload_file can use its folder now: ' + join(conf, 'uploads'), `! save_as is off: ${conf}/saved should be a plain folder only you can use (mode 700). Look at what’s in it, move it away, and restart the service`]);
+  assert.equal(statSync(here).mode & 0o777, 0o750);
+  // What is still there: how much and since when, only for check, only with a proper number.
+  const oldest = new Date(2026, 0, 2, 23, 59).getTime();
+  const left = (files, o = oldest) => [{ ...fine, saved: ok('saved', { files, oldest: o }) }];
+  assert.deepEqual(await run(conf, left(3)), [both, `· 3 files saved with save_as are still in ${conf}/saved, the oldest from 2026-01-02. They may hold secrets: delete the ones nobody needs any more.`]);
+  assert.deepEqual(await run(conf, left(1)), [both, `· A file saved with save_as is still in ${conf}/saved, from 2026-01-02. It may hold a secret: delete it if nobody needs it any more.`]);
+  assert.deepEqual(await run(conf, left(3), { lang: 'zh' }), [
+    `✓ upload_file（上传文件）和 save_as（把值存成文件）都能用自己的文件夹：${conf} 里的 uploads 和 saved`,
+    `· 用 save_as 存下的文件还有 3 个在 ${conf}/saved，最早的是 2026-01-02 存的。里面可能有密钥，用不着的请删掉。`,
+  ]);
+  for (const answers of [left(0), left('3'), left(-1), left(3, null), left(3, 'x')]) assert.deepEqual(await run(conf, answers), [both]);
+  assert.deepEqual(await run(conf, left(3), { left: false }), [both]);
+  // The same texts in both languages, with the same blanks.
+  const blanks = (s) => (s.match(/\{\w+\}/g) ?? []).sort();
+  assert.deepEqual(Object.keys(MESSAGES.zh).sort(), Object.keys(MESSAGES.en).sort());
+  for (const k of Object.keys(MESSAGES.en).filter((x) => /^(uploads|saved|off|tool)\./.test(x))) assert.deepEqual(blanks(MESSAGES.zh[k]), blanks(MESSAGES.en[k]), k);
 });
 
 test('setup: answers that make no sense to the uploads question count as no, and setup goes on', async (t) => {

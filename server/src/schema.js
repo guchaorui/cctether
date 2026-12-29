@@ -27,7 +27,7 @@ export function validate(schema, value, path = 'arguments') {
   if (typeof value === 'string') {
     if (schema.minLength !== undefined && value.length < schema.minLength) return `${path} is too short`;
     if (schema.maxLength !== undefined && value.length > schema.maxLength) return `${path} is too long (max ${schema.maxLength})`;
-    if (schema.pattern && !new RegExp(schema.pattern).test(value)) return `${path} has the wrong format`;
+    if (schema.pattern && !new RegExp(schema.pattern).test(value)) return `${path} has the wrong format (it must match ${schema.pattern})`;
   }
   if (Array.isArray(value)) {
     if (schema.minItems !== undefined && value.length < schema.minItems) return `${path} needs at least ${schema.minItems} item${schema.minItems === 1 ? '' : 's'}`;

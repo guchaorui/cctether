@@ -177,12 +177,14 @@ export function endedWhy(s, { shared = true } = {}) {
 /** "a JavaScript confirm dialog saying "…"" */
 export function describeDialog(d) {
   const what = d.type === 'beforeunload' ? say`a "Leave site?" (beforeunload) dialog` : say`a JavaScript ${own(d.type)} dialog`;
-  return say`${what}${d.message ? say` saying ${q(d.message, 300)}` : ''}`;
+  const says = d.quiet ? say` (what it says is left out: a call with \`file\` or \`save_as\` has just run in this tab or the one that opened it, and its text could be in it)`
+    : d.message ? say` saying ${q(d.message, 300)}` : '';
+  return say`${what}${d.type === 'beforeunload' && d.quiet ? '' : says}`;
 }
 
 export function dialogHint(d) {
   const how = d.type === 'prompt' ? say`accept: true with text for the answer, or accept: false` : say`accept: true or false`;
-  return say`The page is frozen until it is closed: call handle_dialog first (${how}).`;
+  return say`The page is frozen until it is closed: call handle_dialog first (${how}).${d.quiet && d.type !== 'beforeunload' ? say` If you can't tell what it asks, let the user answer it.` : ''}`;
 }
 
 /** The error every tab tool (except handle_dialog) throws while a JS dialog is open. */
@@ -190,6 +192,79 @@ export function dialogError(tabId, d) {
   const desc = describeDialog(d);
   return new ToolError('dialog_open', say`${capital(desc)} is open in tab ${tabId}. ${dialogHint(d)}`);
 }
+
+/**
+ * What a page says while a quiet call (said.js) acts on its tab, or right after, can have the text in it that is
+ * not to be told. So of a dialog that opens then, of an error that nobody caught and of what Chrome itself writes to
+ * the console, only the kind is kept: from when the call begins to act until HUSH_MS after its end, and as long as
+ * such a dialog is open and HUSH_MS more, as the next one often says the same. By tab, as the user can pause in
+ * between, which ends the session. spans: all those times, not only the last one: whenever cctether is attached anew,
+ * Chrome tells the errors of the page once more, each with the time when it happened. now: the last of them, if it is
+ * this tab's own. holds: the calls, and the open dialog, that keep it going.
+ * @typedef {{ from: number, to: number, shared?: true }} Span shared: another tab goes by it, too (opensHushed)
+ * @type {Map<number, { holds: number, spans: Span[], now: Span | null, dialogOver: (() => void) | null, asked: number }>}
+ */
+const hushes = new Map();
+const HUSH_MS = 3000;
+const SPANS_MAX = 100;
+const newHush = (spans = []) => ({ holds: 0, spans, now: null, dialogOver: null, asked: 0 });
+const active = (t) => ({ from, to }) => t >= from && t < to;
+/** Was, or is, this tab hushed at that time? */
+const hushedAt = (tabId, t = Date.now()) => !!hushes.get(tabId)?.spans.some(active(t));
+/** A quiet call begins to act on this tab. Returns what to call once it is over. */
+export function hush(tabId) {
+  if (!hushes.has(tabId)) hushes.set(tabId, newHush());
+  const h = hushes.get(tabId);
+  if (!h.now || h.now.to <= Date.now() || (h.now.shared && !h.holds)) {
+    h.now = { from: Date.now(), to: 0 };
+    h.spans = [...h.spans, h.now].slice(-SPANS_MAX);
+  }
+  h.now.to = Infinity;
+  h.holds++;
+  return () => {
+    h.holds--;
+    if (!h.holds) h.now.to = Date.now() + HUSH_MS;
+  };
+}
+/** A dialog opens on a hushed tab. */
+function hushDialog(tabId) {
+  const over = hush(tabId);
+  dialogOver(tabId);
+  hushes.get(tabId).dialogOver = over;
+}
+function dialogOver(tabId) {
+  const h = hushes.get(tabId);
+  if (!h?.dialogOver) return;
+  h.dialogOver();
+  h.dialogOver = null;
+  h.asked = Date.now();
+}
+/** Has such a dialog been open in this tab since then? (The session it was in can be over by now.) */
+export function quietDialogSince(tabId, t) {
+  const h = hushes.get(tabId);
+  return !!h && (!!h.dialogOver || h.asked >= t);
+}
+/**
+ * If one was open when the last session of the tab ended, Chrome tells the new one nothing of it. But the page
+ * answers nothing as long as it is open, however long that takes.
+ */
+function awaitDialogOver(s) {
+  if (!hushes.get(s.tabId)?.dialogOver) return;
+  chrome.debugger.sendCommand({ tabId: s.tabId }, 'Page.getFrameTree').then(() => { if (!s.closed && !s.dialog) dialogOver(s.tabId); }, () => {});
+}
+/**
+ * A hushed tab opens a window: Chrome makes the tab for it a moment later (and doesn't tell reliably from which one).
+ * That one is hushed as long as the first one is from now, and for no quiet call that is made there later.
+ */
+const OPENING_MS = 1000;
+let opening = { spans: [], until: 0 };
+function opensHushed(tabId) {
+  const now = Date.now();
+  const spans = hushes.get(tabId)?.spans.filter(active(now)) ?? [];
+  for (const s of spans) s.shared = true;
+  if (spans.length) opening = { spans: [...new Set([...(now < opening.until ? opening.spans : []), ...spans])], until: now + OPENING_MS };
+}
+const LEFT_OUT = '(what it says is left out: a call with `file` or `save_as` had just run in this tab or the one that opened it, and its text could be in it)';
 
 const NET_TYPES = {
   Document: 'document', XHR: 'xhr', Fetch: 'fetch', Script: 'script', Stylesheet: 'stylesheet',
@@ -253,7 +328,7 @@ export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
 
 /** Only what is known here. Whether trying again is safe depends on the tool: tools/index.js. */
 function noAnswerError(ms, what) {
-  const e = new ToolError('timeout', ms < 1000 ? say`The time for this call ran out before the page answered (${what}).` : say`The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
+  const e = new ToolError('timeout', ms < 1000 ? say`The time for this call ran out before the page answered (${own(what)}).` : say`The page did not answer within ${Math.round(ms / 100) / 10} s (${own(what)}).`);
   e.noAnswer = true;
   return e;
 }
@@ -372,6 +447,27 @@ class TabSession {
 
   newDialogSignal() {
     this.dialogSignal = new Promise((r) => { this.resolveDialog = r; });
+  }
+
+  dialogGone() {
+    this.dialog = null;
+    dialogOver(this.tabId);
+  }
+
+  /** Does what the page says now, or said at that time, have to be left out (hush)? */
+  hushed(t) {
+    return hushedAt(this.tabId) || (t !== undefined && hushedAt(this.tabId, t));
+  }
+
+  /**
+   * This session as a quiet call sees it: in what the page library tells it, cctether's own words are marked, as in
+   * careful mode, but only for this call. Others that run on the tab at the same time get what they always get.
+   */
+  quietly() {
+    return new Proxy(this, {
+      get: (s, k) => (k === 'lib' ? (fn, args, o) => s.lib(fn, args, { ...o, quiet: true }) : typeof s[k] === 'function' ? s[k].bind(s) : s[k]),
+      set: (s, k, v) => { s[k] = v; return true; },
+    });
   }
 
   /** A call begins to use this session: until it leaves, neither idling nor freeMouse ends it. */
@@ -1020,9 +1116,9 @@ class TabSession {
    * functions report expected failures as { __error: { code, message } }. If the page's world
    * went away (a navigation), the call is tried again in the new one, unless `retry` is false.
    * check(): throws if the call must not go out after all; run right before it is sent.
-   * timeoutMs: for all of it. (Without that each step has its own time.)
+   * timeoutMs: for all of it. (Without that each step has its own time.) quiet: see quietly.
    */
-  async lib(fn, args = [], { timeoutMs = null, retry = true, check = null } = {}) {
+  async lib(fn, args = [], { timeoutMs = null, retry = true, check = null, quiet = false } = {}) {
     const end = timeoutMs == null ? Infinity : Date.now() + timeoutMs;
     const left = () => Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, end - Date.now()));
     for (let attempt = 0; ; attempt++) {
@@ -1036,7 +1132,7 @@ class TabSession {
         const r = await this.guardDialog(this.send('Runtime.callFunctionOn', {
           functionDeclaration: LIB_CALL,
           executionContextId: ctx,
-          arguments: [{ value: fn }, { value: args }, { value: isNew }, { value: isCareful(this.tabId) ? theMark() : null }],
+          arguments: [{ value: fn }, { value: args }, { value: isNew }, { value: isCareful(this.tabId) ? theMark() : null }, { value: quiet ? theMark() : null }],
           returnByValue: true,
           awaitPromise: true,
         }, { timeoutMs: end === Infinity ? DEFAULT_TIMEOUT_MS : Math.max(1, end - Date.now()) }));
@@ -1046,6 +1142,7 @@ class TabSession {
         const v = r.result?.value;
         if (v && typeof v === 'object' && v.__error) {
           const { code, message, list } = v.__error;
+          if (code === 'old_page') throw new ToolError(code, say`Not done: this page was opened before cctether was updated, and typing from a file needs it anew. Reload it (navigate with action: "reload"), then try again.`);
           if (code === 'careful') throw new ToolError(code, say`Not done: this page was opened before cctether was updated, and careful mode needs it anew. Reload it (navigate with action: "reload"), then try again.`);
           const err = new ToolError(code, Array.isArray(list) ? say`${message}\n${untrusted(join(list, '\n'))}` : message);
           err.fromPage = true; // the library's own answer: it ran, and says what happened
@@ -1125,6 +1222,10 @@ class TabSession {
       }
       case 'Runtime.exceptionThrown': {
         const d = p.exceptionDetails;
+        if (this.hushed(p.timestamp)) {
+          this.addConsole({ t: p.timestamp, level: 'error', source: this.sourceLabel(d.executionContextId), text: `Uncaught error ${LEFT_OUT}`, where: '' });
+          break;
+        }
         const entry = { t: p.timestamp, level: 'error', source: this.sourceLabel(d.executionContextId), text: exceptionToText(d), where: location(d.url, d.lineNumber, d.stackTrace) };
         this.addConsole(entry);
         if (needsPreview(d.exception)) this.track(this.withPreviews([d.exception]).then(([exception]) => { entry.text = capText(exceptionToText({ ...d, exception })); }));
@@ -1132,19 +1233,27 @@ class TabSession {
       }
       case 'Log.entryAdded': {
         const e = p.entry;
+        // (An error that nobody caught in a worker comes this way, too. The others are Chrome's own remarks, which
+        // quote what a field was given, and addresses that could not be loaded.)
+        if (this.hushed(e.timestamp)) {
+          this.addConsole({ t: e.timestamp, level: consoleLevel(e.level), source: 'browser', text: `${e.source === 'worker' ? 'Uncaught error' : 'Message'} ${LEFT_OUT}`, where: '' });
+          break;
+        }
         this.addConsole({ t: e.timestamp, level: consoleLevel(e.level), source: 'browser', text: e.text ?? '', where: location(e.url, e.lineNumber, e.stackTrace) });
         break;
       }
       case 'Page.javascriptDialogOpening': {
         this.dialogs++;
-        this.dialog = { type: p.type, message: p.message ?? '', url: p.url, defaultPrompt: p.defaultPrompt ?? '', since: Date.now() };
+        this.dialog = this.hushed() ? { type: p.type, message: '', url: '', defaultPrompt: '', since: Date.now(), quiet: true }
+          : { type: p.type, message: p.message ?? '', url: p.url, defaultPrompt: p.defaultPrompt ?? '', since: Date.now() };
+        if (this.dialog.quiet) hushDialog(this.tabId);
         const resolve = this.resolveDialog;
         this.newDialogSignal();
         resolve(this.dialog);
         break;
       }
       case 'Page.javascriptDialogClosed':
-        this.dialog = null;
+        this.dialogGone();
         if (this.dragLeft) this.freeMouse().catch(() => {}); // it had stopped the drag
         break;
       case 'Page.frameStartedNavigating':
@@ -1154,12 +1263,14 @@ class TabSession {
         break;
       case 'Inspector.targetCrashed':
         this.crashed = true;
+        dialogOver(this.tabId); // (Chrome doesn't tell that it is closed then)
         // Chrome ends the drag of a page that crashes, but this session takes no mouse events any more.
         if (this.dragAt) { this.dragAt = null; this.deaf = true; }
         break;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) {
           this.crashed = false;
+          if (!this.dialog) dialogOver(this.tabId); // one of the page before
           this.dragAt = null; // that page has gone, and Chrome has ended the drag with it
           this.cleared = false;
           this.mainFrameId = p.frame.id;
@@ -1546,6 +1657,7 @@ async function attach(tabId) {
     steps.push(s.send(...dragCancel(cut), { timeoutMs: ENABLE_TIMEOUT_MS })
       .then(() => { if (cutDrags.get(tabId) === cut) cutDrags.delete(tabId); }));
   }
+  awaitDialogOver(s);
   // If a dialog is already open, page-side enables hang until it closes: don't wait for them.
   await Promise.race([Promise.allSettled(steps), s.dialogSignal]);
   if (!s.mainFrameId && !s.closed) {
@@ -1889,7 +2001,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.sessionId || source.tabId === undefined) return; // child targets are not used
   const s = sessions.get(source.tabId);
   // (Also a link with target=_blank or a middle click. The tab for it comes a moment later.)
-  if (method === 'Page.windowOpen' || (method === 'Page.frameRequestedNavigation' && /^new(?:Tab|Window)$/.test(params?.disposition))) opensWindow(source.tabId);
+  if (method === 'Page.windowOpen' || (method === 'Page.frameRequestedNavigation' && /^new(?:Tab|Window)$/.test(params?.disposition))) {
+    opensWindow(source.tabId);
+    opensHushed(source.tabId);
+  }
   if (s && !s.closed) s.handleEvent(method, params ?? {});
   else releaseAgain(source.tabId);
 });
@@ -1905,11 +2020,17 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
+chrome.tabs.onCreated.addListener((tab) => {
+  if (Date.now() < opening.until && !hushes.has(tab.id)) hushes.set(tab.id, newHush(opening.spans));
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   comings.delete(tabId);
   dropSession(tabId, 'tab_closed');
   cutDrags.delete(tabId);
   unsettled.delete(tabId);
+  dialogOver(tabId); // (a tab that was opened from there can still go by it)
+  hushes.delete(tabId);
   notKept(tabId);
   // Also when onDetach already ended the session (and recorded its emulations): a closed tab
   // never leaves an entry behind. After the load, which could otherwise bring it back.

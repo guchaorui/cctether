@@ -1008,10 +1008,15 @@ async function typeInto(t, args) {
   if (!args.submit) {
     if (kind === 'date' || kind === 'field' || kind === 'rich') {
       try {
-        const v = await s.lib('valueOf', [{ pin }], { timeoutMs: 3000 });
-        if (v.empty && args.text.trim()) lines.push(say`It holds nothing now, so the page may not have taken the text: take a screenshot.`);
+        const v = await s.lib('valueOf', [{ pin, ...(t.quiet && { text: args.text }) }], { timeoutMs: 3000 });
+        if (t.quiet) lines.push(heldNote(v.held));
+        else if (v.empty && args.text.trim()) lines.push(say`It holds nothing now, so the page may not have taken the text: take a screenshot.`);
         else if (v.value != null) lines.push(say`Its value is now ${q(v.value, 200)}.`); // (none for a password)
-      } catch { /* ignore */ }
+      } catch {
+        // (An ordinary answer says nothing then. Here the comparison is all there is.)
+        if (t.quiet && s.dialog) return answer(s.dialog);
+        if (t.quiet) lines.push(heldNote('unknown'));
+      }
     }
     return answer();
   }
@@ -1019,7 +1024,10 @@ async function typeInto(t, args) {
   const w = s.navWatch();
   try {
     // Right before the key: nothing between this check and Enter.
-    await lastLook(t, 'checkFocus', { pin, when: 'before pressing Enter (the text was typed)' });
+    await lastLook(t, 'checkFocus', { pin, when: 'before pressing Enter (the text was typed)' }).catch((e) => {
+      if (e.fromPage && !String(e.said).includes('the text was typed')) e.add(say` The text was typed, but Enter was not pressed.`); // (the field is gone, say)
+      throw e;
+    });
     const r = await press(t, 'Enter', late(say`The text was typed, but Enter was not pressed`, say`Look at the page, then press it with press_key.`));
     lines.push(say`Pressed Enter.`);
     if (r.dialog) return answer(r.dialog);
@@ -1028,6 +1036,19 @@ async function typeInto(t, args) {
     return answer();
   } finally {
     w.stop();
+  }
+}
+
+/** For a text from a file: what the field holds now, as the page library compared it (heldNow). */
+function heldNote(held) {
+  switch (held) {
+    case 'same': return say`The field now holds exactly the text from the file.`;
+    case 'space': return say`The field now holds the text from the file, but some spaces or line breaks are different.`;
+    case 'more': return say`The field now holds the text from the file and something else besides: it may have been there before (pass \`clear\` to replace it), or the page has added it.`;
+    case 'cut': return say`The field now holds only the beginning of the text from the file: it may take no more than that.`;
+    case 'other': return say`What the field holds now is not the same as the text from the file: the page or the browser has changed it, or did not take it. (A field for a number or an address may only write it another way.) If it matters, look at the page.`;
+    case 'empty': return say`The field holds nothing now, so the page may not have taken the text. Look at the page.`;
+    default: return say`Whether the field took the text can't be told: cctether could not read what it holds now. Look at the page.`;
   }
 }
 
@@ -1106,7 +1127,7 @@ async function putText(t, args) {
   if (kind === 'date' && (args.text || args.clear)) {
     inTime(deadline, nothing);
     const r = await change(s, 'setDate', { ...o, text: args.text });
-    return { dialog: r.dialog, lines: [args.text ? say`Set ${desc} to ${either(given(args.text), say`the given value`)}.` : say`Cleared ${desc}.`] };
+    return { dialog: r.dialog, lines: [args.text ? say`Set ${desc} to ${t.quiet ? say`the text from the file` : either(given(args.text), say`the given value`)}.` : say`Cleared ${desc}.`] };
   }
   if (!args.text) return { lines: [say`Typed ${size} into ${to}.`] };
   const manyLines = /[\r\n]/.test(args.text);
@@ -1232,7 +1253,7 @@ async function pressText(t) {
     throw e;
   }
   const count = (c) => chars.filter((x) => x === c).length;
-  const keys = [[count('\n'), say`line break`, 'Enter'], [count('\t'), 'tab', say`the Tab key`]].filter(([n]) => n).map(([n, name, key]) => say`${plural(n, name)} as ${key}`);
+  const keys = [[count('\n'), say`line break`, say`Enter`], [count('\t'), say`tab`, say`the Tab key`]].filter(([n]) => n).map(([n, name, key]) => say`${plural(n, name)} as ${key}`);
   return { lines: [total ? say`Sent ${either(plural(total, 'character'), say`the text`)} to ${desc} as key presses${keys.length ? either(say` (${join(keys, ', ')})`, '') : ''}. cctether can't see what the program in the terminal did with them: take a screenshot.` : say`Typed ${either(say`0 characters`, say`the text`)} into ${desc}.`] };
 }
 

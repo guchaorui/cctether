@@ -9,6 +9,7 @@ import { shareTab, unshareTab, tabInfo, countSharedTabs, onSharedTabsChanged } f
 import { detachAll, releaseLeftovers, setDebuggerHooks, pendingEmulations, existingSession } from './debugger.js';
 import { withTimeout } from './tools/util.js';
 import { anyCareful, isCareful } from './careful.js';
+import { isQuiet } from './said.js';
 import { updateActionIcon } from './badge.js';
 
 const ALARM = 'cctether-check';
@@ -133,7 +134,7 @@ function onConnectedChange(connected) {
 
 // --- tool calls from the server ----------------------------------------------------------
 
-async function onCall(tool, args, { live = () => true, cancelled = () => false, session = null } = {}) {
+async function onCall(tool, args, { live = () => true, cancelled = () => false, session = null, fromFile = false } = {}) {
   // Both from before anything is awaited: the service's time runs since the call arrived, and a
   // pause from now on ends this call for good.
   const startedAt = Date.now();
@@ -148,30 +149,33 @@ async function onCall(tool, args, { live = () => true, cancelled = () => false, 
     return { ok: false, error: { code: 'paused', message: PAUSED_MESSAGES[settings.pausedReason] ?? PAUSED_MESSAGES.user } };
   }
   try {
-    const r = await runTool(tool, args, { paused, live, cancelled, sessionId: session, startedAt });
-    recordActivity(tool, r?.tab ?? null, true, null, args);
-    return { ok: true, data: { content: r.content } };
+    const r = await runTool(tool, args, { paused, live, cancelled, sessionId: session, startedAt, fromFile });
+    recordActivity(tool, r?.tab ?? null, true, null, args, r.quiet);
+    // (value: the text that evaluate's `save` is about, and in nothing else. See tools/index.js.)
+    return { ok: true, data: { content: r.content, ...(r.value !== undefined && { value: r.value }) } };
   } catch (e) {
     const known = e instanceof ToolError;
-    recordActivity(tool, e?.tab ?? null, false, known ? e.code : 'internal', args);
-    if (!known) log(`tool ${tool} failed`, e);
+    const quiet = e?.quiet || isQuiet(tool, args, fromFile);
+    recordActivity(tool, e?.tab ?? null, false, known ? e.code : 'internal', args, quiet);
+    if (!known) log(`tool ${tool} failed`, quiet ? e?.constructor?.name : e);
     if (known && e.code === 'paused') e.add(settings.paused ? ` ${RESUME}` : ' The user has resumed it since.');
     return {
       ok: false,
       error: known
         ? { code: e.code, message: e.message }
-        : { code: 'internal', message: `Unexpected error in the cctether extension${anyCareful() ? '' : `: ${e?.message ?? e}`}` },
+        : { code: 'internal', message: `Unexpected error in the cctether extension${quiet || anyCareful() ? '' : `: ${e?.message ?? e}`}` },
     };
   }
 }
 
-function recordActivity(tool, tab, ok, error, args = null) {
+/** quiet: only what was done and in which tab, as the page can have put the text of such a call into its title or address (said.js). */
+function recordActivity(tool, tab, ok, error, args = null, quiet = false) {
   let host = '';
   // An upload's entry keeps only the site Claude named (and cctether checked): a page that got
   // the files could put them in its title or address.
   const upload = tool === 'upload_file';
-  try { host = upload ? new URL(args?.origin).host : tab?.url ? new URL(tab.url).host : ''; } catch {}
-  const title = upload || isCareful(tab?.id) ? '' : String(tab?.title ?? '').slice(0, 200);
+  try { host = quiet ? '' : upload ? new URL(args?.origin).host : tab?.url ? new URL(tab.url).host : ''; } catch {}
+  const title = quiet || upload || isCareful(tab?.id) ? '' : String(tab?.title ?? '').slice(0, 200);
   const entry = { t: Date.now(), tool, tab: tab ? { id: tab.id, title, host } : null, ok };
   if (error) entry.error = error;
   activity = [entry, ...activity].slice(0, ACTIVITY_MAX);

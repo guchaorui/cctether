@@ -9,6 +9,7 @@
 // could stand beside a short word of the page's as its company): own(…) says that it is cctether's.
 // The page library (page-scripts.js) hands over plain strings. In careful mode it marks its own
 // words in them with something no page knows (useMark), and here the two are told apart again.
+// The same is used for a quiet call (isQuiet), whose answer has no word of the page's in it at all.
 // Tools that careful mode refuses (drag, upload_file and others, SPEC §5.2) may use plain strings.
 // No browser needed (server/test/careful.test.js).
 
@@ -17,6 +18,13 @@ import { filterText, hostOf, shorten, HIDDEN } from './words.js';
 export const TAG = /untrusted[\s\u00ad\u200b-\u200f\u2060\ufeff_-]*page[\s\u00ad\u200b-\u200f\u2060\ufeff_-]*content/gi;
 const withoutTag = (text) => text.replace(TAG, 'untrusted_page_content');
 const cutAt = (s, max) => (s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s);
+
+/**
+ * Is this a quiet call (SPEC §5.2)? It handles a text that is not to come into the conversation, and a page can
+ * repeat that anywhere: so its answer holds only what cctether and Claude itself have written.
+ * (handle_dialog can become one: tools/index.js.) fromFile: see runTool.
+ */
+export const isQuiet = (tool, args, fromFile) => (tool === 'type' ? fromFile === true : tool === 'evaluate' && args?.save === true);
 
 /** The library writes `${mark}<its words${mark}>`. */
 let mark = null;
@@ -32,18 +40,20 @@ export const withoutMarks = (text) => told(text).map(([, t]) => t).join('');
 
 /** A piece of text that is not cctether's. String() of it is what is said without careful mode. */
 class Theirs {
-  constructor(text, { max = Infinity, quoted = false, address = false, upper = false } = {}) {
-    Object.assign(this, { text: String(text ?? ''), max, quoted, address, upper });
+  constructor(text, { max = Infinity, quoted = false, address = false, upper = false, site = false } = {}) {
+    Object.assign(this, { text: String(text ?? ''), max, quoted, address, upper, site });
   }
 
   toString() {
-    const t = this.begins(cutAt(this.text, this.max));
+    const t = this.begins(cutAt(withoutMarks(this.text), this.max));
     return this.quoted ? JSON.stringify(t) : t;
   }
 
   /** It is judged whole, and only then cut: a key cut in two can begin with a word. */
-  careful({ show, cut } = {}) {
+  careful({ show, cut, quiet } = {}) {
     const text = withoutMarks(this.text);
+    if (quiet) return this.quoted ? JSON.stringify(text && HIDDEN) : text && HIDDEN;
+    if (this.site) return text;
     // cut: it may have been shortened before the tab was careful, and nothing tells what the last word was.
     const t = this.begins(this.address ? hostOf(text) : cut && text.includes('…') ? HIDDEN : shorten(filterText(text, show), this.max));
     return this.quoted ? JSON.stringify(t) : t;
@@ -55,7 +65,7 @@ class Theirs {
   }
 
   get plain() {
-    return !this.quoted && !this.address && this.max === Infinity;
+    return !this.quoted && !this.address && !this.site && this.max === Infinity;
   }
 }
 
@@ -90,7 +100,7 @@ class Either {
   }
 
   careful(how) {
-    return carefully(this.inCareful, how);
+    return carefully(how?.usual ? this.usual : this.inCareful, how);
   }
 }
 
@@ -172,6 +182,8 @@ export const cut = (text, max) => new Theirs(text, { max });
 export const code = (error) => (/^(?:net::)?ERR_[A-Z0-9_]{1,60}$/.test(error) ? own(error) : error);
 /** An address: in careful mode only its host is told. */
 export const at = (url, max) => new Theirs(url, { max, address: true });
+/** The name of a site by itself: told also in careful mode, but not by a quiet call (what was typed can be a part of it). */
+export const site = (host) => new Theirs(host, { site: true });
 /** With its first letter in upper case. */
 export function capital(text) {
   const [first, ...rest] = partOf(text);
@@ -184,5 +196,8 @@ export const untrusted = (text) => new Untrusted(text);
 /** For what careful mode doesn't tell. It is decided when the answer is handed over: the mode may be turned on until then. */
 export const either = (usual, inCareful) => new Said([new Either(usual, inCareful)]);
 
-/** The text as careful mode gives it. A plain string counts as the page's. how: { show, cut } */
+/**
+ * The text as careful mode gives it. A plain string counts as the page's. how: { show, cut }, and for a quiet call
+ * { quiet: true }: nothing of the page's is left; usual: the tab is not careful, so the rest is said as always.
+ */
 export const carefully = (text, how) => carefulParts(partOf(text ?? ''), how);

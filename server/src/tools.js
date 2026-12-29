@@ -2,6 +2,8 @@
 // arguments (extension/background/tools/). Keep names short and descriptions tight: every MCP
 // session pays for these tokens.
 
+import { SAVE_MAX_CHARS, SAVE_NAME } from './saved.js';
+
 const tab = { type: 'integer', description: 'Tab id from open_tab or list_tabs. Default: the tab this session uses; required once it has used more than one.' };
 const ref = { type: 'integer', minimum: 1, description: 'Element number from read_page (interactive mode) or find. Invalid after navigation, and once its table row or list item shows another record.' };
 const selector = { type: 'string', minLength: 1, maxLength: 2000, description: 'CSS selector (the first visible match, else the first match; in same-origin iframes if the page itself has no match).' };
@@ -32,6 +34,12 @@ const FILE_DESC = `Instead of expression: the name of a .js file in cctether's s
 /** upload_file's directory (type's `file` is read there, too); mcpToolList puts its path where UPLOADS_DIR is. */
 export const UPLOADS_DIR = '<uploads directory>';
 const NO_UPLOADS_DIR = '"uploads" in cctether\'s configuration directory';
+
+/** evaluate's `save_as`; mcpToolList puts the directory's path where SAVED_DIR is. */
+export const SAVED_DIR = '<saved directory>';
+const SAVE_DESC = `Put the text the script gives (at most ${SAVE_MAX_CHARS} characters) into a new private file of this name in ${SAVED_DIR}, not into the answer: for a token or key that another program needs. Have that program read the file, never print it, and delete it after use. Of an error in the script you get only its kind and place, so try the script on made-up data first.`;
+/** How much longer the service (not the extension) waits then: a long text takes a while on a slow line. */
+const SAVE_LINE_MS = 30_000;
 
 /** How long the service waits for upload_file: the transfer (its size) plus the extension's own 30 s. */
 export const uploadTimeoutMs = (a) => {
@@ -239,7 +247,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         text: { type: 'string', maxLength: 100000 },
-        file: { type: 'string', minLength: 1, maxLength: 255, description: `Instead of text: the name of a UTF-8 text file in cctether's uploads directory, ${UPLOADS_DIR}, to type what is in it (at most 100000 characters; one line break at its end is left out).` },
+        file: { type: 'string', minLength: 1, maxLength: 255, description: `Instead of text: the name of a UTF-8 text file in cctether's uploads directory, ${UPLOADS_DIR}, to type what is in it (at most 100000 characters; one line break at its end is left out). The answer doesn't show it.` },
         ref, selector,
         clear: { type: 'boolean', description: 'Delete the existing value first.' },
         submit: { type: 'boolean', description: 'Press Enter afterwards.' },
@@ -358,16 +366,17 @@ export const TOOLS = [
       properties: {
         expression: { type: 'string', minLength: 1, maxLength: 200000 },
         file: { type: 'string', minLength: 1, maxLength: 1000, description: FILE_DESC },
+        save_as: { type: 'string', pattern: SAVE_NAME, description: SAVE_DESC },
         world: { type: 'string', enum: ['page', 'isolated'] },
         timeout_ms: timeout(10000, 120000),
         tab,
       },
       additionalProperties: false,
     },
-    // Read by the service (mcp.js), which sends `expression` to the extension instead.
-    serverOnly: ['file'],
+    // For the service (mcp.js), which sends `expression`, and `save: true`, to the extension instead.
+    serverOnly: ['file', 'save_as'],
     annotations: DANGER,
-    timeoutMs: (a) => (a.timeout_ms ?? 10000) + 5000,
+    timeoutMs: (a) => (a.timeout_ms ?? 10000) + 5000 + (a.save ? SAVE_LINE_MS : 0),
   },
   {
     name: 'upload_file',
@@ -475,20 +484,19 @@ export function toolTimeoutMs(name, args) {
 
 /**
  * Tool list as sent in MCP tools/list; `scriptsDir`: the path to put in evaluate's `file`,
- * `uploadsDir`: in upload_file's description and type's `file`.
+ * `uploadsDir`: in upload_file's description and type's `file`, `savedDir`: in evaluate's `save_as`.
  */
-export function mcpToolList(scriptsDir = null, uploadsDir = null) {
+export function mcpToolList(scriptsDir = null, uploadsDir = null, savedDir = null) {
+  const dirs = [[SCRIPTS_DIR, scriptsDir], [UPLOADS_DIR, uploadsDir], [SAVED_DIR, savedDir]];
   return TOOLS.map(({ name, title, description, inputSchema, annotations }) => {
-    if (description.includes(UPLOADS_DIR)) description = description.replace(UPLOADS_DIR, uploadsDir ?? NO_UPLOADS_DIR);
-    let schema = inputSchema;
-    if (inputSchema.properties.file) {
-      const { file, ...props } = inputSchema.properties;
-      const [mark, dir] = file.description.includes(UPLOADS_DIR) ? [UPLOADS_DIR, uploadsDir] : [SCRIPTS_DIR, scriptsDir];
-      // Without the directory (the shim's fallback answers), there is no `file`.
-      schema = dir
-        ? { ...inputSchema, properties: { ...inputSchema.properties, file: { ...file, description: file.description.replace(mark, dir) } } }
-        : { ...inputSchema, properties: props };
+    description = description.replace(UPLOADS_DIR, () => uploadsDir ?? NO_UPLOADS_DIR);
+    const properties = {};
+    for (const [key, def] of Object.entries(inputSchema.properties)) {
+      const [mark, dir] = dirs.find(([m]) => def.description?.includes(m)) ?? [];
+      if (!mark) properties[key] = def;
+      // Without its directory (the shim's fallback answers), there is no such argument.
+      else if (dir) properties[key] = { ...def, description: def.description.replace(mark, () => dir) };
     }
-    return { name, title, description, inputSchema: schema, annotations: { title, ...annotations } };
+    return { name, title, description, inputSchema: { ...inputSchema, properties }, annotations: { title, ...annotations } };
   });
 }

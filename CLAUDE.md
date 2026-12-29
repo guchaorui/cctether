@@ -21,15 +21,15 @@
 ```
 extension/          浏览器插件：MV3，零依赖，不打包，用户能直接「加载已解压的扩展程序」
   background/       service worker：main.js → app.js（总调度）、connection.js + crypto.js（连接和加密）、
-                    tabs.js（标签组范围）、debugger.js（调试器）、netinfo.js（网络请求的脱敏和明细对应，纯函数）、page-scripts.js（在页面里跑的库，含同源 iframe）、words.js + vocab.js（小心模式：哪些字给出去，纯函数和词表）、said.js（每句话里哪些字是网页的）、careful.js（哪些标签页是小心的）、tools/（26 个工具；careful.js 是小心模式的唯一出口，sketch.js 画示意图）、badge.js（图标）
+                    tabs.js（标签组范围）、debugger.js（调试器）、netinfo.js（网络请求的脱敏和明细对应，纯函数）、page-scripts.js（在页面里跑的库，含同源 iframe）、words.js + vocab.js（小心模式：哪些字给出去，纯函数和词表）、said.js（每句话里哪些字是网页的）、careful.js（哪些标签页是小心的）、tools/（26 个工具；careful.js 是小心模式的唯一出口，sketch.js 画示意图，save.js 管 `save_as` 脚本的结果和报错）、badge.js（图标）
   popup/ options/   弹窗、设置页；文字全在 shared/strings.js（中英）
   shared/           contract.js（后台和界面之间的约定）、pairing.js（连接码）、i18n、ui.css
   icons/            图标；源文件和生成脚本是 scripts/icons.mjs
 server/             npm 包 cctether：bin/cctether.js 命令行；src/ 里 gateway（插件入口）、control（控制入口）、
-                    mcp、shim（cctether mcp）、listwatch（服务换版本后通知客户端工具清单变了）、daemon、protocol、config、tools（工具定义，唯一来源）、evalfile（evaluate 读脚本文件）、uploads（upload_file 和 `type` 的 `file` 读上传目录）、retry（没等到结果时该不该说「再试一次」）、logins（结果里网址的账号密码换掉）、
+                    mcp、shim（cctether mcp）、listwatch（服务换版本后通知客户端工具清单变了）、daemon、protocol、config、tools（工具定义，唯一来源）、evalfile（evaluate 读脚本文件）、uploads（upload_file 和 `type` 的 `file` 读上传目录）、saved（`evaluate` 的 `save_as` 写 `saved/`）、privatedir（这两个目录共用的检查）、retry（没等到结果时该不该说「再试一次」）、logins（结果里网址的账号密码换掉）、
                     setup（安装向导）、check（自检）、system（探测 npm/systemd/claude）、text（setup 和 check 的中英文案）
 test/e2e/           端到端测试：无界面 Chrome for Testing + 插件 + 服务；lib/ 是自写的 CDP 客户端和 Chrome 启动器。按主题分文件：
-                    mouse（点击）、pictures（截图和视口）、keyboard（打字、清空、终端）、loading（打开网页、等待）、reading（读页面）、links（带网址的正文、拆开的账号密码）、choosing（点得准：按钮的名字、`row`、旧编号）、careful（小心模式：每个工具在放满假密钥的页面上走一遍）、
+                    mouse（点击）、pictures（截图和视口）、keyboard（打字、清空、终端）、loading（打开网页、等待）、reading（读页面）、links（带网址的正文、拆开的账号密码）、choosing（点得准：按钮的名字、`row`、旧编号）、careful（小心模式：每个工具在放满假密钥的页面上走一遍）、saving（存进文件、从文件打字：回答里没有网页的字）、
                     sessions（多个会话、暂停、标签页范围）、ui（弹窗和设置页）、tools（其余工具）、warnings（Chrome 的警告页、打不开的网页）、fullstack、security、harness
 docs/               SPEC（施工图）、HANDOFF（交接）、install-mac.zh-CN.md（Mac 安装步骤）、
                     connect.md / connect.zh-CN.md（各种连法）、setup-with-claude.md / .zh-CN.md（让 Claude 帮别人装的提示词）、

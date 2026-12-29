@@ -1,7 +1,7 @@
 // Small helpers shared by the tool implementations.
 
 import { ToolError } from './errors.js';
-import { say, own, given, TAG } from '../said.js';
+import { say, site, given, TAG } from '../said.js';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -57,7 +57,7 @@ export function localNote(url) {
   let host;
   try { host = new URL(url).hostname; } catch { return ''; }
   if (!LOCAL_HOSTS.has(host) && !host.endsWith('.localhost') && !/^127\./.test(host)) return '';
-  return say` ${own(host)} is the computer the browser runs on, which may not be the one you run on.`;
+  return say` ${site(host)} is the computer the browser runs on, which may not be the one you run on.`;
 }
 
 /** What to say while Cloudflare's check of the browser is there instead of the page (TabSession.checked). */

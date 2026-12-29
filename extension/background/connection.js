@@ -3,6 +3,7 @@
 
 import { PROTO, randomNonce, importSharedKey, clientProof, verifyServerProof, createSessionCipher } from './crypto.js';
 import { checkServerUrl, displayServer, base64urlToBytes, bytesToBase64url } from '../shared/pairing.js';
+import { isQuiet } from './said.js';
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** A ping every 10 s keeps the service worker alive and notices a dead link within ~20 s. */
@@ -417,6 +418,7 @@ export class Connection {
   async #handleCall(gen, m) {
     if (!Number.isSafeInteger(m.id)) return;
     let result;
+    const fromFile = m.fromFile === true; // type's text comes from a file (said.js isQuiet)
     if (typeof m.tool !== 'string' || !m.args || typeof m.args !== 'object' || Array.isArray(m.args)) {
       result = { ok: false, error: { code: 'bad_args', message: 'Malformed call.' } };
     } else {
@@ -426,9 +428,10 @@ export class Connection {
           live: () => gen === this.#gen && this.#phase === 'connected',
           cancelled: () => gen === this.#gen && this.#cancelled.has(m.id),
           session: typeof m.session === 'string' && SESSION_ID.test(m.session) ? m.session : null,
+          fromFile,
         });
       } catch (e) {
-        result = { ok: false, error: { code: 'internal', message: `Unexpected extension error: ${e?.message ?? e}` } };
+        result = { ok: false, error: { code: 'internal', message: `Unexpected extension error${isQuiet(m.tool, m.args, fromFile) ? '.' : `: ${e?.message ?? e}`}` } };
       } finally {
         if (gen === this.#gen) {
           this.#running.delete(m.id);

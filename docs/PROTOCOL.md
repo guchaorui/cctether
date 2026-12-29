@@ -108,14 +108,23 @@ iv    = 0x00000000 | counter (64-bit unsigned, big-endian)
 | `info` | extension → service | `extension`, `browser`, `platform` (strings); `frag`: true if it takes fragments from the service (0.8.0 and later) | Sent once after `welcome`; shown by `cctether status`. |
 | `ping` | extension → service | | Every 10 s. |
 | `pong` | service → extension | | Reply to `ping`. Since 0.11.0 the service also sends one unasked while bytes keep arriving from the extension and it has sent nothing for 3 s: on a slow line a `ping` waits behind a large result, and the extension would take the silence for a dead connection. If nothing at all arrives from the service within 10 s of a `ping` (a `pong`, or any other frame), the extension reconnects. The service closes a connection that has sent nothing for 60 s (4408). |
-| `call` | service → extension | `id` (integer), `tool` (string), `args` (object); `session` (string, optional, 0.11.0 and later) | Run a browser tool. Calls may overlap. `session` says which client session the call comes from (8 to 64 letters, digits or `-`): the extension keeps a current tab for each, used when `args` has no `tab`. It is a label, not a credential. Without it, all calls count as one session. |
-| `result` | extension → service | `id`, `ok` (boolean), then `data` if ok, else `error`: `{ code, message }` | `data` is MCP tool content: `{ "content": [ { "type": "text", "text": … } \| { "type": "image", "data": <base64>, "mimeType": … } ] }`. |
+| `call` | service → extension | `id` (integer), `tool` (string), `args` (object); `session` (string, optional, 0.11.0 and later); `fromFile` (`true`, optional, 0.17.0 and later) | Run a browser tool. Calls may overlap. `session` says which client session the call comes from (8 to 64 letters, digits or `-`): the extension keeps a current tab for each, used when `args` has no `tab`. It is a label, not a credential. Without it, all calls count as one session. `fromFile`: the text of this `type` call comes from a file (see [below](#saving-a-value-and-typing-from-a-file)). |
+| `result` | extension → service | `id`, `ok` (boolean), then `data` if ok, else `error`: `{ code, message }` | `data` is MCP tool content: `{ "content": [ { "type": "text", "text": … } \| { "type": "image", "data": <base64>, "mimeType": … } ] }`. The answer to an `evaluate` with `save` also has `value` (see [below](#saving-a-value-and-typing-from-a-file)). |
 | `frag` | extension → service | `s` (string), `end` (true on the last piece) | A piece of a larger message; see below. |
 | `frag` | service → extension | `i`, `n` (integers), `s` (string) | Piece `i` of `n` of an `upload_file` call; see below. |
 | `cancel` | service → extension | `id` | The client cancelled this `upload_file` call (0.8.0 and later); see below. |
 | `bye` | service → extension | `reason`: `replaced`, `key_changed` or `shutdown` | Sent just before the service closes the connection on purpose. |
 
 The extension runs only tools on its fixed list, with arguments checked against each tool's schema. Code from `evaluate` runs only inside the web page, never in the extension.
+
+### Saving a value, and typing from a file
+
+0.17.0 and later. Two calls handle a text that must not come into the conversation, so their answers and errors hold none of the page's words.
+
+- **`evaluate` with `save_as`.** The service sends `args.expression` with `args.save: true`, never `file` or `save_as`: the extension doesn't learn the file's name. On success `data` is `{ "content": […], "value": "<the text>" }`. `value` is the script's string as it is, not filtered, 1 to 100,000 UTF-16 code units. `content` holds only cctether's own words (careful mode's first line, say) and may be empty; that the file was saved is said by the service. A script that gave no text, an empty one or a too long one is answered with the error `not_saved`; one that threw, or isn't valid JavaScript, with `js_error`, whose message names only the kind of error and its place. After any error nothing is saved.
+- **`type` with `file`.** The service reads the file and sends its text as `args.text`, with `fromFile: true` in the message beside `session`, not in `args`. The field is absent (not `false`) in every other call. If the page still holds the page library of an older extension, the answer is the error `old_page` and nothing is typed; reloading the page helps.
+
+No other answer has a `value`, and the service drops one that is there. An older extension would ignore `fromFile` and quote the field, so the service sends neither call unless the extension's `info` named version 0.17.0 or later.
 
 ### Fragments
 

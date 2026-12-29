@@ -512,8 +512,11 @@ export const unitDir = (text, env = process.env) => unitConfigDir(text, env) ?? 
 export const unitServes = (text, dir, env = process.env) => resolve(unitDir(text, env)) === resolve(dir);
 
 /**
- * The service unit. `sandbox` adds systemd's file-system protection: everything read-only except
- * the config folder. Some systems don't allow it for user services; setup then retries without.
+ * The service unit. `sandbox` adds systemd's file-system protection: the system (/usr, /etc and so on)
+ * read-only, and a /tmp of its own. Not the homes: ProtectSystem=strict leaves /home, /root and /run/user
+ * as they are (that is what ProtectHome= is for; seen with systemd 257), so the service can still write
+ * to all that is this user's. The config folder is named for when it is somewhere else. Some systems
+ * don't allow any of it for user services; setup then retries without.
  */
 export function renderUnit({ nodePath, cliPath, configDir, socketPath, sandbox = true }) {
   const rw = [configDir];

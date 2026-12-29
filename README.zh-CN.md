@@ -128,7 +128,7 @@ cctether 这些情况都能用，因为浏览器连的是你自己跑的服务�
 | `cctether setup` | 一步步装好一切，从这里开始。可以重复运行。 |
 | `cctether init [--port N] [--url URL]` | 生成密钥和设置。第一次用到时会自动做。 |
 | `cctether pair [--url URL]` | 显示要粘贴到插件里的连接码。 |
-| `cctether check` | 测试插件用的地址能不能连到这台电脑上的服务，后台服务和 Claude Code 启动的是不是这一份 cctether，以及 `upload_file`（上传文件）能不能用它的文件夹。 |
+| `cctether check` | 测试插件用的地址能不能连到这台电脑上的服务，后台服务和 Claude Code 启动的是不是这一份 cctether，以及 `upload_file`（上传文件）和 `save_as`（把值存成文件）能不能用各自的文件夹。用 `save_as` 存下的文件还没删的话，也会提醒。 |
 | `cctether status [--json]` | 服务在运行吗？有浏览器连着吗？ |
 | `cctether rotate` | 换一把新密钥，旧的连接码立刻失效。 |
 | `cctether daemon [--takeover]` | 在前台运行服务。systemd 后台服务用的是 `--takeover`：Claude Code 已经拉起过一个的话，由它接手。 |
@@ -158,14 +158,14 @@ Claude 能用这 26 个工具：
 | `resize_viewport` | 给一个标签页模拟视口宽高（比如手机宽度），不改真实的浏览器窗口。 |
 | `set_color_scheme` | 让一个标签页按深色或浅色显示（用来检查深色模式），不改浏览器自己的设置。 |
 | `click` | 点击某个元素（按编号、选择器或看得见的文字）或某个位置，用的是真实的鼠标事件。每行都有的按钮，可以说「写着 disk-1 的那一行的 Edit」。分不清要点哪个时不点，把候选列出来。 |
-| `type` | 在元素或当前焦点处输入文字。很长的文字可以从上传文件夹里的文件读（见 `upload_file`）。 |
+| `type` | 在元素或当前焦点处输入文字。很长的文字可以从上传文件夹里的文件读（见 `upload_file`），这时回答里不会念出打进去的字。 |
 | `press_key` | 按键或组合键，比如 `Enter`、`Control+A`（浏览器在 Mac 上时是 `Meta+A`）。 |
 | `scroll` | 滚动页面，或者滚到某个元素。 |
 | `hover` | 鼠标悬停在元素或某个位置上。 |
 | `drag` | 按住鼠标从一个元素或位置拖到另一个：可排序列表、滑块、分隔条、HTML 拖放。 |
 | `select_option` | 在 `<select>` 下拉框里选值，也能用在声明了 `role=combobox` / `listbox` 的自定义下拉框上。 |
 | `wait_for` | 等某段文字或某个元素出现（或消失），最多等 10 分钟。 |
-| `evaluate` | 在页面里执行 JavaScript，结果以 JSON 返回（返回的是 Promise 时会等它）。长脚本可以在 cctether 的脚本目录里存一次，以后只传文件名。 |
+| `evaluate` | 在页面里执行 JavaScript，结果以 JSON 返回（返回的是 Promise 时会等它）。长脚本可以在 cctether 的脚本目录里存一次，以后只传文件名。带上 `save_as`，脚本给出的那段字会存进一个私有文件，不写在回答里（见[不进对话的值](#不进对话的值)）。 |
 | `upload_file` | 把文件交给页面上的上传框，或者拖进一个放置区。文件来自运行 Claude Code 那台电脑上 cctether 的上传文件夹（`~/.config/cctether/uploads`）：Claude 先把文件复制进去。一次最多 20 MiB。 |
 | `console_messages` | 读控制台消息和没被捕获的错误。 |
 | `network_requests` | 列出网络请求，或查看某一条的详情：真正收发的请求头和响应头、带上了哪些 cookie（名字、过期时间、属性，不给值）、正文。可以只要其中一半。 |
@@ -195,6 +195,7 @@ Claude 能用这 26 个工具：
 - 连别的电脑时，插件只用 `wss://`。明文的 `ws://` 只允许连本机。
 - Claude 只能用 cctether 标签组里的标签页。你可以随时暂停。
 - `upload_file`，还有从文件打字的 `type`，都只从 cctether 自己的上传文件夹读，电脑上别的地方的文件读不到。`upload_file` 只把文件交给 Claude 为这个标签页指明的那个网站。文件会一直留在那个文件夹里，直到你或者 Claude 删掉，所以别把机密的东西留在里面。
+- `evaluate` 带 `save_as` 时，只往 cctether 的 `saved` 文件夹里写。里面已有的文件不会被覆盖，存下的文件 cctether 也不会自己删。
 - 服务只接受这个插件，会对失败的尝试限流，并且只认路径 `/cctether`。
 - 没有统计，没有遥测。除了你自己的服务，数据不会发往任何地方。
 - 连接码是秘密。万一泄露，在服务器上运行 `cctether rotate`，再重新配对。
@@ -209,6 +210,19 @@ Claude 能用这 26 个工具：
 - 没打开它的标签页，一切照旧，没有新的保护。
 
 到底哪些会给出去，写在 [SECURITY.md](SECURITY.md#careful-mode)（英文）。
+
+### 不进对话的值
+
+有时候网页上显示着一个别的程序要用的值，比如要写进服务器配置的令牌；有时候反过来，文件里的一个值要填进网页的框里。这两件事，值都不用经过对话：
+
+- **从网页存到文件：** `evaluate` 带上 `save_as`。脚本给出的那段字，会用这个名字存成一个私有文件，放在跑 Claude Code 那台电脑的 `~/.config/cctether/saved` 里，回答里只说存在哪。回答还会提醒 Claude：让要用它的程序自己去读这个文件，别打印出来，用完就删。
+- **从文件填到网页：** `type` 带上 `file`，文件放在上传文件夹里。回答里不念这段字；能核对的时候，只说框里现在的内容和它是不是一样。
+
+这两种调用的回答里，网页上的字一个都没有，因为网页可能把这个值写到任何地方，标题和网址里也可能。脚本出错时，Claude 只知道是哪一类错、错在哪一行哪一列，所以脚本最好先拿假数据试一遍。小心模式里这两样照样能用。
+
+它防的是不小心，不是保证。**值只是不出现在这几次回答里，网页上该显示的还是显示着：** 这时一截图、一读页面，它照样进对话；网址或标题里有它的话，`list_tabs` 也会带出来。这种网页要先打开小心模式（小心模式同样不是保证）。还有哪些管不到，见 [SECURITY.md](SECURITY.md#values-that-stay-out-of-the-conversation)（英文）。
+
+插件和服务都要 0.17.0 或更新的版本。插件旧的话，这两种调用会直接被拒绝。服务旧的话没有 `save_as`，从文件打字时回答里也照样念出框里的字，所以服务记得也更新。
 
 ### 平时要留意的
 
@@ -250,7 +264,7 @@ Claude 能用这 26 个工具：
 
 ## 占用大吗？
 
-- **Claude 的上下文：** 26 个工具的说明一共约 6400 个 token，占 20 万上下文的 3% 多一点。新版 Claude Code 在 MCP 工具多的时候会按需加载：Claude 真正用到浏览器之前，上下文里只有工具名（约 150 个 token）和一小段说明（约 150 个 token）。
+- **Claude 的上下文：** 26 个工具的说明一共约 6500 个 token，占 20 万上下文的 3% 多一点。新版 Claude Code 在 MCP 工具多的时候会按需加载：Claude 真正用到浏览器之前，上下文里只有工具名（约 150 个 token）和一小段说明（约 150 个 token）。
 - **跑 Claude Code 那台电脑的内存：** 服务本身约 75 MB；每开一个 Claude Code 窗口，多一个约 55 MB 的转接小进程。
 - **浏览器：** Claude 不用的时候插件什么也不做，只有每 10 秒一次很小的心跳。
 
@@ -282,7 +296,7 @@ Claude 能用这 26 个工具：
 1. `claude mcp remove -s user cctether`；如果安装时加过，再删掉 `~/.claude/CLAUDE.md` 里那段 cctether 说明。然后把开着的 Claude Code 都关掉，不然它们会把服务再启动起来。
 2. 如果装过后台服务：`systemctl --user disable --now cctether`，然后删掉 `~/.config/systemd/user/cctether.service`。
 3. 先 `cctether stop`，再 `npm uninstall -g cctether`。别漏了前一条：不然服务还在运行，一直占着端口，以后重装时 cctether 就启动不了。
-4. 删掉设置文件夹：`~/.config/cctether`（如果设过 `$CCTETHER_HOME`，就删那个）。脚本文件夹和上传文件夹也在里面。
+4. 删掉设置文件夹：`~/.config/cctether`（如果设过 `$CCTETHER_HOME`，就删那个）。脚本、上传和存值的文件夹（`scripts`、`uploads`、`saved`）也在里面，用 `save_as` 存下的文件会一起删掉。
 5. 在 Chrome 的 `chrome://extensions` 里移除插件。如果是自己加载的，再删掉 `cctether-extension` 文件夹。
 
 ## 开发

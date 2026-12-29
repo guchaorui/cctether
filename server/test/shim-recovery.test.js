@@ -90,7 +90,7 @@ const DOWN = /^The cctether service could not be started\. Ask the user to run `
  * A stand-in for the resident service. `answer(m, reply)`: what it does with a tools/call, by
  * default an answer that names the tool. `seen`: the client's messages, `own`: the shim's.
  */
-async function service(t, dir, { tools = mcpToolList('/scripts', '/uploads'), answer = (m, reply) => reply(`${m.params.name}:ok`) } = {}) {
+async function service(t, dir, { tools = mcpToolList('/scripts', '/uploads', '/saved'), answer = (m, reply) => reply(`${m.params.name}:ok`) } = {}) {
   const s = { seen: [], own: [], garbage: [], connections: 0 };
   const ctl = await startControl({
     socketPath: paths(dir).socket,
@@ -218,6 +218,7 @@ test('calls in flight when the connection is lost: one answer each, at once, and
     ['click', { ref: 1 }], ['read_page', {}], ['navigate', { action: 'reload' }], ['open_tab', {}], ['scroll', { direction: 'down' }],
     ['network_requests', { clear: true }], ['mute_tab', { muted: true }], ['no_such_tool', {}],
     ['upload_file', { files: ['a.pdf'], tab: 1, origin: 'https://example.com' }],
+    ['evaluate', { expression: 'key()', save_as: 'tunnel-token' }], ['type', { file: 'secret.txt' }],
   ];
   calls.forEach(([name, args], i) => c.call(i + 1, name, args));
   await until(() => svc.ids().length === calls.length + 2);
@@ -228,6 +229,8 @@ test('calls in flight when the connection is lost: one answer each, at once, and
     assert.equal(m.result.isError, true);
     assert.equal(textOf(m), `The cctether service restarted while this call was running. ${retryAdvice(name, args)}`);
     assert.ok(m.at - t0 < 900, `${name}: answered after ${m.at - t0} ms, not at once`);
+    if (args.save_as) assert.match(textOf(m), /see whether the file "tunnel-token" is in cctether's saved directory/);
+    if (args.save_as || args.file) assert.doesNotMatch(textOf(m), /Look at the page/);
   }
   const next = await service(t, dir);
   c.call('after', 'find', { text: 'x' });

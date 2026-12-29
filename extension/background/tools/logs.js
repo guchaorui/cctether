@@ -327,7 +327,7 @@ export async function handleDialog({ tab, s }, args) {
       await s.send('Page.handleJavaScriptDialog', params, { timeoutMs: 5000 });
     } catch (e) {
       if (!(e instanceof CdpError && /no dialog/i.test(e.cdpMessage))) throw e;
-      if (s.dialog === d) s.dialog = null;
+      if (s.dialog === d) s.dialogGone();
       throw closed();
     }
     if (s.dialog === d) s.dialog = null; // the page may have opened the next one already

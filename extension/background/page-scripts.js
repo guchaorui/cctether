@@ -161,6 +161,31 @@ export function cctetherPageLib() {
     for (const t of told.values()) if (t?.says) t.says = anew(t.says);
     for (const [n, says] of retired) retired.set(n, anew(says));
   }
+  /**
+   * For a quiet call (said.js), fn with cctether's words marked in a page that is not careful. Only for what is done at once:
+   * after an await there are no marks, so that others get none, and such words count as the page's. All else is as always.
+   */
+  let forNow = false;
+  function marked(m, fn) {
+    const was = mark; // (undefined, if Chrome passes it on like that: careful() must find it as it was)
+    mark = m;
+    forNow = true;
+    try { return fn(); } finally {
+      mark = was;
+      forNow = false;
+    }
+  }
+  /** fn without those marks: what is kept for later calls has none, and is no other than if an ordinary call had made it. */
+  function plainly(fn) {
+    if (!forNow) return fn();
+    const m = mark;
+    mark = null;
+    forNow = false;
+    try { return fn(); } finally {
+      mark = m;
+      forNow = true;
+    }
+  }
   const own = (t) => (mark && t !== '' ? `${mark}<${t}${mark}>` : t);
   function say(strings, ...values) {
     let out = '';
@@ -179,7 +204,7 @@ export function cctetherPageLib() {
 
   // ---- small helpers ---------------------------------------------------------------------------
   // (U+FEFF is not drawn, but counts as white space in a RegExp: in careful mode it must not make words of a key.)
-  const norm = (s) => (mark ? String(s ?? '').replaceAll('\uFEFF', '\u2060') : String(s ?? '')).replace(/\s+/g, ' ').trim();
+  const norm = (s) => (mark && !forNow ? String(s ?? '').replaceAll('\uFEFF', '\u2060') : String(s ?? '')).replace(/\s+/g, ' ').trim();
   function clip(s, n) {
     if (s.length <= n) return s;
     let t = s.slice(0, n - 1);
@@ -1949,7 +1974,8 @@ export function cctetherPageLib() {
    * What tells the row that el is in from the others: { key, names, says, own }. names: texts that no other row says, but not in a
    * column in which others say the same (a state); own: what el itself is, if there is nothing else.
    */
-  function rowFacts(el) {
+  const rowFacts = (el) => plainly(() => factsOf(el));
+  function factsOf(el) {
     const r = ownRow(el);
     if (!r) return null;
     const but = r === el ? null : el;
@@ -1975,7 +2001,7 @@ export function cctetherPageLib() {
     return r && isRecord(r) ? r : null;
   }
   /** What an entry that is a link or an option itself is about: its name without a number after it, and where it leads. */
-  const ownFacts = (el) => (['link', 'option', 'treeitem'].includes(kindOf(el)) ? { name: accName(el).replace(/\s+\(?\d[\d.,]*\+?\)?$/, ''), href: hrefOf(el) } : null);
+  const ownFacts = (el) => plainly(() => (['link', 'option', 'treeitem'].includes(kindOf(el)) ? { name: accName(el).replace(/\s+\(?\d[\d.,]*\+?\)?$/, ''), href: hrefOf(el) } : null));
   /** The number of el, to be told to Claude. */
   function tell(el) {
     // Someone may still have the number from when this was another row: it doesn't get to mean this one.
@@ -2000,7 +2026,7 @@ export function cctetherPageLib() {
   function retire(n) {
     const el = refs.get(n)?.el.deref();
     if (el) refOf.delete(el);
-    retired.set(n, told.get(n)?.says ?? say`in its row`);
+    retired.set(n, told.get(n)?.says ?? plainly(() => say`in its row`));
     if (retired.size > 2000) retired.delete(retired.keys().next().value);
     refs.delete(n);
     told.delete(n);
@@ -5068,10 +5094,44 @@ export function cctetherPageLib() {
     setTimeout(() => r(false), 1000);
   });
 
-  /** The value of the pinned element (wherever the focus is now). */
+  /**
+   * What el holds now, compared with a text that was typed into it and that is not to be told: 'same' (exactly, but for
+   * the kind of line break), 'space' (only white space is different), 'more' (that text and something else), 'cut' (only the
+   * beginning of it), 'other', 'empty', or 'unknown'. (For a password, too: that is no more than Claude had done itself.)
+   */
+  function heldNow(el, text) {
+    const lines = (t) => t.replace(/\r\n/g, '\n');
+    const bare = (t) => t.replace(/[\s\u200b-\u200d\u2060\ufeff]+/g, '');
+    const want = lines(text);
+    const host = isField(el) ? null : editingHost(el);
+    if (!isField(el) && !host) return 'unknown';
+    // Half a number or date: the field shows something, but tells nobody what.
+    if (!host && !el.value && el.validity.badInput) return 'unknown';
+    const has = lines(host ? host.innerText : el.value);
+    if (host) {
+      // Only the text of the nodes has the letters as they are (CSS can show them in another case), and only what is
+      // shown has the lines. So both have to agree. (With something hidden in it, too, it is not the same.)
+      const run = (t) => t.replace(/\n/g, '');
+      const [is, wants] = [run(lines(host.textContent)), run(want)];
+      const alike = (f) => f(has).toLowerCase() === f(want).toLowerCase();
+      if (is === wants && alike(String)) return 'same';
+      if (bare(is) === bare(wants)) return !bare(wants) ? 'other' : alike(bare) ? 'space' : 'unknown';
+      if (!bare(has)) return 'empty';
+      if (wants && is.includes(wants)) return 'more';
+      return wants.startsWith(is) ? 'cut' : 'other';
+    }
+    if (has === want) return 'same';
+    if (!has) return 'empty';
+    if (bare(has) === bare(want)) return 'space';
+    if (want && has.includes(want)) return 'more';
+    return want.startsWith(has) ? 'cut' : 'other';
+  }
+
+  /** The value of the pinned element (wherever the focus is now). o.text: only how it compares with that ({ held }). */
   function valueOf(o) {
     const el = resolve(o.pin);
     if (el.__error) return el;
+    if (o.text != null) return { held: heldNow(el, o.text) };
     const v = valueText(el);
     return holdsPassword(el) ? { empty: !el.value } : { value: v == null ? null : clip(v, 300), empty: v != null && !v.trim() };
   }
@@ -6458,7 +6518,7 @@ export function cctetherPageLib() {
       return r instanceof Promise ? r.finally(() => { cache = {}; }) : r;
     };
   }
-  return api;
+  return { ...api, marked };
 }
 
 /**
@@ -6466,8 +6526,9 @@ export function cctetherPageLib() {
  * Installs the library on first use (per document) and calls one of its functions. isNew: the first call of a session.
  * mark: what cctether's own words are marked with in careful mode, else null. (A library from before an
  * update is still there in the pages that were open then, and knows nothing of it.)
+ * quiet: the same for this one call only, else null (TabSession.quietly).
  */
-export const LIB_CALL = `function (name, args, isNew, mark) {
+export const LIB_CALL = `function (name, args, isNew, mark, quiet) {
   let lib = globalThis.__cctether;
   if (!lib) {
     lib = (${cctetherPageLib.toString()})();
@@ -6478,8 +6539,9 @@ export const LIB_CALL = `function (name, args, isNew, mark) {
     lib.pictureEnd();
   }
   if (mark && !lib.careful) return { __error: { code: 'careful', message: 'old library' } };
+  if (quiet && !lib.marked) return { __error: { code: 'old_page', message: 'old library' } };
   if (lib.careful) lib.careful(mark);
-  return lib[name](...args);
+  return quiet && !mark ? lib.marked(quiet, () => lib[name](...args)) : lib[name](...args);
 }`;
 
 /**

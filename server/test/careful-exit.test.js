@@ -115,3 +115,65 @@ test('only the marker itself is refused as a value', () => {
   for (const v of ['‹hidden›', 'my ‹hidden› key', ['a', '‹hidden›'], { files: [{ name: '‹hidden›' }] }]) assert.throws(() => refuseMarker(v), /is what cctether writes/);
   for (const v of ['hidden', '‹hiddenness›', '‹hidden', '«hidden»', 5, null, undefined, ['a'], {}]) refuseMarker(v);
 });
+
+// ---- quiet calls (SPEC §5.2, 存进文件，和不出声的调用) ----
+
+const SHOWS = /\nMind that the page may be showing the text, and a screenshot or read_page would bring it into this conversation\./g;
+const answer = (text, tab, more = {}) => ({ content: [{ type: 'text', text }], tab: { id: tab }, ...more });
+
+test('a quiet call says nothing of the page, on a careful tab and on any other; all else says what it always says', () => {
+  const { say, q, at, cut, given, own, site, either, untrusted } = words;
+  const made = () => say`Typed ${either(say`5 characters`, say`the text`)} into ${own('textbox')} ${q('Settings')}. It went to ${at('https://key.example/x')} on ${site('key.example')}: ${cut('Settings of KEY', 9)}, ${'Edit'}, ${q('')}. You passed ${given('#f')}.`;
+  assert.equal(texts(new Exit('type', {}, 's', true).result(answer(made(), 3))),
+    'Typed 5 characters into textbox "‹hidden›". It went to ‹hidden› on ‹hidden›: ‹hidden›, ‹hidden›, "". You passed "#f".');
+  assert.equal(texts(new Exit('type', {}, 's', true).result(answer(made(), 1))),
+    `${NOTE}Typed the text into textbox "‹hidden›". It went to ‹hidden› on ‹hidden›: ‹hidden›, ‹hidden›, "". You passed "#f".`);
+  assert.equal(texts(new Exit('type', {}, 's').result(answer(made(), 3))),
+    'Typed 5 characters into textbox "Settings". It went to https://key.example/x on key.example: Settings…, Edit, "". You passed "#f".');
+  assert.equal(texts(new Exit('type', {}, 's').result(answer(made(), 1))),
+    `${NOTE}Typed the text into textbox "Settings". It went to https://key.example on key.example: Settings…, Edit, "". You passed "#f".`);
+  assert.match(texts(new Exit('type', {}, 's', true).result(answer(say`Look: ${untrusted('my key')}`, 3))), /<untrusted-page-content>\n‹hidden›\n</);
+  const fails = (tab, quiet) => new Exit('type', {}, 's', quiet).error(Object.assign(new ToolError('no_element', say`No ${q('Edit')} there.`), { tab: { id: tab } }));
+  assert.deepEqual([fails(3, true), fails(1, true), fails(3, false), fails(1, false)], ['No "‹hidden›" there.', `${NOTE}No "‹hidden›" there.`, 'No "Edit" there.', `${NOTE}No "Edit" there.`]);
+});
+
+test('what a quiet call is about is known when it ends, and app.js is told', () => {
+  const exit = new Exit('handle_dialog', {}, 's');
+  exit.quiet = true; // the dialog turned out to be one of a quiet call
+  const r = exit.result(answer(words.say`Accepted it. The page is ${'Edit'} now.`, 3));
+  assert.deepEqual([r.quiet, texts(r)], [true, 'Accepted it. The page is ‹hidden› now.']);
+  assert.ok(!('quiet' in new Exit('handle_dialog', {}, 's').result(answer('x', 3))));
+});
+
+test('who is told to look at the page is told once what that would show', () => {
+  const { say } = words;
+  for (const [text, times] of [[say`Take a screenshot.`, 1], [say`Check it (read_page or screenshot). Look at the page.`, 1], [say`Look at the terminal.`, 1], [say`Pressed Enter.`, 0], [say`It says ${'screenshot'}.`, 0]]) {
+    for (const tab of [1, 3]) {
+      assert.equal([...texts(new Exit('type', {}, 's', true).result(answer(text, tab))).matchAll(SHOWS)].length, times, String(text));
+      assert.equal([...new Exit('type', {}, 's', true).error(Object.assign(new ToolError('timeout', text), { tab: { id: tab } })).matchAll(SHOWS)].length, times, String(text));
+      assert.equal([...texts(new Exit('type', {}, 's').result(answer(text, tab))).matchAll(SHOWS)].length, 0);
+    }
+  }
+});
+
+test('a text to be saved leaves only in `value`, only of evaluate with `save`, and only if it is one', () => {
+  const save = () => new Exit('evaluate', { save: true }, 's', true);
+  assert.deepEqual(save().result({ content: [], value: 'made-up key', tab: { id: 3 } }), { content: [], value: 'made-up key', quiet: true, tab: { id: 3 } });
+  assert.deepEqual(save().result({ content: [], value: 'made-up key', tab: { id: 1 } }).content, [{ type: 'text', text: NOTE.trim() }]);
+  // Careful mode that was turned on meanwhile keeps back what is for the conversation, and this is not.
+  const later = (exit) => { exit.touch(1); exit.touched.get(1).was = false; return exit; };
+  assert.equal(later(save()).result({ content: [], value: 'made-up key', tab: { id: 1 } }).value, 'made-up key');
+  assert.throws(() => later(new Exit('evaluate', {}, 's')).result(answer('Result: 1', 1)), /turned on for this tab meanwhile/);
+  for (const [name, args, quiet] of [['evaluate', {}, false], ['evaluate', { save: false }, false], ['evaluate', { save: 'true' }, false], ['type', { save: true }, true], ['type', {}, true], ['find', { save: true }, false], ['handle_dialog', {}, true]]) {
+    for (const tab of [1, 3]) assert.ok(!('value' in new Exit(name, args, 's', quiet).result(answer('x', tab, { value: 'made-up key' }))), `${name} ${JSON.stringify(args)}`);
+  }
+  for (const value of [undefined, null, 5, { a: 1 }, ['a'], '', 'x'.repeat(100001)]) assert.throws(() => save().result({ content: [], value, tab: { id: 3 } }), (e) => e.code === 'not_saved' && /^Nothing was saved: /.test(e.message));
+  assert.equal(save().result({ content: [], value: 'x'.repeat(100000), tab: { id: 3 } }).value.length, 100000);
+});
+
+test('every error of such a call says that nothing was saved, and says it once', () => {
+  const fails = (code, text) => new Exit('evaluate', { save: true }, 's', true).error(Object.assign(new ToolError(code, text), { tab: { id: 3 } }));
+  assert.equal(fails('timeout', words.say`It did not finish.`), 'It did not finish.\nNothing was saved.');
+  assert.equal(fails('js_error', words.say`Nothing was run or saved: no.`), 'Nothing was run or saved: no.');
+  assert.equal(fails('js_error', words.say`It failed. Nothing was saved, and so on.`), 'It failed. Nothing was saved, and so on.');
+});

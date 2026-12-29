@@ -2,15 +2,15 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
-import { mkdtempSync, statSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, statSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { makeExtension, sleep } from './helpers.js';
+import { makeExtension, sleep, until } from './helpers.js';
 import { decodePairingCode } from '../src/pairing.js';
-import { connectSocket } from '../src/control.js';
+import { adminRequest, connectSocket } from '../src/control.js';
 
 const CLI = fileURLToPath(new URL('../bin/cctether.js', import.meta.url));
 const run = promisify(execFile);
@@ -172,6 +172,66 @@ test('after hanging up on an over-long line, the service runs nothing else that 
   const r = await mcp.request('tools/call', { name: 'click', arguments: { selector: 'a', tab: 1 } });
   assert.equal(r.result.content[0].text, 'done');
   assert.deepEqual(calls, ['click']);
+});
+
+test('a text saved to a file, from end to end: the folder, what the start clears away, what check is told, the log', async (t) => {
+  const SECRET = 'sk_test_FAKE_0123456789';
+  const home = tempHome();
+  const port = await freePort();
+  await cli(home, 'init', '--port', String(port));
+  // Left by a service that was killed while it saved; and files that are none of ours, or finished.
+  const dir = join(home, 'saved');
+  mkdirSync(dir, { mode: 0o700 });
+  for (const f of ['.saving-0123456789abcdef', '.saving-notes', 'older']) writeFileSync(join(dir, f), 'x', { mode: 0o600 });
+  const mcp = mcpClient(home);
+  t.after(async () => { mcp.close(); await sleep(400); await cli(home, 'stop'); });
+  await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  const { evaluate } = Object.fromEntries((await mcp.request('tools/list', {})).result.tools.map((x) => [x.name, x.inputSchema.properties]));
+  assert.ok(evaluate.save_as.description.includes(`${dir},`), 'the full path is in the description');
+  await until(() => !existsSync(join(dir, '.saving-0123456789abcdef')));
+  assert.deepEqual(readdirSync(dir).sort(), ['.saving-notes', 'older']);
+
+  const { url, key } = decodePairingCode((await cli(home, 'pair')).stdout.trim());
+  const calls = [];
+  const ext = makeExtension({
+    url, key, options: { getInfo: () => ({ extension: '0.17.0', browser: 'TestBrowser 1', platform: 'test' }) },
+    onCall: async (tool, args) => { calls.push({ tool, args }); if (args.expression === 'hangs()') await new Promise(() => {}); return { ok: true, data: { content: [], value: SECRET } }; },
+  });
+  ext.start();
+  t.after(() => ext.stop());
+  await ext.waitFor((s) => s.conn === 'connected');
+  const call = async (args) => (await mcp.request('tools/call', { name: 'evaluate', arguments: args })).result.content[0].text;
+  const said = await until(async () => { const r = await call({ expression: 'key()', save_as: 'token' }); return /hasn't said yet/.test(r) ? null : r; });
+  assert.ok(said.startsWith(`Saved: the text the script gave is in ${join(dir, 'token')}, `), said);
+  assert.deepEqual(calls, [{ tool: 'evaluate', args: { expression: 'key()', save: true } }]);
+  assert.equal(readFileSync(join(dir, 'token'), 'utf8'), SECRET);
+  assert.equal(statSync(join(dir, 'token')).mode & 0o777, 0o600);
+
+  // What setup and check ask for.
+  const a = await adminRequest(join(home, 'control.sock'), { cmd: 'uploads' }, 5000);
+  assert.deepEqual([a.ok, a.uploads.ok, a.saved.ok, a.saved.dir, a.saved.files], [true, true, true, dir, 2]);
+  assert.ok(Math.abs(a.saved.oldest - Date.now()) < 60_000);
+  assert.doesNotMatch(JSON.stringify(a), /token|older|FAKE/, 'a number and a time, no names');
+  const check = await cli(home, 'check');
+  assert.match(check.stdout, /upload_file and save_as can use their folders in .*: uploads, saved/);
+  assert.match(check.stdout, /2 files saved with save_as are still in /);
+
+  // The folder deleted while the service runs: made again.
+  rmSync(dir, { recursive: true });
+  assert.match(await call({ expression: 'key()', save_as: 'again' }), /^Saved/);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  const log = readFileSync(join(home, 'daemon.log'), 'utf8');
+  assert.match(log, /removed 1 unfinished file from the saved directory/);
+  assert.doesNotMatch(log, /FAKE|token|again|key\(\)/);
+
+  // Stopped while a script runs: no hidden file stays behind.
+  call({ expression: 'hangs()', save_as: 'never' }).catch(() => {});
+  await until(() => readdirSync(dir).some((f) => f.startsWith('.saving-')) && calls.at(-1).args.expression === 'hangs()');
+  mcp.close(); // (or it would start the service again, which sweeps)
+  await cli(home, 'stop');
+  await until(() => !existsSync(join(home, 'control.sock')));
+  await until(() => !readdirSync(dir).some((f) => f.startsWith('.saving-')));
+  assert.deepEqual(readdirSync(dir), ['again']);
 });
 
 test('a client that goes away during a wait_for: the call held back behind it is not made any more', async (t) => {

@@ -335,8 +335,9 @@ test('type file: the text goes as text, only to the browser connection there was
   const calls = [];
   const browser = {
     browser: A,
+    status: () => ({ connected: true, info: { extension: '0.17.0' } }),
     async call(tool, args, timeoutMs, opts) {
-      calls.push({ tool, args, connection: opts?.connection });
+      calls.push({ tool, args, connection: opts?.connection, ...('fromFile' in opts && { fromFile: opts.fromFile }) });
       if (opts?.connection && opts.connection !== this.browser) throw new GatewayError('disconnected', 'The browser connection changed while cctether was preparing the call, so nothing was run.');
       return { ok: true, data: { content: [{ type: 'text', text: 'typed' }] } };
     },
@@ -349,9 +350,9 @@ test('type file: the text goes as text, only to the browser connection there was
   assert.ok(props('type').file.description.includes(dir), 'the description names the directory');
   assert.ok(props('evaluate').file.description.includes('/the/scripts'));
   assert.equal((await type({ file: 'long.txt', tab: 7, clear: true })).content[0].text, 'typed');
-  assert.deepEqual(calls.at(-1), { tool: 'type', args: { tab: 7, clear: true, text: 'line 1\nline 2' }, connection: A });
+  assert.deepEqual(calls.at(-1), { tool: 'type', args: { tab: 7, clear: true, text: 'line 1\nline 2' }, connection: A, fromFile: true });
   await type({ text: 'x', tab: 7 });
-  assert.equal(calls.at(-1).connection, undefined, 'plain text is not pinned');
+  assert.deepEqual(calls.at(-1), { tool: 'type', args: { text: 'x', tab: 7 }, connection: undefined }, 'plain text is not pinned, and nothing says that it comes from a file');
   const n = calls.length;
   for (const [args, re] of [[{ tab: 7 }, /^Pass `text`/], [{ tab: 7, text: 'a', file: 'long.txt' }, /not both/], [{ tab: 7, file: 'nope.txt' }, /^Nothing was typed: There is no file "nope\.txt"/], [{ tab: 7, file: '' }, /too short/]]) {
     const r = await type(args);
@@ -384,6 +385,7 @@ test('calls sent while a `file` is read stay behind it: none can choose another 
   const seen = [];
   const browser = {
     browser: { id: 'A' },
+    status: () => ({ connected: true, info: { extension: '0.17.0' } }),
     call: async (tool, args) => {
       current = args.tab ?? current;
       seen.push(`${tool}${args.text ? ` ${args.text}` : ''} in ${current}`);
@@ -419,7 +421,8 @@ test('upload_file, which reads files too, keeps its place among the other calls'
   let current = 1;
   const seen = [];
   const browser = {
-    browser: { info: { extension: '0.12.0', frag: true } },
+    browser: { info: { extension: '0.17.0', frag: true } },
+    status: () => ({ connected: true, info: { extension: '0.17.0' } }),
     call: async (tool, args) => {
       current = args.tab ?? current;
       seen.push(`${tool} in ${current}`);

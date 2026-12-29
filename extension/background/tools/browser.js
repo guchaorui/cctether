@@ -2,7 +2,7 @@
 
 import { ToolError, pausedError, tooLateError } from './errors.js';
 import { normalizeUrl, withTimeout, localNote, sleep, PDF_NOTE, OTHER_PROGRAM, checkNote } from './util.js';
-import { say, join, own, q, at, code, carefully } from '../said.js';
+import { say, join, own, q, at, site, code, carefully } from '../said.js';
 import { carefulIsKnown, checkSaved, isCareful, makeCareful, showFor } from '../careful.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, chooses, usesSeveral, goneText, openSharedTab,
@@ -331,7 +331,7 @@ export async function whoseDoing(s, error, url, loaderId = null) {
     .then((r) => r.result?.value, (e) => e.denied);
   if (s.errorPage !== page || (who === 'question' && !url.startsWith('http:'))) who = '';
   switch (who) {
-    case 'question': return say`Chrome could not open ${own(new URL(url).host)} over https, and may be asking the user whether to go on without. cctether can't see or answer that. Check the address, use another source, or ${look}.`;
+    case 'question': return say`Chrome could not open ${site(new URL(url).host)} over https, and may be asking the user whether to go on without. cctether can't see or answer that. Check the address, use another source, or ${look}.`;
     case 'extension': return say`By Chrome's account, an extension in the user's browser blocked it (an ad blocker, for one). Check the address, use another source, or ask the user.`;
     case 'warning': return say`Chrome itself holds it back, and tells the user why on a page that cctether can't see or use, most likely a security warning. Use another source, or ${look}.`;
     default: return say`Chrome itself or an extension in the user's browser blocked it. Check the address, use another source, or ${look}.`;

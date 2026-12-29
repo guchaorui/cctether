@@ -3,7 +3,7 @@
 
 import { GROUP_TITLE } from '../shared/contract.js';
 import { ToolError, pausedError } from './tools/errors.js';
-import { say, join, own } from './said.js';
+import { say, join, own, site } from './said.js';
 import { madeByUs } from './careful.js';
 
 const GROUP_COLOR = 'cyan';
@@ -43,7 +43,7 @@ export function restrictedMessage(url) {
     if (u.protocol === 'file:') {
       return say`Local files (file://) are not available: the user has not turned on "Allow access to file URLs" for cctether on chrome://extensions.`;
     }
-    what = u.protocol === 'https:' || u.protocol === 'http:' ? say`${own(u.host)} (the extension store)` : say`${own(u.protocol)}// pages`;
+    what = u.protocol === 'https:' || u.protocol === 'http:' ? say`${site(u.host)} (the extension store)` : say`${own(u.protocol)}// pages`;
   } catch { /* keep default */ }
   return say`Chrome does not let extensions control ${what}. Use a normal web page (http/https) instead.`;
 }
@@ -201,7 +201,7 @@ export function chooses(sessionId, tabId = OPENING) {
 
 /** cur: the session's current tab, or null; more: the others it uses (stillThere). */
 function severalError(cur, more) {
-  const ids = [cur, ...more].filter(Number.isInteger).sort((a, b) => a - b).map((t) => `tab ${t}`);
+  const ids = [cur, ...more].filter(Number.isInteger).sort((a, b) => a - b).map((t) => say`tab ${t}`);
   if (more.includes(OPENING)) ids.push(say`one that is just being opened`);
   return new ToolError('no_tab', say`Not done: this session ${ids.length > 1 ? say`uses more than one tab` : say`has no current tab, but uses another one`} (${join(ids, ', ')}), so cctether can't tell which one you mean. `
     .and`From now on, pass \`tab\` in every call (list_tabs shows what is in each).`);
