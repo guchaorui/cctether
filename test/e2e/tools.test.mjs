@@ -2109,7 +2109,7 @@ test('find / click / hover / scroll by text: exact only, look-alikes listed, nam
   const tab = await openShared('/pages/widgets.html?text');
   // Two "Edit" buttons: not guessed; both listed with refs and their table rows, as page content.
   const amb = await fails('click', { text: 'Edit' }, 'ambiguous');
-  assert.match(amb.message, /^2 visible elements have the text "Edit", so cctether did not pick one\. Pass the ref of the right one, or narrow it down with selector:\nContent below[^\n]*\n<untrusted-page-content>\n/);
+  assert.match(amb.message, /^2 visible elements have the text "Edit", so cctether did not pick one\. Pass the ref of the right one, or narrow it down with selector or `row`:\nContent below[^\n]*\n<untrusted-page-content>\n/);
   assert.match(amb.message, /\[\d+\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in the row "disk-1 \| asia-southeast1"/);
   const second = Number(amb.message.match(/\[(\d+)\] button "Edit" at \(\d+, \d+\)(?: [↑↓←→])? in the row "disk-2/)[1]);
   await ok('click', { ref: second });

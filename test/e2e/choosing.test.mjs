@@ -619,6 +619,32 @@ test('what a click is for is settled once: each press is held to it', async () =
   assert.deepEqual([await got(), await inPage('middle')], [[], 1]);
 });
 
+test('an entry with a lot in it that does not show is still one entry', async () => {
+  await open();
+  // As on GitHub's page of trending repositories: menus and dialogs of their own, with headings, in each.
+  const more = '<dialog><h2>Lists</h2><h3>Create list</h3></dialog><div hidden><h2>Sign in</h2><h3>Why</h3></div><div role="dialog" class="pop" style="display:none"><h2>Undo</h2><h2>Sure?</h2><h2>Really?</h2><h2>Yes?</h2></div>';
+  const entry = (name) => `<article><div style="float:right"><button data-c="${name}" aria-label="Star this repository"><span>Star</span></button>${more}</div><h2><a href="#${name}"><span>acme /</span> ${name}</a></h2><p>About ${name}</p><a href="#s">1,024</a></article>`;
+  await put(['anvil', 'rocket', 'magnet'].map(entry).join(''));
+  assert.match(await fails('click', T('Star'), 'ambiguous'), /^3 visible elements have the text "Star".* or narrow it down with selector or `row`:.*in the row "acme \/ rocket \| About rocket/s);
+  await ok('click', R('acme / rocket', 'Star'));
+  assert.deepEqual(await got(), ['rocket']);
+  // One of these opens: the number is still that of the same entry.
+  const n = Number(/^\[(\d+)\] button.*"acme \/ magnet/m.exec(await ok('find', T('Star')))[1]);
+  await inPage("document.querySelectorAll('.pop')[2].style.display = 'block', 1");
+  await ok('click', { ref: n });
+  assert.deepEqual(await got(), ['magnet']);
+  // Headings that do show: a page, not an entry. And without rows there is nothing to say of `row`.
+  await put(`<article><h1>Guide</h1>${['One', 'Two', 'Three'].map((x) => `<h2>${x}</h2><p>Text</p>${edit(x)}`).join('')}</article>`);
+  const said = await fails('click', T('Edit'), 'ambiguous');
+  assert.match(said, /or narrow it down with selector:/);
+  assert.doesNotMatch(said, /in the row/);
+  await fails('click', R('Guide'), 'no_element');
+  // Several things to unfold: what is folded up tells that this is not one entry.
+  await put(`<article><p>Alpha</p><button>Expand</button><div hidden><h3>Settings</h3><h3>Members</h3><h3>Storage</h3><h3>History</h3></div><p>Beta</p><button>Collapse</button><div>${edit('beta', 'Delete')}</div></article>`);
+  await fails('click', R('Alpha', 'Delete'), 'no_element');
+  assert.deepEqual(await got(), []);
+});
+
 test('hundreds with the same text: none is clicked that was not looked at', async () => {
   await open();
   for (const n of [298, 299, 300, 301, 350]) {

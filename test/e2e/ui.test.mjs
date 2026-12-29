@@ -207,9 +207,10 @@ test('Pause counts also when it is pressed right after another click, on a compu
     await mouse('mousePressed', beside);
     await write({ status: REJECTED }); // there is no Pause on an error
     await sleep(150);
-    // The release and the next press arrive together.
-    const busy = page.evaluate('{ const end = performance.now() + 500; while (performance.now() < end); }');
-    await Promise.all([busy, mouse('mouseReleased', beside), mouse('mousePressed', at)]);
+    // The release and the next press arrive together: the page is busy already when they are sent.
+    await page.evaluate('setTimeout(() => { const end = performance.now() + 1500; while (performance.now() < end); }), 1');
+    await sleep(100);
+    await Promise.all([mouse('mouseReleased', beside), mouse('mousePressed', at)]);
     await sleep(150);
     await mouse('mouseReleased', at);
     assert.deepEqual(await until(async () => { const s = await sent(); return s.length && s; }, `${url}: the message`), [{ type: 'setPaused', paused: true }]);

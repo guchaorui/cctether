@@ -39,7 +39,7 @@ const PAGES = {
     + '<form action="http://plain.example/sent" method="post"><input name="a" value="1"><button id="send">Send</button></form>'),
   '/frames': html('Frames', '<p>around it</p><iframe src="https://bad.example/in"></iframe><iframe src="https://bad-late.example/in"></iframe>'
     + '<script>onhashchange = () => document.body.append(Object.assign(document.createElement("iframe"), { src: "https://bad.example/more" }))</script>'),
-  '/alert': html('Alert', '<p>behind it</p><script>setTimeout(() => alert("hello"), 50)</script>'),
+  '/alert': html('Alert', '<p>behind it</p><script>setTimeout(() => alert("hello"), 800)</script>'),
   '/login': html('Login', '<p>see https://al:s3cretpw@h.example/x</p><button>https://al:s3cretpw@h.example/x</button><i title="https://al:s3cretpw@h.example/x">i</i>'),
   '/tokens': html('Tokens', `${`<p><a href="/x?a=1&amp;__cf_chl_rt_tk=${'t0k.en-'.repeat(14)}">one</a> two /x?__cf_chl_f_tk=${'t0k.en-'.repeat(14)}</p>`.repeat(100)}<p>three</p>`),
   '/private': html('Private', '<p>none of its business</p>'),
@@ -135,7 +135,7 @@ async function open(url) {
 }
 const paused = (on) => ui.evaluate(`chrome.runtime.sendMessage({ type: 'setPaused', paused: ${on} })`);
 const ungroup = (tab) => ui.evaluate(`chrome.tabs.ungroup(${tab}).then(() => true)`);
-const share = (tab) => ui.evaluate(`chrome.runtime.sendMessage({ type: 'shareTab', tabId: ${tab} })`);
+const share = async (tab) => assert.deepEqual(await ui.evaluate(`chrome.runtime.sendMessage({ type: 'shareTab', tabId: ${tab} })`), { ok: true });
 /** Send the tab elsewhere, as the user would. */
 const go = (tab, url) => ui.evaluate(`chrome.tabs.update(${tab}, { url: ${js(url)} }).then(() => true)`);
 const at = (tab, url) => until(() => ui.evaluate(`chrome.tabs.get(${tab}).then((t) => t.status === 'complete' && t.url === ${js(url)})`), `tab ${tab} to be at ${url}`);
@@ -199,10 +199,13 @@ test('the same when a page or the user leads there, and when a call wants the ta
 });
 
 test('the same when a call attaches while the site has yet to answer: the page can\'t say then which frame is the main one', async () => {
-  await Promise.all([0, 100, 400].map(async (ms) => {
-    const tab = await open(START);
-    await ungroup(tab); // so that it isn't attached
-    await share(tab);
+  const times = [0, 100, 400];
+  const tabs = [];
+  for (const _ of times) tabs.push(await open(START));
+  // So that they aren't attached. (One after another: the group is gone while none of them is in it.)
+  for (const tab of tabs) { await ungroup(tab); await share(tab); }
+  await Promise.all(times.map(async (ms, i) => {
+    const tab = tabs[i];
     await until(async () => !(await attached(tab)), 'Chrome to let go');
     await go(tab, 'https://bad-late.example/x');
     await sleep(ms);
@@ -596,7 +599,7 @@ test('from a page of Chrome\'s, navigate says "Loaded" only if it has seen that 
   // With something to wait for, that tells.
   assert.match(await from('() => new Promise(() => {})', { wait_for: { text: 'start page' } }), new RegExp(`it did not answer\\. The text "start page" was already there`));
   // A dialog is the page's. (It comes while cctether waits for the answer; on a busy computer that takes a while.)
-  assert.match(await from('(ask) => new Promise((r) => setTimeout(r, 1800)).then(ask)', { url: 'https://good.example/alert' }),
+  assert.match(await from('(ask) => new Promise((r) => setTimeout(r, 2500)).then(ask)', { url: 'https://good.example/alert' }),
     /^Loaded https:\/\/good\.example\/alert: "Alert"\. While it was loading, a JavaScript alert dialog saying "hello" opened\. The page is frozen until it is closed/);
   await says('handle_dialog', { tab, accept: true });
   // Another extension's frame is in a page, not in an error.

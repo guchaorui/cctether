@@ -1459,11 +1459,17 @@ export function cctetherPageLib() {
     for (let i = 0; r && i < 3 && isAction(r); i++) r = closestTo(r, ROW);
     return r && isRecord(r) ? r : null;
   }
-  /** A whole page may be in an <article> or a list entry: that is no row. */
+  /**
+   * A whole page may be in an <article> or a list entry: that is no row. (The headings of what pops up from an entry, open or
+   * not, don't count; those in a part of it that is folded up do: it may be about several things.)
+   */
   function isRecord(r) {
     if (r.matches('tr,[role="row"]')) return true;
     const known = cache.records ??= new Map();
-    if (!known.has(r)) known.set(r, r.getElementsByTagName('*').length <= 400 && r.querySelectorAll(HEADING).length < 4);
+    if (!known.has(r)) {
+      const popsUp = (h) => { const p = h.closest('dialog,[popover],[role="dialog"],[role="alertdialog"],[role="menu"]'); return !!p && p !== r && r.contains(p); };
+      known.set(r, r.getElementsByTagName('*').length <= 400 && [...r.querySelectorAll(HEADING)].filter((h) => !popsUp(h)).length < 4);
+    }
     return known.get(r);
   }
 
@@ -2344,7 +2350,8 @@ export function cctetherPageLib() {
       return el;
     }
     if (pick.length > 1) {
-      return ERR('ambiguous', `${many ? 'More than 300' : pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector:`, candidates(pick));
+      const byRow = (act === 'click' || act === 'hover') && pick.slice(0, 20).some((m) => inRow(m.el)); // (those that are listed)
+      return ERR('ambiguous', `${many ? 'More than 300' : pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector${byRow ? ' or `row`' : ''}:`, candidates(pick));
     }
     const pieces = all.filter((m) => m.part);
     if (act === 'click' && pieces.length) {

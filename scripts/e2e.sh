@@ -4,6 +4,7 @@
 #   scripts/e2e.sh                                 # all of test/e2e
 #   scripts/e2e.sh mouse pictures                  # these files
 #   scripts/e2e.sh 'mouse::another row'            # only the tests whose name matches
+#   scripts/e2e.sh 'mouse::!another row'           # all but those: the two together are the whole file, in two parts
 #   scripts/e2e.sh server/test/setup.test.js       # a test file of the service
 #
 # The full output of each file is in test-logs/. The exit code is 0 if everything passed.
@@ -18,10 +19,18 @@ if ! (cd server && npm ls --silent >/dev/null 2>&1); then
   (cd server && npm ci --ignore-scripts --no-audit --no-fund --silent) || { echo 'npm ci failed in server/' >&2; exit 2; }
 fi
 
-if [ $# -eq 0 ]; then
-  for f in test/e2e/*.test.mjs; do set -- "$@" "$f"; done
-fi
 cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+if [ $# -eq 0 ]; then
+  for f in test/e2e/*.test.mjs; do
+    # By far the longest: where the files run at the same time, this one does so in three parts.
+    if [ "$cores" -ge 8 ] && [ "$f" = test/e2e/sessions.test.mjs ]; then
+      long='a screenshot that would bring the tab to the front, stopped'
+      set -- "$@" "sessions::^$long" "sessions::^(?!$long).*stopped" 'sessions::!stopped'
+    else
+      set -- "$@" "$f"
+    fi
+  done
+fi
 if [ "$cores" -ge 8 ]; then jobs=${JOBS:-$#}; else jobs=${JOBS:-1}; fi
 
 logs=$PWD/test-logs
@@ -31,9 +40,10 @@ umask 022
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cctether-e2e-XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
 
-one() { # <number> <file or name>[::<pattern>]
-  local n=$1 file=${2%%::*} pattern='' name log start rc dir=.
+one() { # <number> <file or name>[::[!]<pattern>]
+  local n=$1 file=${2%%::*} pattern='' only='' name log start rc dir=.
   [[ $2 == *::* ]] && pattern=${2#*::}
+  if [[ $pattern == '!'* ]]; then only=--test-skip-pattern=${pattern#!}; elif [ -n "$pattern" ]; then only=--test-name-pattern=$pattern; fi
   [[ $file == */* ]] || file=test/e2e/${file%.test.mjs}.test.mjs
   name=$(basename "$file" | sed -E 's/\.test\.m?js$//')
   log=$logs/$name; [ -n "$pattern" ] && log=$log-$n
@@ -41,7 +51,7 @@ one() { # <number> <file or name>[::<pattern>]
   if [[ $file == server/* ]]; then dir=server; file=${file#server/}; fi
   mkdir -p "$tmp/$n"
   start=$SECONDS
-  (cd "$dir" && TMPDIR=$tmp/$n node --test ${pattern:+"--test-name-pattern=$pattern"} "$file") > "$log.log" 2>&1
+  (cd "$dir" && TMPDIR=$tmp/$n node --test ${only:+"$only"} "$file") > "$log.log" 2>&1
   rc=$?
   # A pattern that matches nothing is not a success. (Node then reports the file itself as a test that passed.)
   if [ -n "$pattern" ] && grep -qF "✔ $file (" "$log.log"; then echo '✖ no test matches' >> "$log.log"; rc=1; fi

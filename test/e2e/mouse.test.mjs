@@ -443,7 +443,8 @@ test('a point of a picture that shows a control is meant for it, also when that 
   await open('/player');
   const at = await middle('#full');
   const picture = async () => Number((await ok('screenshot')).match(/This is screenshot (\d+)/)[1]);
-  const hidden = async () => { while (await inPage('getComputedStyle(bar).opacity') !== '0') await sleep(50); };
+  // (When it only begins to be faded in, its opacity is 0, too.)
+  const hidden = async () => { while (await inPage('bar.style.opacity === "1" || getComputedStyle(bar).opacity !== "0"')) await sleep(50); };
   // (What is only just being faded in doesn't count as shown.)
   const shown = () => fadedIn('bar');
   const before = await picture();

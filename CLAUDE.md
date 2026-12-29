@@ -47,7 +47,7 @@ README.md / README.zh-CN.md / SECURITY.md / PRIVACY.md   给用户看的说明�
 - 服务端单元测试：`cd server && npm test`（约 2 分半）
 - **浏览器测试默认放到主人的 Mac 上跑**（主人 2026-12-25 定的）：前面加 `mac-test`，用 `scripts/e2e.sh` 起（每个文件一个进程、一起跑，各打一行结果）。
   - 全套（3–6 分钟；在开发机上一个一个跑要 25 分钟以上）：`mac-test --mac --artifacts test-logs --timeout 900 bash scripts/e2e.sh`
-  - 只跑几个文件：`mac-test --artifacts test-logs bash scripts/e2e.sh mouse pictures`；只跑名字对得上的几条：`… bash scripts/e2e.sh 'mouse::another row'`
+  - 只跑几个文件：`mac-test --artifacts test-logs bash scripts/e2e.sh mouse pictures`；只跑名字对得上的几条：`… bash scripts/e2e.sh 'mouse::another row'`；除了这几条都跑：`'mouse::!another row'`（两份合起来就是整个文件，可以拆开同时跑；全套里最慢的 `sessions` 已经自动拆成三份）
   - 每个文件的完整输出在 `test-logs/<文件名>.log`（不进仓库）。没过的先看这里；同一时间只跑一个，后跑的会盖掉前一次的。
   - 跑的是命令发出那一刻工作区里的代码。退出码 69 = Mac 没连着，75 = 连接断了、结果不算，重跑；1 = 有没过的。
   - Mac 正忙时会排队，所以放后台跑，不干等。全套用 `--mac`：Mac 没连着就报错，不会悄悄落到开发机上跑 25 分钟。
