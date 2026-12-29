@@ -30,6 +30,7 @@ When your Claude Code asks, cctether can:
 HOW IT STAYS SAFE
 - Only tabs in the "cctether" tab group can be used. You choose which tabs to share, and you can drag any tab out at any time.
 - A pause button in the popup stops every action at once.
+- For pages that show keys or tokens there is a careful mode: Claude gets only common words, and a sketch instead of screenshots. It lowers the risk of leaking a secret into the conversation; it is no guarantee.
 - Both sides prove they hold the same 256-bit key before anything happens. After that, every message is encrypted with AES-256-GCM, so a proxy in between can not read or change it.
 - Connections to another computer must use wss://.
 - No analytics, no telemetry, no ads.
@@ -85,13 +86,13 @@ debugger:
 All page work goes through Chrome's debugger API, only on tabs in the user's "cctether" tab group: real mouse and keyboard input, screenshots, console messages, network requests, JavaScript dialogs, reading the page, and giving a file input the files the user's agent uploads. No other API can do this, because the extension has no host permissions and no content scripts. Chrome shows its "started debugging this browser" bar while it is attached.
 
 tabs:
-To read the title and address of tabs, to tell which tabs are in the cctether group and show the Share button for the current tab, and to open, close and navigate tabs when the user's agent asks. Tabs outside the group are not read or controlled by tools.
+To read the title and address of tabs, to tell which tabs are in the cctether group and show the Share button for the current tab, and to open, close and navigate tabs when the user's agent asks. Also to recognise tabs that a tab in careful mode opened, and copies of it, so that they are protected as well: for that, the address of each new tab, also outside the group, is compared with those of the careful ones, only on the user's computer. Tabs outside the group are not read or controlled by tools.
 
 tabGroups:
 To create the "cctether" tab group and to check, on every call, whether a tab is in it. Only tabs in this group can be used by the agent.
 
 storage:
-To keep the connection code (server address and key), the user's settings (language, paused or not), and the connection status and a short list of recent actions shown in the popup. Data stays on the user's computer.
+To keep the connection code (server address and key), the user's settings (language, paused or not), the connection status and a short list of recent actions shown in the popup, and which tabs are in careful mode (where the agent gets only known ordinary words of a page): in storage.local their numbers and site names, in storage.session (memory only) their addresses and those of the last 200 that were closed. Data stays on the user's computer.
 
 alarms:
 To check the connection on a timer and reconnect by itself, because a Manifest V3 service worker is stopped by Chrome when idle.
@@ -114,7 +115,7 @@ The extension package contains all of the extension's own code. It never downloa
 
 Tick these categories (data the extension handles when the user's agent asks):
 - Website content: page text, HTML, screenshots, console messages and network requests (including headers and bodies) of tabs the user shares.
-- Web history: the URL and title of shared tabs, and the site names in the recent-actions list.
+- Web history: the URL and title of shared tabs, the site names in the recent-actions list, and the addresses of tabs in careful mode (stored on the user's computer only).
 - User activity: clicks, typing and key presses the agent performs in shared tabs.
 - Authentication information: the connection code and key are stored locally. Tick this one too if you want to be cautious: the key is a credential, and network headers or page content the agent reads may contain credentials. The data stays on the user's computer and goes only to the user's own server.
 

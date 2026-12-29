@@ -142,7 +142,7 @@ test('page: no cut ever shows a part of a login, and every page goes further', (
         parts.push(p.slice);
         if (p.end === text.length) break;
         assert.ok(p.end > offset, `${max} from ${offset} ends at ${p.end}`);
-        assert.ok(p.note.endsWith(`To continue, call again with offset: ${p.end}.`));
+        assert.ok(String(p.note).endsWith(`To continue, call again with offset: ${p.end}.`));
         offset = p.end;
         assert.ok(n <= text.length);
       }
@@ -161,8 +161,9 @@ test('page: no cut ever shows a part of a login, and every page goes further', (
       }
     }
   }
-  assert.deepEqual(page('https://al:s3cretpw@h.example/x', 0, 12), { slice: 'https://[login hidden by cctether]', note: 'Showing characters 0–19 of 31. To continue, call again with offset: 19.', end: 19, total: 31 });
-  assert.deepEqual(page('no address here', 3, 5), { slice: 'addre', note: 'Showing characters 3–8 of 15. To continue, call again with offset: 8.', end: 8, total: 15 });
+  const plain = (p) => ({ ...p, note: String(p.note) });
+  assert.deepEqual(plain(page('https://al:s3cretpw@h.example/x', 0, 12)), { slice: 'https://[login hidden by cctether]', note: 'Showing characters 0–19 of 31. To continue, call again with offset: 19.', end: 19, total: 31 });
+  assert.deepEqual(plain(page('no address here', 3, 5)), { slice: 'addre', note: 'Showing characters 3–8 of 15. To continue, call again with offset: 8.', end: 8, total: 15 });
   // However many slashes an address begins with: no more than was asked for.
   const slashes = `https:${'/'.repeat(5000)}al:s3cretpw@h.example/x`;
   for (const [offset, max] of [[0, 500], [0, 5005], [100, 20], [5010, 30]]) {

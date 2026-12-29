@@ -3,11 +3,13 @@
 
 import { GROUP_TITLE } from '../shared/contract.js';
 import { ToolError, pausedError } from './tools/errors.js';
+import { say, join, own } from './said.js';
+import { madeByUs } from './careful.js';
 
 const GROUP_COLOR = 'cyan';
 const NO_GROUP = -1; // chrome.tabGroups.TAB_GROUP_ID_NONE
 
-const HOW_TO_SHARE = '(cctether toolbar button → "Share this tab", or drag it into the "cctether" tab group)';
+const HOW_TO_SHARE = say`(cctether toolbar button → "Share this tab", or drag it into the "cctether" tab group)`;
 
 // ---------------------------------------------------------------------------------------------
 // Restricted pages
@@ -35,15 +37,15 @@ export async function isRestrictedUrl(url) {
 }
 
 export function restrictedMessage(url) {
-  let what = 'this kind of page';
+  let what = say`this kind of page`;
   try {
     const u = new URL(url);
     if (u.protocol === 'file:') {
-      return 'Local files (file://) are not available: the user has not turned on "Allow access to file URLs" for cctether on chrome://extensions.';
+      return say`Local files (file://) are not available: the user has not turned on "Allow access to file URLs" for cctether on chrome://extensions.`;
     }
-    what = u.protocol === 'https:' || u.protocol === 'http:' ? `${u.host} (the extension store)` : `${u.protocol}// pages`;
+    what = u.protocol === 'https:' || u.protocol === 'http:' ? say`${own(u.host)} (the extension store)` : say`${own(u.protocol)}// pages`;
   } catch { /* keep default */ }
-  return `Chrome does not let extensions control ${what}. Use a normal web page (http/https) instead.`;
+  return say`Chrome does not let extensions control ${what}. Use a normal web page (http/https) instead.`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -82,7 +84,7 @@ async function getTab(tabId) {
   try {
     return await chrome.tabs.get(tabId);
   } catch {
-    throw new ToolError('no_tab', `There is no tab with id ${tabId} (it may have been closed). Call list_tabs to see the shared tabs.`);
+    throw new ToolError('no_tab', say`There is no tab with id ${tabId} (it may have been closed). Call list_tabs to see the shared tabs.`);
   }
 }
 
@@ -200,9 +202,9 @@ export function chooses(sessionId, tabId = OPENING) {
 /** cur: the session's current tab, or null; more: the others it uses (stillThere). */
 function severalError(cur, more) {
   const ids = [cur, ...more].filter(Number.isInteger).sort((a, b) => a - b).map((t) => `tab ${t}`);
-  if (more.includes(OPENING)) ids.push('one that is just being opened');
-  return new ToolError('no_tab', `Not done: this session ${ids.length > 1 ? 'uses more than one tab' : 'has no current tab, but uses another one'} (${ids.join(', ')}), so cctether can't tell which one you mean. `
-    + 'From now on, pass `tab` in every call (list_tabs shows what is in each).');
+  if (more.includes(OPENING)) ids.push(say`one that is just being opened`);
+  return new ToolError('no_tab', say`Not done: this session ${ids.length > 1 ? say`uses more than one tab` : say`has no current tab, but uses another one`} (${join(ids, ', ')}), so cctether can't tell which one you mean. `
+    .and`From now on, pass \`tab\` in every call (list_tabs shows what is in each).`);
 }
 
 /**
@@ -243,11 +245,11 @@ export async function clearCurrentTab(tabId, { sessionId = null, order = 0 } = {
 export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}) {
   if (tabArg !== undefined && tabArg !== null) {
     if (!Number.isInteger(tabArg) || tabArg < 0) {
-      throw new ToolError('bad_args', '`tab` must be a tab id (an integer) from list_tabs.');
+      throw new ToolError('bad_args', say`\`tab\` must be a tab id (an integer) from list_tabs.`);
     }
     const tab = await getTab(tabArg);
     if (!(await isShared(tab))) {
-      throw new ToolError('not_shared', `Tab ${tabArg} is not shared with cctether, so it can't be used. To use it, ask the user to share it ${HOW_TO_SHARE}, or open the page yourself with open_tab.`);
+      throw new ToolError('not_shared', say`Tab ${tabArg} is not shared with cctether, so it can't be used. To use it, ask the user to share it ${HOW_TO_SHARE}, or open the page yourself with open_tab.`);
     }
     return tab;
   }
@@ -261,14 +263,14 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
       return tab;
     }
     // Never quietly another tab instead: what this call is about is not there.
-    throw new ToolError(tab ? 'not_shared' : 'no_tab', `Not done: ${goneText(cur, tab)}. Call list_tabs, then pass \`tab\`.`);
+    throw new ToolError(tab ? 'not_shared' : 'no_tab', say`Not done: ${goneText(cur, tab)}. Call list_tabs, then pass \`tab\`.`);
   }
   const shared = await sharedTabs();
   if (!shared.length) {
-    throw new ToolError('no_tab', `No tab is shared with cctether yet. Open a page with open_tab, or ask the user to share a tab ${HOW_TO_SHARE}.`);
+    throw new ToolError('no_tab', say`No tab is shared with cctether yet. Open a page with open_tab, or ask the user to share a tab ${HOW_TO_SHARE}.`);
   }
   if (sessionId != null && !looks) {
-    throw new ToolError('no_tab', "Not done: cctether doesn't know which tab you mean. Call list_tabs, then pass `tab`.");
+    throw new ToolError('no_tab', say`Not done: cctether doesn't know which tab you mean. Call list_tabs, then pass \`tab\`.`);
   }
   if (cur != null) {
     const t = shared.find((x) => x.id === cur);
@@ -283,11 +285,11 @@ export async function resolveTab(tabArg, { sessionId = null, looks = true } = {}
     if (more.some((t) => t !== first.id)) throw severalError(null, more);
     return first;
   }
-  throw new ToolError('no_tab', `${shared.length} tabs are shared and none of them is the current tab. Call list_tabs and pass \`tab\`.`);
+  throw new ToolError('no_tab', say`${shared.length} tabs are shared and none of them is the current tab. Call list_tabs and pass \`tab\`.`);
 }
 
 /** What became of a session's current tab: tab is what chrome.tabs says about it now, null if it is closed. */
-export const goneText = (tabId, tab) => `your current tab (tab ${tabId}) ${tab ? 'is no longer shared with cctether (it left the "cctether" tab group)' : 'was closed'}`;
+export const goneText = (tabId, tab) => say`your current tab (tab ${tabId}) ${tab ? say`is no longer shared with cctether (it left the "cctether" tab group)` : say`was closed`}`;
 
 // ---------------------------------------------------------------------------------------------
 // Group changes (serialised so two calls can't create two groups in one window)
@@ -317,9 +319,9 @@ async function addToGroup(tab, check = () => {}) {
 function groupError(e) {
   const msg = String(e?.message ?? e);
   if (/normal window/i.test(msg)) {
-    return new ToolError('internal', 'Tabs in pop-up or app windows cannot be put in a tab group. Open the page in a normal browser window.');
+    return new ToolError('internal', say`Tabs in pop-up or app windows cannot be put in a tab group. Open the page in a normal browser window.`);
   }
-  return new ToolError('internal', `Could not put the tab into the cctether group: ${msg}`);
+  return new ToolError('internal', say`Could not put the tab into the cctether group: ${msg}`);
 }
 
 /** Put a tab into its window's cctether group (created if missing). */
@@ -363,7 +365,7 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
     const windowId = g ? g.windowId : last?.id;
     // Right before the tab is made, with nothing awaited in between.
     if (paused()) throw pausedError();
-    if (Date.now() > deadline) throw new ToolError('busy', 'Not done: other tabs were being opened for so long that this call ran out of time. No tab was opened. Try again.');
+    if (Date.now() > deadline) throw new ToolError('busy', say`Not done: other tabs were being opened for so long that this call ran out of time. No tab was opened. Try again.`);
     let tab;
     if (windowId === undefined) {
       const w = await chrome.windows.create({ url, focused: !!active, type: 'normal' });
@@ -371,6 +373,7 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
     } else {
       tab = await chrome.tabs.create({ windowId, url, active: !!active });
     }
+    madeByUs(tab.id);
     const check = () => { if (paused()) throw pausedError(); };
     try {
       check();
@@ -390,9 +393,9 @@ export async function openSharedTab(url, active, { paused = () => false, deadlin
 /** openSharedTab was stopped by a pause with the tab already there: what became of it. */
 async function leftOpen(tabId) {
   const t = await chrome.tabs.get(tabId).catch(() => null);
-  const state = !t ? 'It is closed by now.'
-    : `cctether loaded nothing in it and left it as it is: it is ${await isShared(t) ? 'in the cctether group' : 'not shared with cctether, so only the user can use or close it'}.`;
-  const e = pausedError(`Opened tab ${tabId}, but then the user paused cctether. ${state}`);
+  const state = !t ? say`It is closed by now.`
+    : say`cctether loaded nothing in it and left it as it is: it is ${await isShared(t) ? say`in the cctether group` : say`not shared with cctether, so only the user can use or close it`}.`;
+  const e = pausedError(say`Opened tab ${tabId}, but then the user paused cctether. ${state}`);
   e.tab = { id: tabId, title: '', url: '' };
   return e;
 }

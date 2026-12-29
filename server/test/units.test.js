@@ -117,7 +117,7 @@ test('tool definitions are well-formed', () => {
     assert.equal(t.inputSchema.additionalProperties, false);
     assert.equal(typeof t.annotations.readOnlyHint, 'boolean');
   }
-  assert.equal(names.size, 25);
+  assert.equal(names.size, 26);
 });
 
 test('connection codes: server encodes, extension decodes', async () => {

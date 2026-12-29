@@ -41,7 +41,7 @@ export function cctetherPageLib() {
    * the message marked as untrusted page content.
    */
   const ERR = (code, message, list) => ({ __error: list ? { code, message, list } : { code, message } });
-  const AGAIN = 'Call read_page (mode "interactive") or find again to get fresh numbers.';
+  const AGAIN = { toString: () => say`Call read_page (mode "interactive") or find again to get fresh numbers.` };
   /** Identifies this document: the library is set up again in every new document. */
   const docToken = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}`;
 
@@ -62,43 +62,43 @@ export function cctetherPageLib() {
     // Numbers start again at 1 in every document: a caller that got a number from an earlier
     // call passes that document's token, so a navigation in between can't redirect it.
     if (t && t.doc != null && t.doc !== docToken) {
-      return ERR('stale_ref', 'The page navigated or reloaded in the meantime, so cctether stopped. Check the page and try again.');
+      return ERR('stale_ref', say`The page navigated or reloaded in the meantime, so cctether stopped. Check the page and try again.`);
     }
     if (t && t.ref != null) {
       if (retired.has(t.ref)) {
         const was = retired.get(t.ref);
-        return ERR('stale_ref', `What stands ${was.startsWith('in ') ? 'in the row of' : 'in'} element ${t.ref} has changed since you got that number (${was.replace(/^in the/, 'it was in the')}), so nothing was done: the page may use the element for another row now. ${AGAIN}`);
+        return ERR('stale_ref', say`What stands ${isRow(was) ? say`in the row of` : say`in`} element ${t.ref} has changed since you got that number (${itWas(was)}), so nothing was done: the page may use the element for another row now. ${AGAIN}`);
       }
       if (!refs.get(t.ref)?.el.deref()) {
-        return ERR('stale_ref', `Element ${t.ref} is not known on the current page (numbers are reset when the page navigates or reloads). ${AGAIN}`);
+        return ERR('stale_ref', say`Element ${t.ref} is not known on the current page (numbers are reset when the page navigates or reloads). ${AGAIN}`);
       }
       const el = refEl(t.ref);
-      if (!el) return ERR('stale_ref', `Element ${t.ref} has been removed from the page (or the frame it was in has navigated). ${AGAIN}`);
+      if (!el) return ERR('stale_ref', say`Element ${t.ref} has been removed from the page (or the frame it was in has navigated). ${AGAIN}`);
       if (t.doc == null && otherRow(told.get(t.ref), el)) {
         // The old number is gone for good, so that the same call once more doesn't get through.
         const was = told.get(t.ref).says;
         retire(t.ref);
-        return ERR('stale_ref', `What stands ${was.startsWith('in ') ? 'in the row of' : 'in'} element ${t.ref} has changed since you got that number (${was.replace(/^in the/, 'it was in the')}), so nothing was done: the page may use the element for another row now. If it is still the one you mean, use its new number:`, [candidate(el, 0)]);
+        return ERR('stale_ref', say`What stands ${isRow(was) ? say`in the row of` : say`in`} element ${t.ref} has changed since you got that number (${itWas(was)}), so nothing was done: the page may use the element for another row now. If it is still the one you mean, use its new number:`, [candidate(el, 0)]);
       }
       if (t.query?.held != null && otherRow(held.get(t.query.held), el)) {
-        return ERR('no_element', 'Nothing was done: the page changed in the meantime, and something else stands in the row of this element now. Look at the page again.');
+        return ERR('no_element', say`Nothing was done: the page changed in the meantime, and something else stands in the row of this element now. Look at the page again.`);
       }
       if (t.query?.row != null) { // chosen by its row a moment ago: is it still the one?
         const again = byRow(t.query);
-        if (again.__error) return ERR(again.__error.code, `The page changed in the meantime. ${again.__error.message}`, again.__error.list);
-        if (again !== el) return ERR('no_element', 'Nothing was done: the page changed in the meantime, and another element is in that row now. Look at the page again.');
+        if (again.__error) return ERR(again.__error.code, say`The page changed in the meantime. ${again.__error.message}`, again.__error.list);
+        if (again !== el) return ERR('no_element', say`Nothing was done: the page changed in the meantime, and another element is in that row now. Look at the page again.`);
       }
       return el;
     }
     if (t && t.row != null) return byRow(t);
     if (t && t.text != null) return byText(t.text, t.selector, t.act);
     if (t && t.selector != null) return bySelector(t.selector, firstMatch);
-    return ERR('bad_args', 'Pass ref or selector to say which element.');
+    return ERR('bad_args', say`Pass ref or selector to say which element.`);
   }
 
   function queryAll(root, selector) {
     try { return root.querySelectorAll(selector); } catch (e) {
-      return ERR('bad_args', `Invalid CSS selector ${JSON.stringify(selector)}: ${e.message}`);
+      return ERR('bad_args', say`Invalid CSS selector ${given(selector)}: ${e.message}`);
     }
   }
 
@@ -122,10 +122,10 @@ export function cctetherPageLib() {
     }
     if (hits.length === 1) return pick(hits[0]);
     if (hits.length > 1) {
-      return ERR('ambiguous', `Nothing in the page itself matches the selector ${JSON.stringify(selector)}, but elements in ${hits.length} of its frames (iframes) do, so cctether did not pick one. Pass the ref of the right one:`,
+      return ERR('ambiguous', say`Nothing in the page itself matches the selector ${given(selector)}, but elements in ${hits.length} of its frames (iframes) do, so cctether did not pick one. Pass the ref of the right one:`,
         hits.slice(0, 10).map((l) => candidate(pick(l), 0)));
     }
-    return ERR('no_element', `No element matches the selector ${JSON.stringify(selector)}. Check it with find, or use wait_for if it appears later.${blindNote()}`);
+    return ERR('no_element', say`No element matches the selector ${given(selector)}. Check it with find, or use wait_for if it appears later.${blindNote()}`);
   }
 
   /** The element itself, or for a frame cctether can reach, its document's body. */
@@ -143,9 +143,64 @@ export function cctetherPageLib() {
     return el.__error ? el : frameRoot(el);
   }
 
+  // ---- careful mode (SPEC §5.2) -----------------------------------------------------------------
+  // There the extension hands over only some of the page's words. So that it can tell them from
+  // cctether's own, those are marked: say`…` is a sentence of cctether's, and what is put into it is
+  // the page's, unless it is a number. The marks are random, so that no page can write them.
+  // Without careful mode there are none, and say`…` is just the text.
+  let mark = null;
+  /** What a row or an element was (rowFacts): is it a row? And as a sentence of its own. */
+  const isRow = (says) => /^(?:\uE000[^<]*<)?in the/.test(says);
+  const itWas = (says) => says.replace(/^(\uE000[^<]*<)?in the/, '$1it was in the');
+  function careful(m) {
+    if (m === mark) return;
+    const before = mark;
+    mark = m;
+    // What was noted without marks may have been cut within a word: it isn't told any more.
+    const anew = (says) => (before ? says.replaceAll(before, m) : own('what it was is not told in careful mode'));
+    for (const t of told.values()) if (t?.says) t.says = anew(t.says);
+    for (const [n, says] of retired) retired.set(n, anew(says));
+  }
+  const own = (t) => (mark && t !== '' ? `${mark}<${t}${mark}>` : t);
+  function say(strings, ...values) {
+    let out = '';
+    strings.forEach((t, i) => {
+      out += own(t);
+      if (i < values.length) out += typeof values[i] === 'number' ? own(String(values[i])) : String(values[i]);
+    });
+    return out;
+  }
+
+  /** A text of the page's in quotes. The quotes are cctether's, so that they stay if the text is left out. */
+  const quote = (t) => (mark ? own('"') + JSON.stringify(t).slice(1, -1) + own('"') : JSON.stringify(t));
+
+  /** The same of what Claude has written, which it knows. */
+  const given = (t) => own(JSON.stringify(t));
+
   // ---- small helpers ---------------------------------------------------------------------------
-  const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
-  const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  // (U+FEFF is not drawn, but counts as white space in a RegExp: in careful mode it must not make words of a key.)
+  const norm = (s) => (mark ? String(s ?? '').replaceAll('\uFEFF', '\u2060') : String(s ?? '')).replace(/\s+/g, ' ').trim();
+  function clip(s, n) {
+    if (s.length <= n) return s;
+    let t = s.slice(0, n - 1);
+    // In careful mode only whole words are left: a key cut in two can begin with one. (Scripts without spaces are cut anywhere.)
+    // Nor do short ones (of one or two letters) stay at the end: how many of them come in a row is part of the rule (words.js).
+    // And no numerals: of three in a row, which are left out, two would be let through.
+    if (mark) {
+      const nothing = /[^\S\uFEFF]/; // (white space, but see norm)
+      if (!nothing.test(s[n - 1])) {
+        const run = /[\S\uFEFF]*$/.exec(t)[0];
+        const address = /@|:\/\//.test(run + /^[\S\uFEFF]*/.exec(s.slice(n - 1))[0]); // (left out whole)
+        t = address ? t.slice(0, t.length - run.length) : t.replace(/(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}])[\S\uFEFF])*$/u, '')
+          .replace(/[零〇一二三四五六七八九十百千万亿两幺廿卅壹贰叁肆伍陆柒捌玖拾佰仟貳貮參叄陸兩萬億弌弍弎]+$/, '');
+      }
+      const parts = t.split(/([^\S\uFEFF]+)/); // words, and what is between them
+      // (Signs can stand between short ones, too: "IN—ON". A letter of another script ends such a row.)
+      while (parts.length && !/(?:[\p{Script=Latin}\p{N}]{3}|(?!\p{Script=Latin})\p{L})[^\p{L}\p{N}]*$/u.test(parts.at(-1))) parts.pop();
+      t = parts.join('');
+    }
+    return `${t}…`;
+  }
   const vw = () => window.innerWidth || document.documentElement.clientWidth;
   const vh = () => window.innerHeight || document.documentElement.clientHeight;
 
@@ -299,19 +354,19 @@ export function cctetherPageLib() {
   /** ' (N frames … can't be searched)' when the page has frames cctether can't look into. */
   function blindNote() {
     const { blind, pdfs, guess } = unseen();
-    return (blind ? ` (${blind === 1 ? 'One frame' : `${blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '')
-      + (pdfs ? ` (${guess ? 'What seems to be ' : ''}${pdfs > 1 ? `${pdfs} PDFs` : guess ? 'a PDF' : 'A PDF'} on the page can't be searched: take a screenshot to see ${pdfs === 1 ? 'it' : 'them'}.)` : '');
+    return (blind ? say` (${blind === 1 ? say`One frame` : say`${blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '')
+      + (pdfs ? say` (${guess ? say`What seems to be ` : ''}${pdfs > 1 ? say`${pdfs} PDFs` : guess ? say`a PDF` : say`A PDF`} on the page can't be searched: take a screenshot to see ${pdfs === 1 ? say`it` : say`them`}.)` : '');
   }
 
   /** 'frame "Workload"' (or 'a frame'): how results name a frame. */
   function frameName(fe) {
     const n = clip(norm(fe.title || fe.name || fe.getAttribute('aria-label') || ''), 60);
-    return n ? `frame ${JSON.stringify(n)}` : 'a frame';
+    return n ? say`frame ${quote(n)}` : own('a frame');
   }
   /** ' in frame "Workload"' for an element in a frame, else ''. */
   const inFrame = (el) => {
     const fe = el && hostFrame(el.ownerDocument);
-    return fe ? ` in ${frameName(fe)}` : '';
+    return fe ? say` in ${frameName(fe)}` : '';
   };
 
   /**
@@ -333,9 +388,9 @@ export function cctetherPageLib() {
 
   /** 'frame "Workload" → /app/form (1200×800)' */
   function frameLine(fe) {
-    const src = frameSrc(fe).text;
+    const src = mark ? '' : frameSrc(fe).text;
     const b = contentBox(fe);
-    return `${frameName(fe)}${src ? ` → ${src}` : ''} (${Math.round(b.right - b.left)}×${Math.round(b.bottom - b.top)})`;
+    return say`${frameName(fe)}${src ? ` → ${src}` : ''} (${Math.round(b.right - b.left)}×${Math.round(b.bottom - b.top)})`;
   }
 
   /** Does el, or an element it is rendered in within its document, rotate, scale, flip or zoom it? */
@@ -371,7 +426,7 @@ export function cctetherPageLib() {
     return cache.plain.get(d);
   }
 
-  const transformedError = (el) => ERR('no_element', `${labelIn(el)} is in a frame that is rotated, scaled or zoomed (CSS), so cctether can't tell where it is on the screen. Use evaluate to work with it.`);
+  const transformedError = (el) => ERR('no_element', say`${labelIn(el)} is in a frame that is rotated, scaled or zoomed (CSS), so cctether can't tell where it is on the screen. Use evaluate to work with it.`);
 
   /** Where a frame element shows its document (its content box), in its own document's px. */
   function contentBox(fe) {
@@ -638,23 +693,28 @@ export function cctetherPageLib() {
     const t = clip(norm(v), 30);
     return ONE_WORD.test(t) ? t : JSON.stringify(t);
   }
+  /** An element's tag. It is only cctether's word, and the page's own, if HTML has such a tag. */
+  function tagName(el) {
+    const n = el.localName || '#node';
+    return mark && (n.includes('-') || !/^\[object HTML(?!Unknown)/.test(Object.prototype.toString.call(el))) && !/^(svg|#node)$/.test(n) ? n : own(n);
+  }
   /** "div#pane.main" */
   const tagOf = (el) => [
-    el.localName || '#node',
-    ...(el.id ? [`#${idText(el.id)}`] : []),
-    ...[...(el.classList || [])].slice(0, 2).map((c) => `.${idText(c)}`),
+    tagName(el),
+    ...(el.id && !mark ? [`#${idText(el.id)}`] : []),
+    ...[...(mark ? [] : el.classList || [])].slice(0, 2).map((c) => `.${idText(c)}`),
   ].join('');
 
   /** An element without its text: for big ones, whose text says nothing in particular. */
   function tagDesc(el) {
     const name = norm(el.getAttribute('aria-label') || '');
-    return tagOf(el) + (name ? ` ${JSON.stringify(clip(name, 40))}` : '');
+    return tagOf(el) + (name ? say` ${quote(clip(name, 40))}` : '');
   }
 
   function shortDesc(el) {
-    if (!el) return 'nothing';
+    if (!el) return own('nothing');
     const t = clip(norm(textOf(el) || el.textContent || ''), 40);
-    return tagOf(el) + (t ? ` ${JSON.stringify(t)}` : '');
+    return tagOf(el) + (t ? say` ${quote(t)}` : '');
   }
 
   // ---- visible text, shadow DOM included (SPEC §5.2) ---------------------------------------------
@@ -1086,10 +1146,10 @@ export function cctetherPageLib() {
 
   /** "button "Sign in"" etc. — used in tool results. */
   function label(el) {
-    const kind = kindOf(el) || el.localName;
+    const kind = kindOf(el) ? own(kindOf(el)) : tagName(el);
     const hide = hiding(el);
     const name = clip(hide((isSvgText(el) && drawnText(el)[0]) || accName(el)), 60);
-    return name ? `${kind} ${JSON.stringify(name)}` : (el.id ? `${kind}#${idText(hide(el.id))}` : kind);
+    return name ? say`${kind} ${quote(name)}` : (el.id && !mark ? `${kind}#${idText(hide(el.id))}` : kind);
   }
   /** label(), saying which frame the element is in, if it is in one. */
   const labelIn = (el) => label(el) + inFrame(el);
@@ -1577,7 +1637,7 @@ export function cctetherPageLib() {
     const logins = parts.map(loginsOfRow);
     if (logins.includes(null)) return '';
     const hide = logins.some((l) => l.length) ? hidingParts(logins.flat()) : (t) => t;
-    return `in the row ${JSON.stringify(clip(parts.reduce((t, r) => hiding(r)(t), hide(says.join(' | '))), 70))}`;
+    return say`in the row ${quote(clip(parts.reduce((t, r) => hiding(r)(t), hide(says.join(' | '))), 70))}`;
   }
   /** The parts of logins in web addresses that r shows: what is left of a line without a link in it, the service might not know for one. null: can't tell. */
   function loginsOfRow(r) {
@@ -1673,7 +1733,7 @@ export function cctetherPageLib() {
       const c = k.localName === 'label' ? labelled(k) : k;
       return !!c && c !== own && (isUsual(c, row) || (lone && isButton(c)));
     };
-    if ([cell, theirCell].some((c) => (c?.rowSpan ?? 1) !== 1 || Number(c?.getAttribute('aria-rowspan') ?? 1) !== 1)) return 'a cell of it spans several rows';
+    if ([cell, theirCell].some((c) => (c?.rowSpan ?? 1) !== 1 || Number(c?.getAttribute('aria-rowspan') ?? 1) !== 1)) return say`a cell of it spans several rows`;
     // The first box around el that has something of its own to say must have the text in it.
     let part = el; // what el is in, in that box
     for (let p = flatParent(el); p && !(table && cell ? !showsIn(cell, p) : p === flatParent(row)); part = p, p = flatParent(p)) {
@@ -1685,40 +1745,40 @@ export function cctetherPageLib() {
         range.selectNodeContents(place.node);
         if (gapOf({ parts: [{ r: [...range.getClientRects()] }] }, mine) < Infinity) break;
         const near = (linesIn(p, { leave, fields: true }) ?? []).flatMap((l) => l.parts).filter((x) => gapOf({ parts: [x] }, mine) < Infinity);
-        if (near.some((x) => { let q = x.node; while (q && flatParent(q) !== p) q = flatParent(q); return q && q !== part && !(q.nodeType === 1 && showsIn(q, own)); })) return 'other words of it stand beside it';
+        if (near.some((x) => { let q = x.node; while (q && flatParent(q) !== p) q = flatParent(q); return q && q !== part && !(q.nodeType === 1 && showsIn(q, own)); })) return say`other words of it stand beside it`;
         break;
       }
       const lines = linesIn(p, { leave, fields: true });
       // (A price or a number beside the button of a card says nothing against it. In a table it may be a day, or a place, unless it is in a field for numbers: how many.)
       const minor = (l) => isCount(l.full) && (l.parts[0].node.nodeType === 1 ? isAmount(l.parts[0].node) : !table);
-      if (!lines || !lines.every(minor) || hasPicture(p, el, leave)) return 'what stands nearer to it says something else';
+      if (!lines || !lines.every(minor) || hasPicture(p, el, leave)) return say`what stands nearer to it says something else`;
       if (p === row) break;
     }
     // Is the text really all, or does more stand right beside it?
     const all = partsOfRow(place.row).map((x) => linesIn(x, { leave: (k) => k === el || targets.has(k), fields: true }));
-    if (all.includes(null)) return 'the row is too big';
+    if (all.includes(null)) return say`the row is too big`;
     const pieces = all.flat().flatMap((l) => l.parts).filter((x) => !theirCell || showsIn(theirCell, x.node.nodeType === 1 ? x.node : parentOf(x.node)));
     const mine = place.node.nodeType === 1 ? pieces.filter((x) => showsIn(place.node, parentOf(x.node)) || x.node === place.node)
       : (linesIn(linesOf(place.node) ?? own, { leave, max: 5000 }) ?? []).find((l) => isLine(l, low) && l.parts.some((x) => x.node === place.node))?.parts;
-    if (!mine?.length) return 'the text is no line of it';
+    if (!mine?.length) return say`the text is no line of it`;
     const nodes = new Set(mine.map((x) => x.node));
     // (A badge, which looks different, may stand closer than the other half of a name.)
     const me = looks({ parts: mine });
     const more = (x) => { const it = looks({ parts: [x] }); return gapOf({ parts: mine }, { parts: [x] }) < me.size * (it.size === me.size && it.weight === me.weight && it.color === me.color ? 1 : 0.5); };
-    if (pieces.some((x) => !nodes.has(x.node) && more(x))) return 'more stands right beside the text';
-    if (table && cell && cell !== theirCell && isDataColumn(cell, row)) return 'other rows have text of their own in its column';
+    if (pieces.some((x) => !nodes.has(x.node) && more(x))) return say`more stands right beside the text`;
+    if (table && cell && cell !== theirCell && isDataColumn(cell, row)) return say`other rows have text of their own in its column`;
     // A row of a table is named by any of its cells; an entry, a card, or a cell with both in it by its first line
     // or its heading. What is under another heading is that one's.
     const box = !table ? row : cell && cell === theirCell ? cell : null;
     if (!box) return null;
     const heads = [...allInside(box)].filter((h) => h.matches('h1,h2,h3,h4,h5,h6,[role="heading"]') && rendered(h));
     const level = (h) => Number(h.localName[1]) || Number(h.getAttribute('aria-level')) || 2;
-    if (heads.length > 1 && level(heads[1]) <= level(heads[0])) return 'there are several headings in it';
-    if (!table && [...box.querySelectorAll(ROW)].some((r) => rendered(r) && !isAction(r))) return 'there are other rows in it';
+    if (heads.length > 1 && level(heads[1]) <= level(heads[0])) return say`there are several headings in it`;
+    if (!table && [...box.querySelectorAll(ROW)].some((r) => rendered(r) && !isAction(r))) return say`there are other rows in it`;
     const first = linesIn(box, { leave, fields: true })?.find((l) => !isCount(l.full));
-    if (!first?.parts.some((x) => nodes.has(x.node)) && !(heads.length && showsIn(heads[0], own))) return 'the text is neither its first line nor its heading';
+    if (!first?.parts.some((x) => nodes.has(x.node)) && !(heads.length && showsIn(heads[0], own))) return say`the text is neither its first line nor its heading`;
     const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    if (heads.some((h) => !showsIn(h, own) && follows(own, h) && follows(h, el))) return 'another heading stands between them';
+    if (heads.some((h) => !showsIn(h, own) && follows(own, h) && follows(h, el))) return say`another heading stands between them`;
     return null;
   }
 
@@ -1737,13 +1797,13 @@ export function cctetherPageLib() {
       return inColumn(r).some((c) => c.localName !== 'th' && (linesIn(c, { leave: own }) ?? []).some((l) => !isCount(l.full)));
     });
   }
-  const noSuchInRow = (want, what) => `The row with ${want} shows no ${what}. Some show only while the mouse is over the row: hover its text first (hover with text ${want}), then repeat this call.`;
+  const noSuchInRow = (want, what) => say`The row with ${want} shows no ${what}. Some show only while the mouse is over the row: hover its text first (hover with text ${want}), then repeat this call.`;
 
   /** The single element that `text` and/or `selector` mean in the row that has `row` as all of a cell or line. */
   function byRow(o) {
     const low = norm(o.row).toLowerCase();
-    if (!low) return ERR('bad_args', '`row` is empty.');
-    const want = JSON.stringify(clip(norm(o.row), 100));
+    if (!low) return ERR('bad_args', say`\`row\` is empty.`);
+    const want = given(clip(norm(o.row), 100));
     let all = [];
     if (o.text != null) {
       all = textMatches(o.text, o.selector, null, { act: 'row' });
@@ -1755,29 +1815,29 @@ export function cctetherPageLib() {
         for (const el of list) if (rendered(el)) all.push({ el, tier: 0 });
       }
     }
-    const what = `${o.text != null ? `${JSON.stringify(clip(norm(o.text), 100))}${o.selector != null ? ` in what ${JSON.stringify(o.selector)} finds` : ''}` : `element matching ${JSON.stringify(o.selector)}`}`;
-      const TELL = 'Pass the ref of the right one:';
-    if (all.cut || all.length > 5000) return ERR('ambiguous', `There is too much on the page to be sure which ${what} is meant. Use a narrower selector.`);
+    const what = say`${o.text != null ? say`${given(clip(norm(o.text), 100))}${o.selector != null ? say` in what ${given(o.selector)} finds` : ''}` : say`element matching ${given(o.selector)}`}`;
+      const TELL = say`Pass the ref of the right one:`;
+    if (all.cut || all.length > 5000) return ERR('ambiguous', say`There is too much on the page to be sure which ${what} is meant. Use a narrower selector.`);
     const ms = all.filter((m) => m.tier <= 1);
     if (!ms.length) {
       const [place, ...more] = placesOf(low, new Set()) ?? [];
       if (place?.row && more.every((p) => p.row === place.row) && !all.some((m) => partsOfRow(place.row).some((x) => showsIn(x, m.el)))) return ERR('no_element', noSuchInRow(want, what));
       const said = o.text != null ? byText(o.text, o.selector, 'click') : null;
-      return said?.__error ? said : ERR('no_element', `No visible element ${o.text != null ? `has the text ${what}` : `matches ${JSON.stringify(o.selector)}`}.`);
+      return said?.__error ? said : ERR('no_element', say`No visible element ${o.text != null ? say`has the text ${what}` : say`matches ${given(o.selector)}`}.`);
     }
     // (With a selector alone, what else it finds may well be where the text stands.)
     const targets = new Set(o.text != null ? ms.flatMap((m) => [m.el, ...(m.el.labels ?? [])]) : []);
     const places = placesOf(low, targets);
     const own = new Map(); // a part of a row -> all its parts
     const partsOf = (r) => { if (!own.has(r)) own.set(r, partsOfRow(r)); return own.get(r); };
-    if (!places) return ERR('ambiguous', `Not sure where ${want} stands on the page: a part of it is too big. ${TELL}`, candidates(ms));
+    if (!places) return ERR('ambiguous', say`Not sure where ${want} stands on the page: a part of it is too big. ${TELL}`, candidates(ms));
     if (!places.length) {
-      if (low.includes(' | ')) return ERR('no_element', `No cell or line says ${want}: \`row\` takes one of them, such as ${JSON.stringify(clip(norm(o.row).split(' | ')[0], 100))}. Nothing was done.`);
-      if (low === norm(o.text ?? '').toLowerCase()) return ERR('no_element', `Only ${what} itself says ${want}, so nothing was done: \`row\` is for another text in the same row. Leave it out, or pass the ref of the right one:`, candidates(ms));
+      if (low.includes(' | ')) return ERR('no_element', say`No cell or line says ${want}: \`row\` takes one of them, such as ${quote(clip(norm(o.row).split(' | ')[0], 100))}. Nothing was done.`);
+      if (low === norm(o.text ?? '').toLowerCase()) return ERR('no_element', say`Only ${what} itself says ${want}, so nothing was done: \`row\` is for another text in the same row. Leave it out, or pass the ref of the right one:`, candidates(ms));
       const near = ms.filter((m) => rowSays(m.el)?.join(' ').toLowerCase().includes(low));
       return near.length
-        ? ERR('no_element', `${want} is only a part of what a row says, so nothing was done: \`row\` takes all of a cell or line. Pass that, or the ref of the right one:`, candidates(near))
-        : ERR('no_element', `The page shows no line or cell that says exactly ${want}, so nothing was done. (Text of buttons and links beside it counts too.) What says ${what}:`, candidates(ms));
+        ? ERR('no_element', say`${want} is only a part of what a row says, so nothing was done: \`row\` takes all of a cell or line. Pass that, or the ref of the right one:`, candidates(near))
+        : ERR('no_element', say`The page shows no line or cell that says exactly ${want}, so nothing was done. (Text of buttons and links beside it counts too.) What says ${what}:`, candidates(ms));
     }
     const rows = [];
     const numberOf = new Map(); // a row, or a part of one -> its number in rows
@@ -1788,21 +1848,21 @@ export function cctetherPageLib() {
       rows.push(row);
     }
     const inRows = ms.filter((m) => numberOf.has(rowAround(m.el)));
-    if (rows.length > 1) return ERR('ambiguous', `${want} stands in ${rows.length === 50 ? '50 or more' : rows.length} places on the page, so cctether did not pick one. ${TELL}`, candidates(inRows.length ? inRows : ms));
-    if (!rows[0]) return ERR('no_element', `${want} is not in a table row, list entry or article: cctether can't tell what belongs to it. ${TELL}`, candidates(ms));
+    if (rows.length > 1) return ERR('ambiguous', say`${want} stands in ${rows.length === 50 ? say`50 or more` : rows.length} places on the page, so cctether did not pick one. ${TELL}`, candidates(inRows.length ? inRows : ms));
+    if (!rows[0]) return ERR('no_element', say`${want} is not in a table row, list entry or article: cctether can't tell what belongs to it. ${TELL}`, candidates(ms));
     if (!inRows.length) {
       const deeper = ms.filter((m) => partsOf(rows[0]).some((x) => showsIn(x, m.el)));
       return deeper.length
-        ? ERR('no_element', `In the row with ${want}, ${what} is in an entry of its own, so cctether can't tell whether it belongs to ${want}. ${TELL}`, candidates(deeper))
+        ? ERR('no_element', say`In the row with ${want}, ${what} is in an entry of its own, so cctether can't tell whether it belongs to ${want}. ${TELL}`, candidates(deeper))
         : ERR('no_element', noSuchInRow(want, what));
     }
     const pick = preferred(inRows, all.filter((m) => m.part && partsOf(rows[0]).includes(rowAround(m.el))));
-    if (pick.length > 1) return ERR('ambiguous', `The row with ${want} has ${pick.length} of ${what}, so cctether did not pick one. ${TELL}`, candidates(pick));
+    if (pick.length > 1) return ERR('ambiguous', say`The row with ${want} has ${pick.length} of ${what}, so cctether did not pick one. ${TELL}`, candidates(pick));
     const { el } = pick[0];
     const whys = places.map((p) => notOfRow(el, p, low, targets));
     const why = whys.every(Boolean) ? whys.at(-1) : null;
     cache.saidAt = places.filter((p, i) => !whys[i]).map((p) => p.nodes.map((n) => ({ n, was: sayingOf(n) })));
-    return why ? ERR('no_element', `Not sure that it belongs to ${want} (${why}), so nothing was done. If it is the right one, pass its ref:`, candidates(pick)) : el;
+    return why ? ERR('no_element', say`Not sure that it belongs to ${want} (${why}), so nothing was done. If it is the right one, pass its ref:`, candidates(pick)) : el;
   }
 
   // Pages use the same elements again for other records (long lists that scroll). So when Claude is told the
@@ -1907,7 +1967,7 @@ export function cctetherPageLib() {
     if (!names.length && !pieces.some((x) => /\p{L}/u.test(x.t))) names = pieces.filter((x) => /[$€£¥]\s?\d|^\d+ ?[kmgtp]i?b$/i.test(x.raw)).map((x) => x.raw);
     // (A card or an entry on its own is the only one there is: a page section with tabs, a list with one entry.)
     if (!rowsBeside(r).length && !r.matches('tr,[role="row"]')) names = [];
-    return { key, names, says: inRow(el) || `it was ${labelIn(el)}`, own: key || names.length ? null : ownFacts(el) };
+    return { key, names, says: inRow(el) || say`it was ${labelIn(el)}`, own: key || names.length ? null : ownFacts(el) };
   }
   /** The row that el is in, or that it is itself, or its entry in a list of links. */
   function ownRow(el) {
@@ -1940,7 +2000,7 @@ export function cctetherPageLib() {
   function retire(n) {
     const el = refs.get(n)?.el.deref();
     if (el) refOf.delete(el);
-    retired.set(n, told.get(n)?.says ?? 'in its row');
+    retired.set(n, told.get(n)?.says ?? say`in its row`);
     if (retired.size > 2000) retired.delete(retired.keys().next().value);
     refs.delete(n);
     told.delete(n);
@@ -2042,7 +2102,7 @@ export function cctetherPageLib() {
   function textMatches(text, selector, docs = null, { act = null } = {}) {
     const LOOKED_AT = 5000; // elements that a selector finds, at most
     const needle = norm(text);
-    if (!needle) return ERR('bad_args', '`text` is empty.');
+    if (!needle) return ERR('bad_args', say`\`text\` is empty.`);
     const picks = act === 'click' || act === 'row'; // a part of what a control says doesn't name it
     const low = needle.toLowerCase();
     const found = new Map(); // Element -> best tier, in the order found
@@ -2267,15 +2327,15 @@ export function cctetherPageLib() {
   /** A line about a candidate element, with where it is, for "which one?" lists. */
   function candidate(el, tier) {
     const r = topRect(el);
-    let s = `[${tell(el)}] ${labelIn(el)} at (${Math.round(r.left + r.width / 2)}, ${Math.round(r.top + r.height / 2)})`;
+    let s = say`[${tell(el)}] ${labelIn(el)} at (${Math.round(r.left + r.width / 2)}, ${Math.round(r.top + r.height / 2)})`;
     const w = where(el);
-    if (w) s += ` ${w}`;
+    if (w) s += say` ${w}`;
     // What takes the press, if that is more than el says; and the row it is in.
     const c = pressable(el);
     const more = !!c && c !== el && isControl(c) && !shownBy(c).includes(shownBy(el)[0]);
-    if (more) s += ` in ${label(c)}`;
+    if (more) s += say` in ${label(c)}`;
     const row = inRow(el);
-    if (row) return `${s} ${row}${tier === 2 && !more ? ' (contains it)' : ''}`;
+    if (row) return say`${s} ${row}${tier === 2 && !more ? say` (contains it)` : ''}`;
     // Some context to tell look-alikes apart, e.g. the table row an "Edit" button is in.
     const own = norm(textOf(el) || accName(el));
     for (let p = parentOf(el), i = 0; p && i < 4 && !more; p = parentOf(p), i++) {
@@ -2283,17 +2343,17 @@ export function cctetherPageLib() {
       const t = norm(textOf(p));
       if (t.length > own.length + 2) {
         const hide = hiding(p);
-        s += ` in ${hide(tagDesc(p))} ${JSON.stringify(clip(hide(t), 70))}`;
+        s += say` in ${hide(tagDesc(p))} ${quote(clip(hide(t), 70))}`;
         break;
       }
     }
-    if (tier === 2 && !more) s += ' (contains it)';
+    if (tier === 2 && !more) s += say` (contains it)`;
     return s;
   }
 
   function candidates(ms) {
     const lines = ms.slice(0, 20).map((m) => candidate(m.el, m.tier));
-    if (ms.length > 20) lines.push(`… and ${ms.length - 20} more`);
+    if (ms.length > 20) lines.push(say`… and ${ms.length - 20} more`);
     return lines;
   }
 
@@ -2325,42 +2385,42 @@ export function cctetherPageLib() {
     let all = textMatches(text, selector, null, { act });
     if (all.__error) return all;
     const { cut, many } = all;
-    const some = cut ? ` Only the first ${cut} elements that the selector finds were looked at.` : '';
+    const some = cut ? say` Only the first ${cut} elements that the selector finds were looked at.` : '';
     // Weak matches are no rivals to something to click that says the same, in another frame neither
     // (a menu's entry is often a <div> with a script, to be told only by the mouse pointer).
     if (all.some((m) => !m.weak && m.tier <= 1 && (acts(m) || (!m.title && getComputedStyle(m.el).cursor === 'pointer')))) all = all.filter((m) => !m.weak);
     if (all.some((m) => !m.around)) all = all.filter((m) => !m.around); // what holds the text says less than what has it
-    const want = JSON.stringify(clip(norm(text), 100));
-    const scope = selector != null ? ` among elements matching ${JSON.stringify(selector)}` : '';
+    const want = given(clip(norm(text), 100));
+    const scope = selector != null ? say` among elements matching ${given(selector)}` : '';
     // Exact matches in more than one document (the page and a frame, or two frames): which one is
     // meant can't be told by the usual preferences (exact case, a button over a heading), which
     // only compare elements of one document.
     const exact = oneOfLabelled(all.filter((m) => m.tier <= 1));
     const docs = new Set(exact.map((m) => m.el.ownerDocument));
     if (docs.size > 1) {
-      const places = docs.has(document) ? `the page and ${docs.size - 1} of its frames (iframes)` : `${docs.size} frames (iframes)`;
-      return ERR('ambiguous', `Elements${scope} in ${places} have the text ${want}, so cctether did not pick one. Pass the ref of the right one:`, candidates(exact));
+      const places = docs.has(document) ? say`the page and ${docs.size - 1} of its frames (iframes)` : say`${docs.size} frames (iframes)`;
+      return ERR('ambiguous', say`Elements${scope} in ${places} have the text ${want}, so cctether did not pick one. Pass the ref of the right one:`, candidates(exact));
     }
     const pick = preferred(all, act === 'click' ? all.filter((m) => m.part) : []);
     if (pick.length === 1) {
       const [{ el, far, unsure }] = pick;
-      if (unsure) return ERR('ambiguous', `Hundreds of elements${scope} have the text ${want}, so cctether can't be sure which one is meant. Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
-      if (cut && act) return ERR('ambiguous', `There may be more${scope} with the text ${want}.${some} Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
-      if (far) return ERR('ambiguous', `${JSON.stringify(selector)} finds several places on the page, and one of them has the text ${want} in it, so cctether can't tell whether that one is meant. Pass its ref, a selector for the one place, or \`row\`:`, candidates(pick));
+      if (unsure) return ERR('ambiguous', say`Hundreds of elements${scope} have the text ${want}, so cctether can't be sure which one is meant. Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
+      if (cut && act) return ERR('ambiguous', say`There may be more${scope} with the text ${want}.${some} Use a narrower selector, or pass the ref if this is the right one:`, candidates(pick));
+      if (far) return ERR('ambiguous', say`${given(selector)} finds several places on the page, and one of them has the text ${want} in it, so cctether can't tell whether that one is meant. Pass its ref, a selector for the one place, or \`row\`:`, candidates(pick));
       return el;
     }
     if (pick.length > 1) {
       const byRow = (act === 'click' || act === 'hover') && pick.slice(0, 20).some((m) => inRow(m.el)); // (those that are listed)
-      return ERR('ambiguous', `${many ? 'More than 300' : pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector${byRow ? ' or `row`' : ''}:`, candidates(pick));
+      return ERR('ambiguous', say`${many ? say`More than 300` : pick.length} visible elements${scope} have the text ${want}, so cctether did not pick one. Pass the ref of the right one, or narrow it down with selector${byRow ? say` or \`row\`` : ''}:`, candidates(pick));
     }
     const pieces = all.filter((m) => m.part);
     if (act === 'click' && pieces.length) {
-      return ERR('no_element', `${want} is only a part of what ${pieces.length === 1 ? 'this element says' : 'these elements say'}${scope && ` (${scope.trim()})`}, so cctether did not click.${some} Pass the ref of the right one, or all of its text:`, candidates([...pieces, ...all.filter((m) => !m.part)]));
+      return ERR('no_element', say`${want} is only a part of what ${pieces.length === 1 ? say`this element says` : say`these elements say`}${scope && say` (${scope.trim()})`}, so cctether did not click.${some} Pass the ref of the right one, or all of its text:`, candidates([...pieces, ...all.filter((m) => !m.part)]));
     }
     if (all.length) {
-      return ERR('no_element', `No visible element${scope} has exactly the text ${want}; ${all.length === 1 ? 'one contains' : `${all.length} contain`} it.${some} Pass the ref of the right one, or its full text:`, candidates(all));
+      return ERR('no_element', say`No visible element${scope} has exactly the text ${want}; ${all.length === 1 ? say`one contains` : say`${all.length} contain`} it.${some} Pass the ref of the right one, or its full text:`, candidates(all));
     }
-    return ERR('no_element', `No visible element${scope} has the text ${want}.${some} Check the page with read_page or screenshot, or use wait_for if it appears later.${blindNote()}`);
+    return ERR('no_element', say`No visible element${scope} has the text ${want}.${some} Check the page with read_page or screenshot, or use wait_for if it appears later.${blindNote()}`);
   }
 
   const isField = (el) => el.localName === 'input' || el.localName === 'textarea';
@@ -2377,7 +2437,7 @@ export function cctetherPageLib() {
   }
 
   function valueText(el) {
-    if (isField(el) && holdsPassword(el)) return el.value ? `(${el.value.length} characters, hidden)` : '';
+    if (isField(el) && holdsPassword(el)) return !el.value ? '' : mark ? '(hidden)' : `(${el.value.length} characters, hidden)`;
     if (isField(el)) return el.value;
     const host = editingHost(el);
     if (host) return host.innerText;
@@ -2391,41 +2451,41 @@ export function cctetherPageLib() {
    */
   function line(el, kind, at = el, twin = false) {
     const hide = hiding(el);
-    const quoted = (t, max) => theirs(JSON.stringify(clip(hide(t), max)));
-    const parts = [`[${tell(at)}] ${kind}`];
+    const quoted = (t, max) => theirs(quote(clip(hide(t), max)));
+    const parts = [say`[${tell(at)}] ${own(kind)}`];
     const name = accName(el);
     if (name) parts.push(quoted(name, 80));
     const tag = el.localName;
     if (kind === 'combobox' && tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
       // What it displays, which may be a placeholder: hence "shows", not "=".
       const shown = norm(textOf(el));
-      if (shown && shown !== norm(name)) parts.push(`shows ${quoted(shown, 80)}`);
+      if (shown && shown !== norm(name)) parts.push(say`shows ${quoted(shown, 80)}`);
     }
-    if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(`type=${el.type}`);
-    if (kind === 'link' || (tag === 'a' && el.hasAttribute('href'))) {
+    if (tag === 'input' && (kind === 'textbox' || kind === 'combobox') && el.type !== 'text') parts.push(own(`type=${el.type}`)); // (one of the browser's words)
+    if (!mark && (kind === 'link' || (tag === 'a' && el.hasAttribute('href')))) {
       const h = shortHref(el, hidingOn(el));
       if (h) parts.push(`→ ${theirs(h)}`);
     }
     if (tag === 'select') {
       const s = selectedLabels(el);
-      if (el.multiple) parts.push(`multiple = ${theirs(JSON.stringify(s.map((x) => clip(x, 40))))}`);
-      else if (s.length) parts.push(`= ${quoted(s[0], 60)}`);
+      if (el.multiple) parts.push(say`multiple = ${theirs(mark ? s.map((x) => quote(clip(x, 40))).join(own(', ')) : JSON.stringify(s.map((x) => clip(x, 40))))}`);
+      else if (s.length) parts.push(say`= ${quoted(s[0], 60)}`);
     } else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
-      if (el.indeterminate) parts.push('mixed');
-      else if (el.checked) parts.push('checked');
+      if (el.indeterminate) parts.push(own('mixed'));
+      else if (el.checked) parts.push(own('checked'));
     } else if (tag === 'input' || tag === 'textarea') {
       if (holdsPassword(el)) {
-        if (el.value) parts.push(`value=${said(`(${el.value.length} characters, hidden)`)}`);
+        if (el.value) parts.push(say`value=${said(mark ? '(hidden)' : `(${el.value.length} characters, hidden)`)}`);
       } else if (el.type !== 'button' && el.type !== 'submit' && el.type !== 'reset' && el.type !== 'image' && el.value) {
-        parts.push(`value=${quoted(el.value, 80)}`);
+        parts.push(say`value=${quoted(el.value, 80)}`);
       }
     } else if (kind === 'textbox' && el.isContentEditable) {
       const v = norm(ownText(el));
-      parts.push(v ? `editable value=${quoted(v, 80)}` : 'editable');
+      parts.push(v ? say`editable value=${quoted(v, 80)}` : own('editable'));
     } else if (kind === 'iframe') {
       // Only frames cctether can't look into are listed (the others are entered).
       const { text: src, open } = frameSrc(el);
-      if (src) parts.push(`→ ${open ? theirs(src) : said(src)}`);
+      if (src && !mark) parts.push(`→ ${open ? theirs(src) : said(src)}`);
       const pdf = showsPdf(el);
       parts.push(said(frameDoc(el) ? '(not searched: too many frames)'
         : pdf === 'later' ? '(seems to be a PDF that hasn\'t loaded yet)'
@@ -2433,18 +2493,18 @@ export function cctetherPageLib() {
             : "(cctether can't see inside: another site's, or sandboxed)"));
     }
     const ac = el.getAttribute('aria-checked');
-    if (ac === 'true' && !(tag === 'input')) parts.push('checked');
-    else if (ac === 'mixed') parts.push('mixed');
-    if (el.getAttribute('aria-selected') === 'true') parts.push('selected');
-    if (el.getAttribute('aria-pressed') === 'true') parts.push('pressed');
+    if (ac === 'true' && !(tag === 'input')) parts.push(own('checked'));
+    else if (ac === 'mixed') parts.push(own('mixed'));
+    if (el.getAttribute('aria-selected') === 'true') parts.push(own('selected'));
+    if (el.getAttribute('aria-pressed') === 'true') parts.push(own('pressed'));
     const ex = el.getAttribute('aria-expanded');
-    if (ex === 'true') parts.push('expanded');
-    else if (ex === 'false') parts.push('collapsed');
+    if (ex === 'true') parts.push(own('expanded'));
+    else if (ex === 'false') parts.push(own('collapsed'));
     if (tag === 'details' || (tag === 'summary' && el.parentElement?.localName === 'details')) {
-      parts.push((tag === 'details' ? el : el.parentElement).open ? 'expanded' : 'collapsed');
+      parts.push((tag === 'details' ? el : el.parentElement).open ? own('expanded') : own('collapsed'));
     }
-    if (disabled(el) || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
-    if (el.readOnly) parts.push('readonly');
+    if (disabled(el) || el.getAttribute('aria-disabled') === 'true') parts.push(own('disabled'));
+    if (el.readOnly) parts.push(own('readonly'));
     const w = where(at);
     if (w) parts.push(w);
     const row = twin && inRow(at);
@@ -2780,8 +2840,9 @@ export function cctetherPageLib() {
   // (random, so that no page can have them in it). unmark() takes them out and says where they were:
   // own, what cctether says; rest, what is marked neither as that nor as the page's.
   const MARK = `\uE000${Math.random().toString(36).slice(2)}`;
-  const said = (t) => `${MARK}a${t}${MARK}z`;
-  const theirs = (t) => `${MARK}b${t}${MARK}z`;
+  // (Careful mode has marks of its own, for the extension.)
+  const said = (t) => (mark ? own(t) : `${MARK}a${t}${MARK}z`);
+  const theirs = (t) => (mark ? t : `${MARK}b${t}${MARK}z`);
   function unmark(marked) {
     const [first, ...pieces] = marked.split(MARK);
     const [own, rest] = [[], []];
@@ -2808,36 +2869,36 @@ export function cctetherPageLib() {
     const plain = tidy(textIn(root));
     let text = root === document.body ? plain : hiding(root)(plain);
     const links = !o.links ? undefined : text === plain ? linksIn(root, text) : linksIn(root, plain).map((l) => ({ address: l.address, why: l.why ?? 'lost' }));
-    const own = [];
+    const ours = [];
     const heads = [];
-    const say = (t) => { own.push([text.length, text.length + t.length]); text += t; };
+    const tell = (t) => { ours.push([text.length, text.length + t.length]); text += own(t); };
     let n = 0;
     for (const f of frames()) {
       if (!composedContains(root, f.el)) continue;
-      if (!text) say('(no visible text in the page itself)');
-      const line = isFrameEl(f.el) ? frameLine(f.el) : frameLine(f.el).replace(/^(a )?frame/, `<${f.el.localName}>`);
-      text += `\n\n── ${line}`;
+      if (!text) tell('(no visible text in the page itself)');
+      const line = isFrameEl(f.el) ? frameLine(f.el) : frameLine(f.el).replace(/(a )?frame/, `<${f.el.localName}>`);
+      text += say`\n\n── ${line}`;
       heads.push([text.length - line.length - 3, text.length]);
       if (f.doc) {
         n++;
         const body = f.doc.body || f.doc.documentElement;
-        text += ' ──\n';
+        text += own(' ──\n');
         const inner = tidy(textIn(body));
         if (links) links.push(...linksIn(body, inner, text.length));
         if (inner) text += inner;
-        else say(isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)');
+        else tell(isHidden(body) ? '(no visible text: its <body> is hidden)' : '(no visible text)');
       } else if (f.pdf === 'later') {
-        say(": nothing has loaded in it yet; it seems to be a PDF, whose text cctether can't read. Scroll to it (it may load only then), and take a screenshot to see it. ──");
+        tell(": nothing has loaded in it yet; it seems to be a PDF, whose text cctether can't read. Scroll to it (it may load only then), and take a screenshot to see it. ──");
       } else if (f.pdf) {
         const alone = f.pdf === 'yes' ? ', also not in a tab of its own' : '';
         const page = f.pdf !== 'yes' && frameSrc(f.el).open ? ' If that shows an ordinary page after all, open_tab can open its address.' : '';
-        say(`: it ${alone ? 'shows' : 'seems to be'} a PDF, whose text cctether can't read${alone}. Take a screenshot to see it; to see more of it, scroll with a point (x, y) on it.${page} ──`);
+        tell(`: it ${alone ? 'shows' : 'seems to be'} a PDF, whose text cctether can't read${alone}. Take a screenshot to see it; to see more of it, scroll with a point (x, y) on it.${page} ──`);
       } else {
         const { open } = frameSrc(f.el);
-        say(`: cctether can't read inside it (another site's, or sandboxed).${open ? ' Its declared address can be opened on its own with open_tab, but it may not work the same there.' : ''} ──`);
+        tell(`: cctether can't read inside it (another site's, or sandboxed).${open ? ' Its declared address can be opened on its own with open_tab, but it may not work the same there.' : ''} ──`);
       }
     }
-    return { title: document.title, url: location.href, text, links, own, heads, frames: n, ...unseen(root), capped: !!cache.capped, hidden: isHidden(root) };
+    return { title: document.title, url: location.href, text, links, own: ours, heads, frames: n, ...unseen(root), capped: !!cache.capped, hidden: isHidden(root) };
   }
 
   /**
@@ -2980,17 +3041,17 @@ export function cctetherPageLib() {
         order = [];
         const section = (title, list) => {
           if (!list.length) return;
-          heads.set(order.length, `## ${title} (${list.length})`);
+          heads.set(order.length, say`## ${title} (${list.length})`);
           order.push(...list);
         };
         // The dialog opened last is usually the one on top.
         for (const [d, list] of [...dialogs].reverse()) {
           const name = norm(d.getAttribute('aria-label') || (d.getAttribute('aria-labelledby') ? textOfIds(d, d.getAttribute('aria-labelledby')) : ''));
-          section(`Dialog${name ? ` ${JSON.stringify(clip(name, 60))}` : ''}`, list);
+          section(say`Dialog${name ? say` ${quote(clip(name, 60))}` : ''}`, list);
         }
-        section('Main content', main);
-        section(dialogs.size || main.length ? 'Rest of the page' : 'Page', rest);
-        section('Navigation', nav);
+        section(own('Main content'), main);
+        section(own(dialogs.size || main.length ? 'Rest of the page' : 'Page'), rest);
+        section(own('Navigation'), nav);
       }
     }
     const lines = [];
@@ -3007,14 +3068,14 @@ export function cctetherPageLib() {
       }
       const d = order[i].at.ownerDocument;
       if (d !== prev) {
-        lines.push(d === document ? said('── back in the page ──') : `── in ${frameName(hostFrame(d))} ──`);
+        lines.push(d === document ? said('── back in the page ──') : say`── in ${frameName(hostFrame(d))} ──`);
         prev = d;
       }
-      lines.push(line(order[i].el, order[i].kind, order[i].at, many.get(like(order[i])) > 1));
+      lines.push(line(order[i].el, order[i].kind, order[i].at, many.get(like(order[i])) > 1 || !!mark));
     }
-    const { text, own, rest } = unmark(lines.join('\n'));
+    const { text, own: ours, rest } = unmark(lines.join('\n'));
     return {
-      title: document.title, url: location.href, lines: text ? text.split('\n') : [], own, heads: rest, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
+      title: document.title, url: location.href, lines: text ? text.split('\n') : [], own: ours, heads: rest, total: items.length, shown, grouped: heads.size > 0, vw: vw(), vh: vh(),
       frames: entered, ...unseen(root), capped: !!cache.capped, hidden: !items.length && isHidden(root),
     };
   }
@@ -3109,31 +3170,31 @@ export function cctetherPageLib() {
       const r = topRect(el);
       const [hide, hideOn] = [hiding(el), hidingOn(el)];
       const attrs = [];
-      for (const a of FIND_ATTRS) {
+      for (const a of mark ? ['type', 'role', 'aria-label', 'placeholder', 'title', 'alt'] : FIND_ATTRS) {
         let v = el.getAttribute(a);
         if (a === 'src' && v != null && (isFrameEl(el) || showsPdf(el))) v = frameSrc(el).text;
-        if (v != null && v !== '') attrs.push(`${a}=${JSON.stringify(clip(hideOn(v), a === 'href' || a === 'src' ? 120 : 60))}`);
+        if (v != null && v !== '') attrs.push(say`${own(a)}=${quote(clip(hideOn(v), a === 'href' || a === 'src' ? 120 : 60))}`);
       }
       const pdf = showsPdf(el);
-      if (pdf) attrs.push(`${pdf === 'yes' ? 'shows a PDF' : 'seems to be a PDF'} (${pdf === 'later' ? 'not loaded yet' : "can't be searched"})`);
-      else if (isFrameEl(el)) attrs.push(frameDoc(el) ? 'same-origin (searched too)' : "cross-origin or sandboxed (can't be searched)");
+      if (pdf) attrs.push(own(`${pdf === 'yes' ? 'shows a PDF' : 'seems to be a PDF'} (${pdf === 'later' ? 'not loaded yet' : "can't be searched"})`));
+      else if (isFrameEl(el)) attrs.push(own(frameDoc(el) ? 'same-origin (searched too)' : "cross-origin or sandboxed (can't be searched)"));
       const v = valueText(el);
-      if ((el.localName === 'input' || el.localName === 'textarea') && v) attrs.push(`value=${JSON.stringify(clip(v, 80))}`);
-      if (el.localName === 'select') attrs.push(`value=${JSON.stringify(clip(selectedLabels(el).join(', '), 80))}`);
-      if (el.checked) attrs.push('checked');
-      if (disabled(el)) attrs.push('disabled');
-      const vis = rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden';
+      if ((el.localName === 'input' || el.localName === 'textarea') && v) attrs.push(say`value=${quote(clip(v, 80))}`);
+      if (el.localName === 'select') attrs.push(say`value=${quote(clip(selectedLabels(el).join(', '), 80))}`);
+      if (el.checked) attrs.push(own('checked'));
+      if (disabled(el)) attrs.push(own('disabled'));
+      const vis = own(rendered(el) ? (where(el) ? `offscreen ${where(el)}` : 'visible') : 'hidden');
       let text = '';
       if (el.localName !== 'select' && el.localName !== 'input' && el.localName !== 'textarea') {
         text = clip(hide(norm(textIn(el))), 100);
       }
-      let tag = el.localName;
-      if (el.id) tag += `#${clip(hideOn(el.id), 40)}`;
+      let tag = tagName(el);
+      if (el.id && !mark) tag += `#${clip(hideOn(el.id), 40)}`;
       const cls = [...el.classList].slice(0, 3).map((c) => clip(hideOn(c), 30));
-      if (cls.length) tag += `.${cls.join('.')}`;
+      if (cls.length && !mark) tag += `.${cls.join('.')}`;
       items.push({
         ref: tell(el), tag, attrs, text, vis, frame: inFrame(el),
-        row: many.get(like(el)) > 1 || o.row != null ? inRow(el) : '',
+        row: many.get(like(el)) > 1 || o.row != null || mark ? inRow(el) : '',
         part: part?.[i] ? label(part[i]) : '',
         rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
         contains: tiers ? tiers[i] === 2 : false,
@@ -3287,7 +3348,7 @@ export function cctetherPageLib() {
   function measure(el) {
     const rects = [...el.getClientRects()].filter((x) => x.width > 0 && x.height > 0);
     if (!rects.length || !rendered(el)) {
-      return ERR('no_element', `${labelIn(el)} is not visible (hidden or zero size). Check it with find, or wait_for it to appear.`);
+      return ERR('no_element', say`${labelIn(el)} is not visible (hidden or zero size). Check it with find, or wait_for it to appear.`);
     }
     const d = el.ownerDocument;
     const framed = d !== document;
@@ -3303,8 +3364,8 @@ export function cctetherPageLib() {
     if ((c.right > c.left && c.bottom > c.top) || framed) box = c;
     if (box.right <= box.left || box.bottom <= box.top) {
       return ERR('no_element', framed
-        ? `${labelIn(el)} could not be scrolled into view: its frame cuts it off.`
-        : `${label(el)} could not be scrolled into the viewport.`);
+        ? say`${labelIn(el)} could not be scrolled into view: its frame cuts it off.`
+        : say`${label(el)} could not be scrolled into the viewport.`);
     }
     const x = (box.left + box.right) / 2;
     const y = (box.top + box.bottom) / 2;
@@ -3313,7 +3374,7 @@ export function cctetherPageLib() {
     if (hit && !landsIn(el, hit, x, y)) {
       const viaLabel = el.labels && [...el.labels].some((l) => composedContains(l, hit));
       if (!viaLabel) covered = shortDesc(hit) + inFrame(hit);
-    } else if (!hit && framed) covered = 'nothing that cctether can see';
+    } else if (!hit && framed) covered = say`nothing that cctether can see`;
     const p = { x, y, desc: labelIn(el), covered, ref: ref(el), doc: docToken, framed, hit, box };
     return { ...p, ...(covered && onItsLabel(el)) };
   }
@@ -3340,12 +3401,12 @@ export function cctetherPageLib() {
     const el = resolve({ ref: o.ref, doc: o.doc });
     if (el.__error) return el;
     const p = pointOf(el);
-    if (p.__error) return { why: 'it is no longer visible' };
-    if (p.desc !== o.desc) return { why: `it changed (now ${p.desc})` };
+    if (p.__error) return { why: say`it is no longer visible` };
+    if (p.desc !== o.desc) return { why: say`it changed (now ${p.desc})` };
     const hit = deepElementFromPoint(o.x, o.y);
     if (hit && (landsIn(el, hit, o.x, o.y) || (!!el.labels && [...el.labels].some((l) => composedContains(l, hit))))) return { why: null };
-    if (Math.abs(p.x - o.x) > 2 || Math.abs(p.y - o.y) > 2) return { why: 'it moved' };
-    return { why: `${hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see'} came on top of it` };
+    if (Math.abs(p.x - o.x) > 2 || Math.abs(p.y - o.y) > 2) return { why: say`it moved` };
+    return { why: say`${hit ? shortDesc(hit) + inFrame(hit) : say`something cctether can't see`} came on top of it` };
   }
 
   /** Like point(), without scrolling: where the element is now (drag measures its end with it). */
@@ -3635,8 +3696,8 @@ export function cctetherPageLib() {
   }
 
   /** How a message names a control that Claude may want instead. */
-  const named = (c) => `${labelIn(c)} (ref ${tell(c)})`;
-  const IF_MEANT = 'If you mean that one, click it by its ref.';
+  const named = (c) => say`${labelIn(c)} (ref ${tell(c)})`;
+  const ifMeant = () => say`If you mean that one, click it by its ref.`;
 
   const isOff = (el) => disabled(el) || el.getAttribute('aria-disabled') === 'true';
   /** Is el disabled, and what is around it gets the clicks (pointer-events: none, as many sites do for that)? */
@@ -3682,9 +3743,9 @@ export function cctetherPageLib() {
     if (p.covered) {
       out.off = letsThrough(el, hit);
       if (over && (isFrameEl(hit) || (ctl && composedContains(over.bar, ctl)))) {
-        const what = isFrameEl(hit) ? 'and what gets the click in there can\'t be told' : `and ${named(ctl)} in it would get the click`;
-        out.refuse = `Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it${scrolled ? ', also after scrolling' : ''}, ${what}. `
-          + `Close or move what covers it first (look at a screenshot).${isFrameEl(hit) ? '' : ` ${IF_MEANT}`}`;
+        const what = isFrameEl(hit) ? say`and what gets the click in there can't be told` : say`and ${named(ctl)} in it would get the click`;
+        out.refuse = say`Did not click ${p.desc}: ${tagDesc(over.bar)} lies over it${scrolled ? say`, also after scrolling` : ''}, ${what}. `
+          + say`Close or move what covers it first (look at a screenshot).${isFrameEl(hit) ? '' : say` ${ifMeant()}`}`;
       } else if (ctl && !composedContains(ctl, el) && !previews(ctl, linkAround(el), el, box, hit)) {
         out.rival = named(ctl);
         out.other = other();
@@ -3698,18 +3759,18 @@ export function cctetherPageLib() {
       const spot = freeSpot(el, box, taken);
       if (spot.x != null) {
         const at = controlAt(deepElementFromPoint(spot.x, spot.y));
-        return { ...out, x: spot.x, y: spot.y, ctl: at && ref(at), leads: at?.href, note: `Not in its middle, as ${labelIn(taken)} is there.` };
+        return { ...out, x: spot.x, y: spot.y, ctl: at && ref(at), leads: at?.href, note: say`Not in its middle, as ${labelIn(taken)} is there.` };
       }
       // A link stretched over all of a card is what any click on the card gets.
       if (field || !spot.all || kindOf(taken) !== 'link') {
-        out.refuse = `Did not click ${p.desc}: ${named(taken)} in it would get the click, and there is no free spot next to that. ${IF_MEANT}`;
+        out.refuse = say`Did not click ${p.desc}: ${named(taken)} in it would get the click, and there is no free spot next to that. ${ifMeant()}`;
         return out;
       }
     } else if (kindOf(taken) !== 'link' && hasOthers(el, taken) && !onlyField(el, taken)) {
-      out.refuse = `Did not click ${p.desc}: it holds several controls, and ${named(taken)} in its middle would get the click. ${IF_MEANT} Else pass the ref of the right one (read_page with mode "interactive" lists them).`;
+      out.refuse = say`Did not click ${p.desc}: it holds several controls, and ${named(taken)} in its middle would get the click. ${ifMeant()} Else pass the ref of the right one (read_page with mode "interactive" lists them).`;
       return out;
     }
-    out.note = `${labelIn(taken)} in it got the click.`;
+    out.note = say`${labelIn(taken)} in it got the click.`;
     out.rival = named(taken);
     out.other = other();
     return out;
@@ -3758,39 +3819,39 @@ export function cctetherPageLib() {
       }
       return { covered: null, ...more };
     };
-    if (el.__error && o.query?.row != null && o.doc === docToken && !refEl(o.ref)) return { why: 'the page made it anew' };
+    if (el.__error && o.query?.row != null && o.doc === docToken && !refEl(o.ref)) return { why: say`the page made it anew` };
     if (el.__error && (o.doc !== docToken || o.query?.row != null || refEl(o.ref))) return el;
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
     const same = !!ctl && ref(ctl) === o.ctl;
-    const what = hit ? shortDesc(hit) + inFrame(hit) : 'something cctether can\'t see';
+    const what = hit ? shortDesc(hit) + inFrame(hit) : own('something cctether can\'t see');
     if (el.__error || !rendered(el)) {
       if (!o.strict) {
         const now = madeAnew(o, hit);
-        if (now && otherRow(facts, now)) return { why: 'the page put something else there' };
+        if (now && otherRow(facts, now)) return { why: say`the page put something else there` };
         if (now && !takenBy(now, wayTo(now, hit, o.x, o.y) ?? [])) return go(now, { off: isOff(now) });
         // (Still the same control: e.g. one text of a button takes the place of another.)
         if (same && !(facts && otherRow(facts, ctl))) return go(ctl, { covered: what, off: isOff(ctl) });
       }
-      return { why: `it went away (${what} is there now)` };
+      return { why: say`it went away (${what} is there now)` };
     }
     const m = measure(el);
     const way = wayTo(el, hit, o.x, o.y);
     const from = refEl(o.ctl);
     const led = from ? o.leads : o.href;
     const newOne = (c) => (ref(c) !== o.ctl || (o.other?.seen === false && shownNow(c))) && !(m.box && previews(c, from ?? linkAround(el), el, m.box, hit, led));
-    const would = (c, how) => ({ why: `${named(c)} ${how}`, meant: IF_MEANT });
+    const would = (c, how) => ({ why: say`${named(c)} ${how}`, meant: ifMeant() });
     if (way) {
       const taken = takenBy(el, way);
-      if (taken && newOne(taken)) return would(taken, 'showed up in it');
+      if (taken && newOne(taken)) return would(taken, say`showed up in it`);
       const desc = labelIn(el);
-      if ((o.strict && desc !== o.desc) || (o.query?.row != null && desc !== o.first.desc)) return { why: `it changed (now ${desc})` };
-      if (o.query?.row != null && hrefOf(el) !== (o.first.href ?? null)) return { why: 'it leads somewhere else now' };
+      if ((o.strict && desc !== o.desc) || (o.query?.row != null && desc !== o.first.desc)) return { why: say`it changed (now ${desc})` };
+      if (o.query?.row != null && hrefOf(el) !== (o.first.href ?? null)) return { why: say`it leads somewhere else now` };
       return go(el, { row: inRow(el), off: isOffHere(el, ctl) });
     }
     if (m.__error || Math.abs(m.x - o.cx) > 2 || Math.abs(m.y - o.cy) > 2) return { moved: true };
-    if (o.strict) return { why: `${what} came on top of it` };
-    if (ctl && !composedContains(ctl, el) && newOne(ctl)) return would(ctl, 'came on top of it');
+    if (o.strict) return { why: say`${what} came on top of it` };
+    if (ctl && !composedContains(ctl, el) && newOne(ctl)) return would(ctl, say`came on top of it`);
     return go(el, { covered: what, off: letsThrough(el, hit) });
   }
 
@@ -3821,7 +3882,7 @@ export function cctetherPageLib() {
 
   /** Why a press that lands on `hit` now (path: what it goes through; down: it has begun) isn't for what was chosen, or null. */
   function notChosen(c, hit, path, { x, y }, down) {
-    const OTHER = 'something else came to that place';
+    const OTHER = say`something else came to that place`;
     const isIt = (n) => labelIn(n) === c.first.desc && hrefOf(n) === (c.first.href ?? null);
     // (Where the text of a component stands in a slot, a point finds only the component, but an event the button in it.)
     const top = deepElementFromPoint(x, y);
@@ -3832,8 +3893,8 @@ export function cctetherPageLib() {
     }
     if (ctl !== c.ctl) return OTHER;
     if (!path.includes(c.el) && !wayTo(c.el, hit, x, y) && !(c.over && path.includes(c.hit))) return OTHER;
-    if (otherRow(c.facts, c.el)) return 'the page put another row there';
-    const ANOTHER = 'the page put something else there';
+    if (otherRow(c.facts, c.el)) return say`the page put another row there`;
+    const ANOTHER = say`the page put something else there`;
     // Before a further click, all has to be as it was: "Confirm" may have taken the place of "Delete" with the first one.
     if (!down && faceOf(c.el, c.ctl) !== c.face) return ANOTHER;
     if (c.row == null) return null;
@@ -3907,7 +3968,7 @@ export function cctetherPageLib() {
         return;
       } else if (!g.stopped && !/up$/.test(e.type) && changed()) {
         g.late = true;
-        g.stopped = 'the page put another row there';
+        g.stopped = say`the page put another row there`;
       }
       cache = {};
       if (g.stopped) { e.stopImmediatePropagation(); e.preventDefault(); }
@@ -3949,13 +4010,13 @@ export function cctetherPageLib() {
       if (guard?.nth !== o.nth) {
         const was = unguard();
         if (was?.why) return { why: was.why, none: !was.late && o.nth === 2 };
-        if (!was?.ok) return { why: 'as far as cctether can see, the click before did not get there' };
+        if (!was?.ok) return { why: say`as far as cctether can see, the click before did not get there` };
       }
       const hit = deepElementFromPoint(o.x, o.y);
-      if (c.off && !isOffHere(c.el, c.ctl)) return { why: 'it was disabled before, and isn\'t now' }; // (this would be the first click it gets)
+      if (c.off && !isOffHere(c.el, c.ctl)) return { why: say`it was disabled before, and isn't now` }; // (this would be the first click it gets)
       const path = [];
       for (let n = hit, i = 0; n && i < 5000; n = outward(n), i++) path.push(n);
-      if (!rendered(c.el)) return { why: 'it went away' };
+      if (!rendered(c.el)) return { why: say`it went away` };
       const other = notChosen(c, hit, path, o);
       return other && { why: other };
     };
@@ -4007,7 +4068,7 @@ export function cctetherPageLib() {
     const W = vw();
     const H = vh();
     if (o.x < 0 || o.y < 0 || o.x >= W || o.y >= H) {
-      return ERR('bad_args', `(${o.x}, ${o.y}) is outside the viewport, which is ${W}×${H} CSS pixels. Scroll first, or use ref/selector.`);
+      return ERR('bad_args', say`(${o.x}, ${o.y}) is outside the viewport, which is ${W}×${H} CSS pixels. Scroll first, or use ref/selector.`);
     }
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
@@ -4016,7 +4077,7 @@ export function cctetherPageLib() {
       const { x: cx, y: cy } = measure(ctl);
       Object.assign(was, { ctl: ref(ctl), seen: shownNow(ctl), desc: labelIn(ctl), cx, cy, href: hrefOf(ctl) });
     }
-    return { desc: hit ? labelIn(hit) : 'nothing', vw: W, vh: H, off: !!ctl && isOff(ctl), foreign: foreignFrame(hit), was };
+    return { desc: hit ? labelIn(hit) : own('nothing'), vw: W, vh: H, off: !!ctl && isOff(ctl), foreign: foreignFrame(hit), was };
   }
 
   /**
@@ -4033,12 +4094,12 @@ export function cctetherPageLib() {
   async function atCheck(o) {
     await nextFrame();
     const { was } = o;
-    if (was.doc !== docToken) return ERR('stale_ref', 'The page navigated or reloaded in the meantime, so cctether did not click. Take a screenshot first.');
+    if (was.doc !== docToken) return ERR('stale_ref', say`The page navigated or reloaded in the meantime, so cctether did not click. Take a screenshot first.`);
     const now = at(o);
     if (now.__error) return now;
     const hit = deepElementFromPoint(o.x, o.y);
     const ctl = controlAt(hit);
-    if (!ctl) return { ...now, note: was.ctl ? `Before the mouse arrived, ${was.desc} was there.` : '' };
+    if (!ctl) return { ...now, note: was.ctl ? say`Before the mouse arrived, ${was.desc} was there.` : '' };
     const old = refEl(was.ctl);
     const pictured = shotMarks.get(o.shot)?.shown.get(ctl);
     const place = pageRect(ctl);
@@ -4054,7 +4115,7 @@ export function cctetherPageLib() {
       const m = measure(old);
       return !m.__error && previews(ctl, linkAround(old), old, m.box, hit, was.href);
     };
-    return same() ? { ...now, note: '' } : { why: `${named(ctl)} came up there with the mouse`, meant: IF_MEANT, new: { ref: ref(ctl), desc: labelIn(ctl), at: place } };
+    return same() ? { ...now, note: '' } : { why: say`${named(ctl)} came up there with the mouse`, meant: ifMeant(), new: { ref: ref(ctl), desc: labelIn(ctl), at: place } };
   }
 
   /**
@@ -4125,13 +4186,13 @@ export function cctetherPageLib() {
     intoPicture(el);
     let r = topRect(el);
     if (!(r.width > 0 && r.height > 0)) {
-      return ERR('no_element', `${labelIn(el)} has no size (it is hidden or empty), so there is nothing to screenshot.`);
+      return ERR('no_element', say`${labelIn(el)} has no size (it is hidden or empty), so there is nothing to screenshot.`);
     }
     // In a frame, only what can be seen through the frame is drawn.
     let cut = false;
     if (d !== document) {
       const m = meet(r, docClip(d));
-      if (!(m.right > m.left && m.bottom > m.top)) return ERR('no_element', `${labelIn(el)} can't be seen through its frame (scrolled away or cut off), so there is nothing to screenshot.`);
+      if (!(m.right > m.left && m.bottom > m.top)) return ERR('no_element', say`${labelIn(el)} can't be seen through its frame (scrolled away or cut off), so there is nothing to screenshot.`);
       cut = m.left > r.left + 0.5 || m.top > r.top + 0.5 || m.right < r.right - 0.5 || m.bottom < r.bottom - 0.5;
       r = m;
     }
@@ -4472,7 +4533,7 @@ export function cctetherPageLib() {
       const el = b.el.deref();
       if (!el || !el.isConnected) return { was: 'something that is gone now' };
       if (shown === 'maybe' && isUnder(el, o.x, o.y)) continue; // (a small thing on a big background)
-      if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: `${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
+      if (!sameRect(pageRect(el), b.r) && !onlyBackground(el, o.x, o.y)) return { was: say`${tagDesc(el)}, which does not scroll with the page, and the page has scrolled since` };
     }
     const near = bars.more.find(({ r }) => o.px >= r.left && o.py >= r.top && o.px < r.right && o.py < r.bottom);
     if (near) return { maybe: `something that belongs to ${near.desc}, which does not scroll with the page, and the page has scrolled since` };
@@ -4582,10 +4643,10 @@ export function cctetherPageLib() {
     // Reasons a new screenshot wouldn't help: say so instead of "take a new screenshot".
     for (const fe of list) {
       if (!now.has(tokenOf(fe))) {
-        return { refuse: 'that point is in a frame cctether does not keep track of (it follows at most 20 frames, 5 deep)', instead: 'Use ref or text (from read_page or find) instead' };
+        return { refuse: say`that point is in a frame cctether does not keep track of (it follows at most 20 frames, 5 deep)`, instead: say`Use ref or text (from read_page or find) instead` };
       }
       if (transformed(fe) || !plainDoc(fe.ownerDocument)) {
-        return { refuse: 'that point is on a frame that is rotated, scaled or zoomed (CSS)', instead: 'Its elements can be read: use evaluate to work with them' };
+        return { refuse: say`that point is on a frame that is rotated, scaled or zoomed (CSS)`, instead: 'Its elements can be read: use evaluate to work with them' };
       }
     }
     for (const fe of list) {
@@ -4686,15 +4747,15 @@ export function cctetherPageLib() {
   function typingKind(a) {
     if (blindFocus(a)) return { kind: 'blind' };
     const code = codeEditor(a);
-    if (code && (a.readOnly || disabled(a))) return { kind: 'locked', why: 'belongs to a code editor that is read-only now' };
+    if (code && (a.readOnly || disabled(a))) return { kind: 'locked', why: say`belongs to a code editor that is read-only now` };
     if (code) return { kind: 'code', code };
     const type = a.localName === 'input' ? a.type : a.localName;
-    if (Object.hasOwn(NO_TEXT, type) && 'value' in a) return { kind: 'locked', always: true, why: `takes no text: ${NO_TEXT[type]}` };
+    if (Object.hasOwn(NO_TEXT, type) && 'value' in a) return { kind: 'locked', always: true, why: say`takes no text: ${own(NO_TEXT[type])}` };
     if (a.localName === 'input' || a.localName === 'textarea') {
-      if (disabled(a)) return { kind: 'locked', why: 'is disabled' };
+      if (disabled(a)) return { kind: 'locked', why: say`is disabled` };
       const terminal = a.matches('textarea.xterm-helper-textarea');
       if (a.readOnly) {
-        return { kind: 'locked', why: terminal ? 'belongs to a terminal that takes no input' : 'is read-only (if it opens a list or a calendar, click it and choose there)' };
+        return { kind: 'locked', why: terminal ? say`belongs to a terminal that takes no input` : say`is read-only (if it opens a list or a calendar, click it and choose there)` };
       }
       if (terminal) return { kind: 'terminal' };
       return { kind: Object.hasOwn(DATES, type) ? 'date' : 'field' };
@@ -4703,7 +4764,7 @@ export function cctetherPageLib() {
     return host ? { kind: 'rich', host } : { kind: 'other' };
   }
 
-  const lockedError = (el, why) => ERR('no_element', `${labelIn(el)} ${why}. Nothing was cleared or typed.`);
+  const lockedError = (el, why) => ERR('no_element', say`${labelIn(el)} ${why}. Nothing was cleared or typed.`);
 
   /** Does focus on a mean typing goes where el says: el itself, inside it, or label el's control? */
   function owns(el, a) {
@@ -4730,9 +4791,9 @@ export function cctetherPageLib() {
     const itsNo = its && typingKind(its);
     if (o.write && itsNo?.always) return lockedError(its, itsNo.why);
     if (!fullyVisible(el)) scrollIntoViewCentered(el);
-    if (disabled(el)) return ERR('no_element', `${labelIn(el)} is disabled, so it can't be typed into.`);
+    if (disabled(el)) return ERR('no_element', say`${labelIn(el)} is disabled, so it can't be typed into.`);
     if (blindFocus(el)) {
-      return ERR('no_element', `${labelIn(el)} is a frame cctether can't see into (another site's, sandboxed, or a PDF), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
+      return ERR('no_element', say`${labelIn(el)} is a frame cctether can't see into (another site's, sandboxed, or a PDF), so it can't check where the text would go. Click the field inside it (e.g. at a point of a screenshot), then call type without ref or selector (and without clear or submit).`);
     }
     try { el.focus({ preventScroll: true }); } catch { /* not focusable */ }
     const a = deepActive();
@@ -4745,7 +4806,7 @@ export function cctetherPageLib() {
     const el = resolve(o);
     if (el.__error) return el;
     const a = deepActive();
-    if (!owns(el, a)) return { ok: false, now: nowhere(a) ? 'nothing' : labelIn(a) };
+    if (!owns(el, a)) return { ok: false, now: nowhere(a) ? own('nothing') : labelIn(a) };
     return { ok: true, ...active() };
   }
 
@@ -4766,7 +4827,7 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const a = deepActive();
     if (a !== el) {
-      return ERR('no_element', `Stopped ${o.when || 'typing'}: the focus moved from ${labelIn(el)} to ${nowhere(a) ? 'nothing' : labelIn(a)}. Check the page (read_page or screenshot) before trying again.`);
+      return ERR('no_element', say`Stopped ${own(o.when || 'typing')}: the focus moved from ${labelIn(el)} to ${nowhere(a) ? say`nothing` : labelIn(a)}. Check the page (read_page or screenshot) before trying again.`);
     }
     return el;
   }
@@ -4782,7 +4843,7 @@ export function cctetherPageLib() {
     const { kind, code, why } = typingKind(el);
     if (o.write && kind === 'locked') return lockedError(el, why);
     holdsPassword(el); // remembered for valueOf
-    return { kind, monaco: code?.name === 'Monaco', desc: labelIn(el) + (kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '') };
+    return { kind, monaco: code?.name === 'Monaco', desc: labelIn(el) + own(kind === 'terminal' ? ' (terminal)' : code?.name ? ` (${code.name} code editor)` : '') };
   }
 
   const checkFocus = (o) => {
@@ -4796,7 +4857,7 @@ export function cctetherPageLib() {
     if (el.__error) return el;
     const now = typingKind(el);
     if (now.kind !== o.kind) {
-      return ERR('no_element', `Stopped ${o.when || 'typing'}: ${labelIn(el)} ${now.why ?? 'is something else now than when it got the focus'}. Check the page (read_page or screenshot) before trying again.`);
+      return ERR('no_element', say`Stopped ${own(o.when || 'typing')}: ${labelIn(el)} ${now.why ?? say`is something else now than when it got the focus`}. Check the page (read_page or screenshot) before trying again.`);
     }
     return { el, ...now };
   }
@@ -4909,7 +4970,7 @@ export function cctetherPageLib() {
     if (t.__error) return t;
     // (Backspace in an empty box can go on to what is before it, such as the last tag.)
     if (t.kind === 'field' && !fieldLeft(t.el)) return { nothing: true };
-    const missed = () => ERR('no_element', `Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
+    const missed = () => ERR('no_element', say`Could not clear ${labelIn(t.el)}: the select-all keys did not select its text (the page may use them for something else). Nothing was deleted or typed. Select the text another way (e.g. click with click_count 3 for a paragraph), then type without clear.`);
     if (t.kind === 'code' && !t.code.line) {
       const { text, selectionStart: a, selectionEnd: b } = t.el.editContext;
       return SEEN_RE.test(text.slice(0, Math.min(a, b)) + text.slice(Math.max(a, b))) ? missed() : { ok: true };
@@ -4963,7 +5024,7 @@ export function cctetherPageLib() {
     spare.type = t.el.type;
     spare.value = o.text;
     if (o.text !== '' && spare.value === '') {
-      return ERR('bad_args', `${labelIn(t.el)} was left as it was: it takes ${DATES[t.el.type]}, whatever format it shows.`);
+      return ERR('bad_args', say`${labelIn(t.el)} was left as it was: it takes ${own(DATES[t.el.type])}, whatever format it shows.`);
     }
     setValue(t.el, spare.value, 'insertReplacementText');
     return { value: t.el.value };
@@ -5020,9 +5081,9 @@ export function cctetherPageLib() {
     const el = resolve(o, { firstMatch: true });
     if (el.__error) return el;
     if (el.localName !== 'select') {
-      return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>, not a <select>. For a custom dropdown, click it to open it, then click the option (read_page mode "interactive" lists them).`);
+      return ERR('bad_args', say`${labelIn(el)} is a <${tagName(el)}>, not a <select>. For a custom dropdown, click it to open it, then click the option (read_page mode "interactive" lists them).`);
     }
-    if (disabled(el)) return ERR('bad_args', `${labelIn(el)} is disabled.`);
+    if (disabled(el)) return ERR('bad_args', say`${labelIn(el)} is disabled.`);
     const opts = [...el.options];
     const chosen = [];
     const unmatched = [];
@@ -5151,18 +5212,19 @@ export function cctetherPageLib() {
     const d = dropdownOf(el);
     if (!d && el.localName === 'input' && el.list) {
       const all = [...el.list.options];
-      const lines = all.slice(0, 30).map((x) => JSON.stringify(clip(x.value, 100)) + (x.label && x.label !== x.value ? ` (${clip(norm(x.label), 100)})` : ''));
-      if (all.length > 30) lines.push(`… and ${all.length - 30} more`);
-      return ERR('bad_args', `${labelIn(el)} is a text box with suggestions that only the browser shows (<datalist>). Use type with the whole text instead.${all.length ? ' The suggestions:' : ''}`, all.length ? lines : null);
+      const lines = all.slice(0, 30).map((x) => quote(clip(x.value, 100)) + (x.label && x.label !== x.value ? say` (${clip(norm(x.label), 100)})` : ''));
+      if (all.length > 30) lines.push(say`… and ${all.length - 30} more`);
+      return ERR('bad_args', say`${labelIn(el)} is a text box with suggestions that only the browser shows (<datalist>). Use type with the whole text instead.${all.length ? say` The suggestions:` : ''}`, all.length ? lines : null);
     }
     if (!d) {
-      return ERR('bad_args', `${labelIn(el)} is a <${el.localName}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
+      return ERR('bad_args', say`${labelIn(el)} is a <${tagName(el)}>: not a <select>, and it doesn't say it is a dropdown (role "combobox" or "listbox", or aria-haspopup="listbox"), so cctether won't guess how to use it. Click it to open it, then click the option (click with text, or a ref from read_page mode "interactive").`);
     }
-    if (disabled(d) || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', `${label(d)} is disabled.`);
+    if (disabled(d) || d.getAttribute('aria-disabled') === 'true') return ERR('bad_args', say`${label(d)} is disabled.`);
     const name = clip(hiding(d)(accName(d)), 60);
-    const kind = kindOf(d) || roleOf(d) || d.localName;
+    // (A role that is none is the page's word: only if it is just as the page wrote it, so that careful mode judges that.)
+    const kind = kindOf(d) ? own(kindOf(d)) : roleOf(d) && roleOf(d) === d.getAttribute('role') ? roleOf(d) : tagName(d);
     return {
-      native: false, ref: ref(d), doc: docToken, desc: (name ? `${kind} ${JSON.stringify(name)}` : kind) + inFrame(d), list: roleOf(d) === 'listbox',
+      native: false, ref: ref(d), doc: docToken, desc: (name ? say`${kind} ${quote(name)}` : kind) + inFrame(d), list: roleOf(d) === 'listbox',
       expanded: d.getAttribute('aria-expanded') === 'true', shown: shownValue(d),
     };
   }
@@ -5207,10 +5269,10 @@ export function cctetherPageLib() {
     const nv = norm(o.value);
     const lv = nv.toLowerCase();
     const tiers = [
-      ['have that value', (x) => x.value != null && x.value === o.value],
-      ['have that label', (x) => x.label === nv],
-      ['have that label (ignoring case)', (x) => x.label.toLowerCase() === lv],
-      ['contain it', (x) => lv !== '' && x.label.toLowerCase().includes(lv)],
+      [say`have that value`, (x) => x.value != null && x.value === o.value],
+      [say`have that label`, (x) => x.label === nv],
+      [say`have that label (ignoring case)`, (x) => x.label.toLowerCase() === lv],
+      [say`contain it`, (x) => lv !== '' && x.label.toLowerCase().includes(lv)],
     ];
     for (const [how, f] of tiers) {
       const hits = all.filter(f);
@@ -5233,7 +5295,7 @@ export function cctetherPageLib() {
     const el = refEl(o.opt.ref);
     const hit = deepElementFromPoint(o.x, o.y);
     const onTop = !!el && landsIn(el, hit, o.x, o.y);
-    return { same, now: opt || null, selected: !!opt?.selected, multi: !!r.multi, onTop, hit: hit ? shortDesc(hit) : 'nothing' };
+    return { same, now: opt || null, selected: !!opt?.selected, multi: !!r.multi, onTop, hit: hit ? shortDesc(hit) : own('nothing') };
   }
 
   /**
@@ -5780,7 +5842,7 @@ export function cctetherPageLib() {
           // Visible text only: a hidden "Ready" inside a visible box doesn't count.
           if (rendered(el) && (!o.text || holds(textOf(el)) || (!isHtml(el) && drawnText(el).some(holds)))) {
             found = true;
-            desc = `[${tell(el)}] ${labelIn(el)}`;
+            desc = say`[${tell(el)}] ${labelIn(el)}`;
             break outer;
           }
         }
@@ -5794,8 +5856,8 @@ export function cctetherPageLib() {
       if (found && o.locate) {
         const ms = textMatches(o.text, null, [where]);
         if (!ms.__error && ms.length) {
-          const more = ms.length > 1 ? ` (and ${ms.length - 1} more place${ms.length > 2 ? 's' : ''})` : '';
-          desc = `[${tell(ms[0].el)}] ${labelIn(ms[0].el)}${more}`;
+          const more = ms.length > 1 ? say` (and ${ms.length - 1} more ${ms.length > 2 ? say`places` : say`place`})` : '';
+          desc = say`[${tell(ms[0].el)}] ${labelIn(ms[0].el)}${more}`;
         }
       }
     }
@@ -5883,9 +5945,9 @@ export function cctetherPageLib() {
    */
   function wheelUser(x, y) {
     const hit = deepElementFromPoint(x, y);
-    if (isFrameEl(hit)) return `${frameName(hit)}, which cctether can't look into`;
-    if (hit?.localName === 'canvas') return 'a drawn area (canvas), like a map or a chart';
-    return ['embed', 'object'].includes(hit?.localName) ? `an embedded document (<${hit.localName}>)` : null;
+    if (isFrameEl(hit)) return say`${frameName(hit)}, which cctether can't look into`;
+    if (hit?.localName === 'canvas') return say`a drawn area (canvas), like a map or a chart`;
+    return ['embed', 'object'].includes(hit?.localName) ? say`an embedded document (<${hit.localName}>)` : null;
   }
 
   /** The wheel events since wheelWatch, and how to stop looking. */
@@ -5946,7 +6008,7 @@ export function cctetherPageLib() {
    */
   async function wheelRest(o) {
     const still = await standstill(() => positions(watched(o) ?? []), o.from, o.ms);
-    const taken = wheel?.events.some((e) => e.defaultPrevented) ? 'something in the page that uses the wheel itself, as maps do to zoom' : null;
+    const taken = wheel?.events.some((e) => e.defaultPrevented) ? say`something in the page that uses the wheel itself, as maps do to zoom` : null;
     const user = wheel?.user ?? taken;
     wheelUnwatch();
     return { ...scrollState(o), still, user, pdf: isPdf() };
@@ -6035,7 +6097,7 @@ export function cctetherPageLib() {
   function fileInputList() {
     const all = fileInputs();
     const lines = all.slice(0, 20).map(fileInputLine);
-    if (all.length > 20) lines.push(`… and ${all.length - 20} more`);
+    if (all.length > 20) lines.push(say`… and ${all.length - 20} more`);
     return lines;
   }
 
@@ -6044,9 +6106,9 @@ export function cctetherPageLib() {
 
   /** Why a file input can't take `count` files, or null. */
   function inputRefusal(el, count) {
-    if (disabled(el)) return `${labelIn(el)} is disabled`;
-    if (el.webkitdirectory) return `${labelIn(el)} is for choosing a folder, which upload_file doesn't do`;
-    if (count > 1 && !el.multiple) return `${labelIn(el)} takes one file (it has no "multiple"), and ${count} were given`;
+    if (disabled(el)) return say`${labelIn(el)} is disabled`;
+    if (el.webkitdirectory) return say`${labelIn(el)} is for choosing a folder, which upload_file doesn't do`;
+    if (count > 1 && !el.multiple) return say`${labelIn(el)} takes one file (it has no "multiple"), and ${count} were given`;
     return null;
   }
 
@@ -6186,8 +6248,194 @@ export function cctetherPageLib() {
     return true;
   }
 
+  // ---- a sketch of what the window shows (careful mode, SPEC §5.2) -------------------------------
+  const SKETCH_CONTROLS = 'button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="menuitem"], [contenteditable=""], [contenteditable="true"]';
+  const SKETCH_PIECES = 8000;
+  const SKETCH_BOXES = 1500;
+  const SKETCH_TEXT = 200000;
+
+  /**
+   * What a sketch is drawn from; nothing here is a picture. { w, h, y, blocks, boxes, more }:
+   * blocks: { text, at: [[from, to, x, y, w, h, size, look, how, edge]...] }. A block's text is whole, also where
+   *   elements divide a word or a part is out of sight: the extension judges it before it draws any of it.
+   *   at: the words in sight (those that go on in the next line, in parts). look: 1 bold, 2 of letters all
+   *   as wide, 3 both. how: 1 in the middle of the box, 2 as a hint, 3 no text to draw (more than one line,
+   *   after all). edge: how far to the right it is in sight.
+   * boxes: [x, y, w, h, kind]: control, round (a radio button), check, picture, frame, dialog.
+   */
+  function sketch() {
+    const blocks = [];
+    const boxes = [];
+    let block = { text: '', at: [] };
+    let [pieces, more] = [0, false];
+    const endBlock = () => {
+      const { text, at } = block;
+      if (at.length) {
+        // (Lines are judged one by one: those out of sight aren't needed.)
+        const from = text.lastIndexOf('\n', at[0][0]) + 1;
+        const end = text.indexOf('\n', at.at(-1)[1]);
+        const cut = text.slice(from, end < 0 ? undefined : end);
+        const whole = cut.length <= SKETCH_TEXT;
+        if (!whole) more = true;
+        blocks.push({ text: whole ? cut : '', at: at.map(([a, b, ...r]) => (whole ? [a - from, b - from, ...r] : [0, 0, ...r])) });
+      }
+      block = { text: '', at: [] };
+    };
+    const clips = new Map();
+    const clipOf = (e) => {
+      if (!clips.has(e)) clips.set(e, meet(docClip(e.ownerDocument), shift(clipBy(scrollers(e), INF), docOffset(e.ownerDocument))));
+      return clips.get(e);
+    };
+    /** The same for what is in e: it can cut that off itself. */
+    const insides = new Map();
+    const insideOf = (e, cs) => {
+      if (!insides.has(e)) {
+        const cuts = (v) => /auto|scroll|hidden|clip/.test(v) && !/^(inline|contents)$/.test(cs.display) && !isRootEl(e);
+        const own = clipBy([{ el: e, x: cuts(cs.overflowX), y: cuts(cs.overflowY) }], INF);
+        insides.set(e, meet(clipOf(e), shift(own, docOffset(e.ownerDocument))));
+      }
+      return insides.get(e);
+    };
+    /** The part of r (in the page's viewport) within c that shows, if it is not under something else; else null. */
+    const inSight = (r, e, cs, within) => {
+      const c = meet(r, within);
+      if (c.right - c.left < 2 || c.bottom - c.top < 2) return null;
+      if (cs.pointerEvents === 'none') return c;
+      const y = (c.top + c.bottom) / 2;
+      const seen = [0.5, 0.1, 0.9].some((k) => {
+        const hit = deepElementFromPoint(c.left + (c.right - c.left) * k, y);
+        return hit && (hit === e || composedContains(e, hit) || (cs.display === 'contents' && composedContains(hit, e)));
+      });
+      return seen ? c : null;
+    };
+    const put = (from, to, r, cs, how = 0, edge = r.right) => {
+      if (r.left >= edge) return;
+      if (++pieces > SKETCH_PIECES) { more = true; return; }
+      block.at.push([from, to, r.left, r.top, r.right - r.left, r.bottom - r.top, parseFloat(cs.fontSize) || 14,
+        (parseInt(cs.fontWeight, 10) >= 600) + 2 * /mono|courier|consolas|menlo/i.test(cs.fontFamily), how, edge].map((v) => Math.round(v * 100) / 100));
+    };
+    const putText = (node, e, cs) => {
+      const data = node.data;
+      const start = block.text.length;
+      const keep = cs.whiteSpaceCollapse;
+      const masked = cs.webkitTextSecurity && cs.webkitTextSecurity !== 'none';
+      block.text += masked ? '\uFFFD' : keep === 'collapse' ? data.replace(/[\n\r\t\f]/g, ' ') : data;
+      if (!/\S/.test(data) || pieces > SKETCH_PIECES) return;
+      const range = node.ownerDocument.createRange();
+      const o = docOffset(node.ownerDocument);
+      const rectOf = (a, b) => { range.setStart(node, a); range.setEnd(node, b); return range.getBoundingClientRect(); };
+      const all = rectOf(0, data.length);
+      const c = insideOf(e, cs);
+      const beside = (r) => r.right + o.x <= c.left || r.left + o.x >= c.right || r.bottom + o.y <= c.top || r.top + o.y >= c.bottom;
+      if (!all.width || beside(all)) return;
+      const next = (i) => { while (i < data.length && /\s/.test(data[i])) i++; return i; };
+      const charAt = (i) => rectOf(i, Math.min(data.length, i + (data.codePointAt(i) > 0xffff ? 2 : 1)));
+      const add = (a, b) => {
+        while (b > a && /\s/.test(data[b - 1])) b--;
+        const r = rectOf(a, b);
+        if (beside(r)) return;
+        const lines = new Set([...range.getClientRects()].filter((x) => x.width > 0).map((x) => Math.round(x.top)));
+        const shown = inSight(shift(r, o), e, cs, c);
+        if (!shown) return;
+        if (masked) put(start, start + 1, shown, cs);
+        else if (lines.size > 1) put(start + a, start + b, shown, cs, 3);
+        else for (const m of data.slice(a, b).matchAll(/\S+/g)) put(start + a + m.index, start + a + m.index + m[0].length, shift(rectOf(a + m.index, a + m.index + m[0].length), o), cs, 0, shown.right);
+      };
+      const first = next(0);
+      if (range.getClientRects().length === 1) return add(first, data.length);
+      // Where the lines begin: a character is in the line of the first one if it stands as high.
+      for (let a = first; a < data.length && pieces <= SKETCH_PIECES;) {
+        const { top, bottom } = charAt(a);
+        if (top + o.y >= c.bottom) break;
+        const sameLine = (i) => { const r = charAt(i); return r.top < bottom - 1 && r.bottom > top + 1; };
+        const above = bottom + o.y <= c.top; // (quickly past what has been scrolled away)
+        const goesOn = above ? (i) => charAt(i).bottom + o.y <= c.top : sameLine;
+        let [lo, hi] = [a, data.length]; // lo is in it, hi is not
+        for (let step = 32; lo + step < data.length; step *= 2) {
+          const i = next(lo + step);
+          if (i >= data.length || !goesOn(i)) { hi = Math.min(hi, lo + step); break; }
+          lo = i;
+        }
+        while (hi - lo > 1) {
+          const mid = (lo + hi) >> 1;
+          const i = next(mid);
+          if (i < hi && goesOn(i)) lo = i;
+          else hi = mid;
+        }
+        const to = Math.min(data.length, lo + (data.codePointAt(lo) > 0xffff ? 2 : 1));
+        if (!above) add(a, to);
+        a = Math.max(a + 1, next(to));
+      }
+    };
+    const box = (e, cs, kind, least = 6) => {
+      const r = topRect(e);
+      if (r.width < least || r.height < least) return null;
+      const c = inSight(r, e, cs, clipOf(e));
+      if (!c) return null;
+      if (boxes.length < SKETCH_BOXES) boxes.push([c.left, c.top, c.right - c.left, c.bottom - c.top].map(Math.round).concat(kind));
+      else more = true;
+      return c;
+    };
+    /** What a field says of itself. What it holds is not drawn: see the list of elements for that. */
+    const field = (e, cs) => {
+      const type = e.localName === 'input' ? e.type : '';
+      const c = box(e, cs, type === 'radio' ? 'round' : type === 'checkbox' ? 'check' : type === 'image' ? 'picture' : 'control');
+      if (!c) return;
+      const button = ['button', 'submit', 'reset'].includes(type);
+      const says = button ? e.value || { submit: 'Submit', reset: 'Reset' }[type] || '' : e.localName !== 'select' && !e.value ? e.placeholder || '' : '';
+      if (!says.trim()) return;
+      endBlock();
+      // (Like the text of an element, see putText.)
+      const dots = getComputedStyle(e, button ? null : '::placeholder').webkitTextSecurity;
+      block.text = dots && dots !== 'none' ? '\uFFFD' : says.replace(/[^\S\uFEFF]/g, ' ');
+      put(0, block.text.length, topRect(e), cs, button ? 1 : 2);
+      endBlock();
+    };
+    const kids = (node, e, cs) => {
+      for (const k of flatKids(node)) {
+        if (k.nodeType === 3) { if (e && cs.visibility === 'visible' && !faint(e)) putText(k, e, cs); } else if (k.nodeType === 1) walk(k);
+      }
+    };
+    const seen = new Map();
+    const faint = (e) => {
+      if (!seen.has(e)) seen.set(e, getComputedStyle(e).display !== 'contents' && !e.checkVisibility({ opacityProperty: true, checkOpacity: true }));
+      return seen.get(e);
+    };
+    const walk = (e) => {
+      if (/^(script|style|noscript|template|title|defs)$/.test(e.localName)) return;
+      const cs = getComputedStyle(e);
+      if (cs.display !== 'contents' && !e.checkVisibility()) return;
+      if (e.localName === 'br') { block.text += '\n'; return; }
+      const control = e.matches(SKETCH_CONTROLS);
+      const apart = control || breaksLine(e) || e.localName === 'text'; // (the names of buttons side by side are no word)
+      if (apart) endBlock();
+      const visible = cs.visibility === 'visible' && !faint(e);
+      if (isFrameEl(e)) {
+        const d = frameDoc(e);
+        const inside = d && plainDoc(d);
+        if (visible) box(e, cs, inside ? 'frame' : 'picture', 10);
+        if (inside && visible) { endBlock(); walk(d.body || d.documentElement); endBlock(); }
+      } else if (/^(input|select|textarea)$/.test(e.localName)) {
+        if (visible) field(e, cs);
+        block.text += ' ';
+      } else if (OWN_RULES.has(e.localName) || e.localName === 'svg') {
+        if (visible) box(e, cs, 'picture', 10);
+        if (e.localName === 'svg') { endBlock(); kids(e, e, cs); endBlock(); } else block.text += ' ';
+      } else {
+        if (visible && control) box(e, cs, e.getAttribute('role') === 'radio' ? 'round' : e.getAttribute('role') === 'checkbox' ? 'check' : 'control');
+        else if (visible && e.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) box(e, cs, 'dialog', 40);
+        if (cs.contentVisibility !== 'hidden') kids(e, e, cs);
+      }
+      if (apart) endBlock();
+    };
+    const root = document.body || document.documentElement;
+    if (root) walk(root);
+    endBlock();
+    return { w: vw(), h: vh(), y: Math.round(scrollY), url: location.href, title: document.title, blocks, boxes, more };
+  }
+
   const api = {
-    readText, interactive, html, find, point, pointNow, openPoint, openCheck, pressCheck, clickPoint, clickAway, clickBack, clickCheck, pressAgain, pressed, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
+    sketch, readText, interactive, html, find, point, pointNow, openPoint, openCheck, pressCheck, clickPoint, clickAway, clickBack, clickCheck, pressAgain, pressed, foreignDrawn, at, atCheck, pictureTaken, keepSize, barsBack, pictureEnd,
     elementRect, metrics, shotCheck, shotBars, scrollPageTo,
     dragWatch, dragResult,
     uploadTarget, uploadChunk, uploadAssign, uploadDispatch, uploadDrop,
@@ -6195,7 +6443,7 @@ export function cctetherPageLib() {
     clearStart, clearReady, clearLeft, forceClear, setDate, codeBefore, pasteInto, codeAfter, drawn,
     ddTarget, ddOptions, ddPick, ddFinal, ddShown, ddSettling, visibleOptions,
     scrollerInfo, scrollerStep, scrollerRestore, mainScroller,
-    waitCheck, isPdf,
+    waitCheck, isPdf, careful,
     scrollState, scrollTo, scrolledTo, wheelWatch, wheelRest, scrollByJs,
   };
   // What one call worked out about frames and positions is kept for that call only.
@@ -6216,8 +6464,10 @@ export function cctetherPageLib() {
 /**
  * Function declaration for Runtime.callFunctionOn(executionContextId = the cctether world).
  * Installs the library on first use (per document) and calls one of its functions. isNew: the first call of a session.
+ * mark: what cctether's own words are marked with in careful mode, else null. (A library from before an
+ * update is still there in the pages that were open then, and knows nothing of it.)
  */
-export const LIB_CALL = `function (name, args, isNew) {
+export const LIB_CALL = `function (name, args, isNew, mark) {
   let lib = globalThis.__cctether;
   if (!lib) {
     lib = (${cctetherPageLib.toString()})();
@@ -6227,6 +6477,8 @@ export const LIB_CALL = `function (name, args, isNew) {
     lib.scrollerRestore();
     lib.pictureEnd();
   }
+  if (mark && !lib.careful) return { __error: { code: 'careful', message: 'old library' } };
+  if (lib.careful) lib.careful(mark);
   return lib[name](...args);
 }`;
 

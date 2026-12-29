@@ -2,8 +2,12 @@
 // resize_viewport, set_color_scheme, evaluate, wait_for. Each gets ctx = { tab, s } where s is the
 // tab's debugger session (debugger.js).
 
-import { ToolError, tooLateError } from './errors.js';
-import { untrusted, q, page, pageWithLinks, linksOutsideLogins, isGivenWhole, placesOf, beforeLogin, hasLogin, cutCheckTokens, addressWithoutCheck, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
+import { ToolError, sayMore, tooLateError } from './errors.js';
+import { page, pageWithLinks, linksOutsideLogins, isGivenWhole, placesOf, beforeLogin, hasLogin, cutCheckTokens, addressWithoutCheck, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, pageNote, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
+import { say, join, own, q, given, at, code, capital, untrusted, carefully } from '../said.js';
+import { notInMarker } from '../words.js';
+import { isCareful } from '../careful.js';
+import { drawSketch } from './sketch.js';
 import { exceptionToText } from './format.js';
 import { isRestrictedUrl, restrictedMessage, cameBackSince } from '../tabs.js';
 import {
@@ -19,7 +23,7 @@ const text = (t) => ({ type: 'text', text: t });
 // ---- navigate ----------------------------------------------------------------------------------
 
 /** " (HTTP 200)", as far as it is known how the page came. */
-const howText = (st) => (st?.status ? ` (HTTP ${st.status})` : st?.bfcache ? ' (restored from the back/forward cache)' : '');
+const howText = (st) => (st?.status ? say` (HTTP ${st.status})` : st?.bfcache ? say` (restored from the back/forward cache)` : '');
 
 /**
  * What came of a navigation. ok: it has come to an end (debugger.js arrived); st: what was seen of
@@ -27,20 +31,20 @@ const howText = (st) => (st?.status ? ` (HTTP ${st.status})` : st?.bfcache ? ' (
  */
 function loadedText(t, st, ok, timeoutMs, to = t.url) {
   const title = q(t.title || '(no title)', 100);
-  const pdf = st?.mime === 'application/pdf' ? ` ${PDF_NOTE}` : '';
+  const pdf = st?.mime === 'application/pdf' ? say` ${PDF_NOTE}` : '';
   if (!ok) {
-    if (st && !st.committed) return `Still loading after ${timeoutMs} ms: there is no answer yet${to && ` from ${to}`}, so the tab still shows the page from before. Use wait_for to wait for something that only the new page has.`;
-    if (st?.pending) return `Still loading after ${timeoutMs} ms: ${t.url}${howText(st)} ${title} came, but now the tab goes on to ${to}, and there is no answer yet from there. Use wait_for to wait for something that only the next page has.`;
-    return `Still loading after ${timeoutMs} ms: ${t.url} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
+    if (st && !st.committed) return say`Still loading after ${timeoutMs} ms: there is no answer yet${to && say` from ${at(to)}`}, so the tab still shows the page from before. Use wait_for to wait for something that only the new page has.`;
+    if (st?.pending) return say`Still loading after ${timeoutMs} ms: ${at(t.url)}${howText(st)} ${title} came, but now the tab goes on to ${at(to)}, and there is no answer yet from there. Use wait_for to wait for something that only the next page has.`;
+    return say`Still loading after ${timeoutMs} ms: ${at(t.url)} ${q(t.title, 100)}. The page may be usable already; use wait_for or read_page.${pdf}`;
   }
-  if (st?.stopped) return `No new page came: the server may have sent a download or an empty response. The tab shows ${t.url}.`;
-  if (st && !st.committed) return `Went to ${t.url} within the same page (no new page was loaded): ${title}`;
+  if (st?.stopped) return say`No new page came: the server may have sent a download or an empty response. The tab shows ${at(t.url)}.`;
+  if (st && !st.committed) return say`Went to ${at(t.url)} within the same page (no new page was loaded): ${title}`;
   if (st && !st.loaded) return stillLoading(t, st);
-  return `Loaded ${t.url}${howText(st)}: ${title}${pdf && `.${pdf}`}`;
+  return say`Loaded ${at(t.url)}${howText(st)}: ${title}${pdf && say`.${pdf}`}`;
 }
 
 /** A page that is there but hasn't loaded yet. */
-const stillLoading = (t, st) => `Opened ${t.url}${howText(st)}: ${q(t.title || '(no title)', 100)}. It can be used, but parts of it are still loading.`;
+const stillLoading = (t, st) => say`Opened ${at(t.url)}${howText(st)}: ${q(t.title || '(no title)', 100)}. It can be used, but parts of it are still loading.`;
 
 /** The user has taken the tab away from the call: closed it, paused, or taken it out of the group. */
 const takenAway = (s) => detachedError(s.tabId, s.closed && s.endReason !== 'chrome' ? s.endReason : 'left_group');
@@ -89,7 +93,7 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   if (!t.shared) {
     // The user may have taken the tab out of the group while it loaded: where it is now is not
     // for Claude to see, and cctether doesn't attach.
-    return { content: [text(`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? 'it did not wait for anything' : 'whether it loaded is not known'}.`)], tab: t };
+    return { content: [text(say`The page was told to load. The tab is no longer shared with cctether (closed, or taken out of the cctether group), so ${args.wait_for ? say`it did not wait for anything` : say`whether it loaded is not known`}.`)], tab: t };
   }
   const to = t.url;
   t.url = now.url || t.url;
@@ -101,7 +105,7 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
   if (error) throw await notLoaded(was, t.url, error);
   const known = seen?.committed ? lastKnown(ctx.s, seen, t.url, ok) : null;
   const st = !ok && underWay(now) ? { ...known, pending: true } : known;
-  let msg = none && !sent ? `No new page came${args.url != null ? `: ${OTHER_PROGRAM}` : '.'} The tab shows ${t.url}.` : loadedText(t, sent ? { stopped: true } : st, ok, timeoutMs, to);
+  let msg = none && !sent ? say`No new page came${args.url != null ? say`: ${OTHER_PROGRAM}` : say`.`} The tab shows ${at(t.url)}.` : loadedText(t, sent ? { stopped: true } : st, ok, timeoutMs, to);
   let look = null;
   if (ok && !seen && !none) {
     look = await lookAfterLoad(ctx, t.url, coming, !!args.wait_for);
@@ -112,23 +116,23 @@ async function afterRestrictedLoad(ctx, args, timeoutMs, started, ok, loadedAt, 
       const over = await tabLoaded(ctx, Math.max(1, started + timeoutMs - Date.now()));
       return afterRestrictedLoad(ctx, args, timeoutMs, started, over, Date.now(), { hops: hops + 1, was: look.was ?? was });
     }
-    if (look.unsure) msg = `Tab ${tab.id} went to ${t.url}: ${q(t.title || '(no title)', 100)}. But cctether can't tell whether that is the page or an error of Chrome's: ${look.unsure}`;
-    if (look.note) msg += `. ${look.note}`;
+    if (look.unsure) msg = say`Tab ${tab.id} went to ${at(t.url)}: ${q(t.title || '(no title)', 100)}. But cctether can't tell whether that is the page or an error of Chrome's: ${look.unsure}`;
+    if (look.note) msg = say`${msg}. ${look.note}`;
   }
   if (args.wait_for) {
     const what = waitWhat(args.wait_for);
-    if (look?.blocked) return { content: [text(`${msg} So it did not wait for ${what}.`)], tab: t };
+    if (look?.blocked) return { content: [text(say`${msg} So it did not wait for ${what}.`)], tab: t };
     // The new page may be one cctether can work on: attach to wait for the condition there.
     if (await isRestrictedUrl(t.url)) {
-      msg += ` ${t.url.split(/[?#]/)[0]} is a restricted page, so cctether can't wait for anything on it.`;
+      msg = say`${msg} ${at(t.url.split(/[?#]/)[0])} is a restricted page, so cctether can't wait for anything on it.`;
     } else if (none || st?.mime === 'application/pdf') {
-      msg += ` So it did not wait for ${what}.`;
+      msg = say`${msg} So it did not wait for ${what}.`;
     } else if (Date.now() >= started + timeoutMs) {
-      msg += ` ${noTimeLeft(what)}`; // (so there is no need to attach)
+      msg = say`${msg} ${noTimeLeft(what)}`; // (so there is no need to attach)
     } else {
       const s = await enterSession(tab.id, ctx);
       try {
-        msg += ` ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, () => comingsOf(tab.id) !== coming, loadedAt)}`;
+        msg = say`${msg} ${await afterLoad(ctx, s, args.wait_for, started + timeoutMs, () => comingsOf(tab.id) !== coming, loadedAt)}`;
       } finally {
         s.leave();
       }
@@ -151,9 +155,9 @@ const ERROR_PAGE = "location.protocol !== 'chrome-error:' ? null : document.quer
 async function lookAfterLoad(ctx, url, coming, waits) {
   const { tab } = ctx;
   if (url === 'about:blank' || await isRestrictedUrl(url)) return {};
-  const warning = (e) => new ToolError('not_found', `Could not load ${url}. ${e.message}`);
+  const warning = (e) => new ToolError('not_found', say`Could not load ${at(url)}. ${e.said ?? e.message}`);
   // (Whatever is found out then is not about this one.)
-  const MOVED = { unsure: 'the tab has gone on to another page since.', moved: true, blocked: true };
+  const MOVED = { unsure: say`the tab has gone on to another page since.`, moved: true, blocked: true };
   const moved = () => comingsOf(tab.id) !== coming;
   let s;
   try {
@@ -164,14 +168,14 @@ async function lookAfterLoad(ctx, url, coming, waits) {
     if (why && !e.detached) throw detachedError(tab.id, why); // (so that the answer says that the page may have loaded)
     if (moved() || e.was) return { ...MOVED, was: e.was };
     if (e.denied === 'warning') throw warning(e);
-    if (e.denied) return { note: e.message, blocked: true }; // another extension's frame: in a page, not in an error
-    if (e.code === 'timeout') return { unsure: 'the time for this call ran out before it could look.', blocked: true };
+    if (e.denied) return { note: e.said, blocked: true }; // another extension's frame: in a page, not in an error
+    if (e.code === 'timeout') return { unsure: say`the time for this call ran out before it could look.`, blocked: true };
     if (e.detached || waits) throw e;
-    return { unsure: e.message };
+    return { unsure: e.said ?? e.message };
   }
   try {
     // A dialog is a page's: Chrome's own have none.
-    const met = () => (waits ? {} : { note: `While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}` });
+    const met = () => (waits ? {} : { note: say`While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}` });
     if (s.dialog) return moved() ? MOVED : met();
     const r = await s.raceDialog(s.send('Runtime.evaluate', { expression: ERROR_PAGE, returnByValue: true }, { timeoutMs: 2000 })).catch((e) => {
       if (e.detached && !s.warned) throw e;
@@ -180,11 +184,11 @@ async function lookAfterLoad(ctx, url, coming, waits) {
     if (moved() || s.warned) return { ...MOVED, was: s };
     if (r.denied) throw warning(r.denied);
     if (s.dialog) return met();
-    const code = r.value?.result?.value;
-    if (code === null) return {};
-    if (typeof code !== 'string') return { unsure: 'it did not answer.' };
+    const error = r.value?.result?.value;
+    if (error === null) return {};
+    if (typeof error !== 'string') return { unsure: say`it did not answer.` };
     // (Empty is what is behind its question about a site without https.)
-    throw await notLoaded(s, url, code === 'empty' && url.startsWith('http:') ? 'net::ERR_BLOCKED_BY_CLIENT' : /^ERR_/.test(code) ? `net::${code}` : 'Chrome shows an error page');
+    throw await notLoaded(s, url, error === 'empty' && url.startsWith('http:') ? 'net::ERR_BLOCKED_BY_CLIENT' : /^ERR_/.test(error) ? `net::${error}` : say`Chrome shows an error page`);
   } finally {
     s.leave();
   }
@@ -196,10 +200,10 @@ const HOPS_MAX = 5;
 export async function navigate(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
   if ((args.url == null) === (args.action == null)) {
-    throw new ToolError('bad_args', 'Pass either `url`, or `action` ("back", "forward" or "reload").');
+    throw new ToolError('bad_args', say`Pass either \`url\`, or \`action\` ("back", "forward" or "reload").`);
   }
   if (args.wait_for && args.wait_for.text == null && args.wait_for.selector == null) {
-    throw new ToolError('bad_args', '`wait_for` needs `text`, `selector`, or both.');
+    throw new ToolError('bad_args', say`\`wait_for\` needs \`text\`, \`selector\`, or both.`);
   }
   const timeoutMs = args.timeout_ms ?? 30000;
   if (!s) return navigateWithoutDebugger(ctx, args, timeoutMs);
@@ -214,7 +218,7 @@ export async function navigate(ctx, args) {
     const h = await s.guardDialog(s.send('Page.getNavigationHistory'));
     const idx = h.currentIndex + (args.action === 'back' ? -1 : 1);
     if (idx < 0 || idx >= h.entries.length) {
-      throw new ToolError('not_found', `There is no page to go ${args.action} to in this tab's history.`);
+      throw new ToolError('not_found', say`There is no page to go ${own(args.action)} to in this tab's history.`);
     }
     entryId = h.entries[idx].id;
     goal = h.entries[idx].url;
@@ -275,25 +279,25 @@ export async function navigate(ctx, args) {
     const title = q(t.title || '(no title)', 100);
     let msg;
     if (s.dialog) {
-      msg = st.committed ? `Opened ${t.url}${howText(st)}: ${title}. While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}`
-        : `${dialogError(tab.id, s.dialog).message} The navigation waits for it.`;
+      msg = st.committed ? say`Opened ${at(t.url)}${howText(st)}: ${title}. While it was loading, ${describeDialog(s.dialog)} opened. ${dialogHint(s.dialog)}`
+        : say`${dialogError(tab.id, s.dialog).said} The navigation waits for it.`;
       return { content: [text(msg)], tab: t };
     }
     if (crashedNow(st)) throw crashedError(tab.id); // (not the page before: s.crashed)
     if (st.error) throw await notLoaded(s, t.url, st.error, st.status, st.loaderId);
     msg = loadedText(t, st, arrived(st) || endless, timeoutMs, to);
     // (Said of the page that is there, not of the one before when no new one came.)
-    if (s.checked && st.committed && !st.pending) msg += `${msg.endsWith('.') ? '' : '.'} ${checkNote(tab.id)}`;
+    if (s.checked && st.committed && !st.pending) msg = say`${msg}${String(msg).endsWith('.') ? '' : say`.`} ${checkNote(tab.id)}`;
     if (!args.wait_for) {
       // (The title tells nothing here: when going back, Chrome puts in the one it knows from then.)
-      if (st.sameDoc && !st.committed && arrived(st) && !onlyHash(tab.url, t.url)) msg += `. The ${MAY_CHANGE}`;
+      if (st.sameDoc && !st.committed && arrived(st) && !onlyHash(tab.url, t.url)) msg = say`${msg}. The ${MAY_CHANGE}`;
       return { content: [text(msg)], tab: t };
     }
     const what = waitWhat(args.wait_for);
-    if (wait.met) msg = `${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
-    else if (st.stopped) msg += ` So it did not wait for ${what}.`;
-    else if (st.loaded || !st.committed && arrived(st)) msg += ` ${await afterLoad(ctx, s, args.wait_for, end, () => w.st.commits > commits)}`;
-    else if (st.committed) msg += ` ${notMetText(what, wait)}`;
+    if (wait.met) msg = say`${stillLoading(t, st)} ${metText(args.wait_for, wait)}`;
+    else if (st.stopped) msg = say`${msg} So it did not wait for ${what}.`;
+    else if (st.loaded || !st.committed && arrived(st)) msg = say`${msg} ${await afterLoad(ctx, s, args.wait_for, end, () => w.st.commits > commits)}`;
+    else if (st.committed) msg = say`${msg} ${notMetText(what, wait)}`;
     return { content: [text(msg)], tab: t };
   } finally {
     w.stop();
@@ -303,17 +307,57 @@ export async function navigate(ctx, args) {
 /** The page could not be loaded: Chrome shows its own error page. */
 async function notLoaded(s, url, errorText, status = null, loaderId = null) {
   const why = await whoseDoing(s, errorText, url, loaderId);
-  return new ToolError('not_found', `Could not load ${url}: ${errorText}${status ? ` (HTTP ${status})` : ''}. ${why || "Check the address, and whether the site is reachable from the user's browser."}${localNote(url)}`);
+  return new ToolError('not_found', say`Could not load ${at(url)}: ${code(errorText)}${status ? say` (HTTP ${status})` : ''}. ${why || say`Check the address, and whether the site is reachable from the user's browser.`}${localNote(url)}`);
 }
 
 // ---- read_page ---------------------------------------------------------------------------------
 
-const NO_TEXT = "(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)";
-const NO_PAGE = "(Chrome shows an empty page of its own here. It may be asking the user something that cctether can't see, such as whether to open a site without https: ask them to look at this tab, or use another source.)";
-const NOT_READABLE_PDF = `(${PDF_NOTE})`;
-const BODY_HIDDEN = 'the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot';
+const NO_TEXT = say`(no visible text. If a screenshot shows some, it is in an image or a canvas, or in a closed shadow root, which cctether can't read: go by the screenshot.)`;
+const NO_PAGE = say`(Chrome shows an empty page of its own here. It may be asking the user something that cctether can't see, such as whether to open a site without https: ask them to look at this tab, or use another source.)`;
+const NOT_READABLE_PDF = say`(${PDF_NOTE})`;
+const BODY_HIDDEN = say`the page shows nothing right now, its <body> is hidden. Some pages do that until they are ready: wait_for what you expect, or take a screenshot`;
 
-export async function readPage({ s }, args) {
+const NUMBERS = say`Pass a [number] as \`ref\` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates, reloads or puts another record in that row.`;
+const noElements = (r, sel) => `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
+/** What stands above the list of elements. */
+function listHead(r, sel) {
+  return say`${r.total} interactive elements${r.total > r.shown ? say` (first ${r.shown} listed)` : ''}`
+    .and`${sel ? say` inside ${own(sel)}` : ''}. Viewport ${r.vw}×${r.vh}; ↑ ↓ ← → = outside the viewport in that direction.`
+    .and`${r.grouped ? say` Grouped: open dialogs first, then the main content, then the rest of the page, navigation last.` : ''}`
+    .and`${r.frames ? say` Elements inside frames (iframes) are listed where the frame is, after a "── in frame … ──" line; they work like the others.` : ''}`
+    .and`${r.blind ? say` ${r.blind === 1 ? say`One frame` : say`${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`
+    .and`${r.pdfs ? say` ${thereArePdfs(r)}: take a screenshot.` : ''}`;
+}
+
+/**
+ * read_page in careful mode: the whole text is filtered first and divided into pages then, so that no word is
+ * cut in two before it is judged. What it doesn't do there (html, links, from_text) is refused before.
+ */
+async function readCarefully({ tab, s, showFor }, { mode = 'text', selector, offset = 0, max_chars: max = 20000 }) {
+  const r = await s.lib(mode === 'text' ? 'readText' : 'interactive', [{ selector }]);
+  const how = { show: showFor(tab.id, r.url) };
+  let header = say`Title: ${r.title}\nURL: ${at(r.url)}${selector ? say`\nSelector: ${own(selector)}${r.hidden ? say` (this element is hidden)` : ''}` : ''}`;
+  let after = '';
+  let body;
+  if (mode === 'text') {
+    if (r.frames || r.blind || r.pdfs) header = say`${header}\n${frameNote(r)}`;
+    body = carefully(r.text, how) || String(!selector && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : selector ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
+  } else {
+    header = say`${header}\n${listHead(r, selector)}`;
+    body = carefully(r.lines.join('\n'), how) || noElements(r, selector);
+    after = NUMBERS;
+  }
+  if (body.length < 1000 && offset === 0 && await s.lib('isPdf')) body = String(NOT_READABLE_PDF);
+  const from = notInMarker(body, Math.min(offset, body.length));
+  const to = notInMarker(body, Math.min(from + max, body.length));
+  const notes = [pageNote(from, to, body.length), after, s.checked && checkNote(s.tabId)].filter(Boolean);
+  // (All of it is judged here: by now the tab may be on another page than the one it is from.)
+  return { content: [text(say`${untrusted(own(`${carefully(header, how)}\n\n${body.slice(from, to)}`))}${join(notes.map((n) => say`\n${n}`), '')}`)] };
+}
+
+export async function readPage(ctx, args) {
+  if (isCareful(ctx.tab.id)) return readCarefully(ctx, args);
+  const { s } = ctx;
   const mode = args.mode ?? 'text';
   const offset = args.offset ?? 0;
   const max = args.max_chars ?? 20000;
@@ -331,52 +375,45 @@ export async function readPage({ s }, args) {
   const take = (t, r) => { ({ text: body, lists: [own, labels] } = cutCheckTokens(t, r.own ?? [], r.heads ?? [])); };
   if (mode === 'text') {
     const r = await s.lib('readText', [{ selector: sel, links: args.links }]);
-    header = `Title: ${r.title}\nURL: ${r.url}${sel ? `\nSelector: ${sel}${r.hidden ? ' (this element is hidden)' : ''}` : ''}`;
-    if (r.frames || r.blind || r.pdfs) header += `\n${frameNote(r)}`;
-    unread = blindText(r) + cappedText(r);
+    header = say`Title: ${r.title}\nURL: ${at(r.url)}${sel ? say`\nSelector: ${sel}${r.hidden ? say` (this element is hidden)` : ''}` : ''}`;
+    if (r.frames || r.blind || r.pdfs) header = say`${header}\n${frameNote(r)}`;
+    unread = say`${blindText(r)}${cappedText(r)}`;
     const all = r.links?.map((l) => (l.address ? { ...l, address: addressWithoutCheck(l.address) } : l));
     const placed = (all ?? []).filter((l) => !l.why);
     ({ text: body, lists: [own, labels, places] } = cutCheckTokens(r.text, r.own ?? [], r.heads ?? [], placed.map((l) => [l.from, l.to])));
     if (args.links) {
       links = linksOutsideLogins(body, placed.map((l, i) => ({ address: l.address, from: places[i][0], to: places[i][1] })).filter((l) => l.to > l.from && isGivenWhole(l.address)))
         .sort((a, b) => a.to - b.to);
-      header += `\n${linksNote(all, links)}`;
+      header = say`${header}\n${linksNote(all, links)}`;
     }
     if (!body) {
-      body = !sel && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`;
+      body = String(!sel && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : sel ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
       own = [[0, body.length]];
     }
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
-    header = `Title: ${r.title}\nURL: ${r.url}\n${r.total} interactive elements${r.total > r.shown ? ` (first ${r.shown} listed)` : ''}`
-      + `${sel ? ` inside ${sel}` : ''}. Viewport ${r.vw}×${r.vh}; ↑ ↓ ← → = outside the viewport in that direction.`
-      + `${r.grouped ? ' Grouped: open dialogs first, then the main content, then the rest of the page, navigation last.' : ''}`
-      + `${r.frames ? ' Elements inside frames (iframes) are listed where the frame is, after a "── in frame … ──" line; they work like the others.' : ''}`
-      + `${r.blind ? ` ${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be seen into (another site's, or sandboxed): listed as iframe.` : ''}`
-      + `${r.pdfs ? ` ${thereArePdfs(r)}: take a screenshot.` : ''}`;
-    unread = blindText(r) + cappedText(r) + (r.total > r.shown ? ` (The list has only the first ${r.shown} of ${r.total} elements.)` : '');
+    header = say`Title: ${r.title}\nURL: ${at(r.url)}\n${listHead(r, sel)}`;
+    unread = say`${blindText(r)}${cappedText(r)}${r.total > r.shown ? say` (The list has only the first ${r.shown} of ${r.total} elements.)` : ''}`;
     take(r.lines.join('\n'), r);
     if (!body) {
-      body = `(no interactive elements found${!r.hidden ? '' : sel ? ': this element is hidden' : `: ${BODY_HIDDEN}`})`;
+      body = noElements(r, sel);
       own = [[0, body.length]];
     }
-    after = 'Pass a [number] as `ref` to click, type, hover, select_option, scroll or screenshot. Numbers stay valid until the page navigates, reloads or puts another record in that row.';
+    after = NUMBERS;
   } else {
     const r = await s.lib('html', [{ selector: sel }]);
     take(r.html, r);
-    unread = blindText(r) + (r.capped ? ' (There are more than 20 frames; only the first 20 were looked at.)' : '')
-      + `${r.frames ? ` (The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} in it are not part of its HTML: pass a selector for the iframe.)` : ''}`
-      + `${r.shadows ? ` (Neither is the shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'}: mode "text" and "interactive" read it.)` : ''}`;
+    unread = say`${blindText(r)}${r.capped ? say` (There are more than 20 frames; only the first 20 were looked at.)` : ''}${r.frames ? say` (The documents of ${r.frames} frame${r.frames === 1 ? '' : say`s`} in it are not part of its HTML: pass a selector for the iframe.)` : ''}${r.shadows ? say` (Neither is the shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : say`s`}: mode "text" and "interactive" read it.)` : ''}`;
     const removed = [r.scripts && `${r.scripts} inline <script> bodies`, r.styles && `${r.styles} <style> bodies`, r.attrs && `${r.attrs} long attribute values`]
       .filter(Boolean);
-    if (removed.length) unread += ` (Left out, so not searched: ${removed.join(', ')}. Use evaluate to look in them.)`;
-    header = `Title: ${r.title}\nURL: ${r.url}\nHTML of ${sel || 'body'} (${body.length} characters)${removed.length ? `; shortened: ${removed.join(', ')}` : ''}.`
-      + `${r.frames ? ` The documents of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`
-      + `${r.shadows ? ` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : 's'} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
+    if (removed.length) unread = say`${unread} (Left out, so not searched: ${join(removed, ', ')}. Use evaluate to look in them.)`;
+    header = say`Title: ${r.title}\nURL: ${at(r.url)}\nHTML of ${sel || say`body`} (${body.length} characters)${removed.length ? say`; shortened: ${join(removed, ', ')}` : ''}.`
+      .and`${r.frames ? say` The documents of ${r.frames} frame${r.frames === 1 ? '' : say`s`} (iframes) inside it are not included: pass a selector for the iframe to get its HTML.` : ''}`
+      .and`${r.shadows ? say` The shadow DOM of ${r.shadows} element${r.shadows === 1 ? '' : say`s`} in it is not included: mode "text" and "interactive" read it; for its HTML, use evaluate with element.shadowRoot.innerHTML.` : ''}`;
   }
   // (Little enough to be a PDF: all of it is in Chrome's viewer. Asked only then, as it is one more round trip.)
   const pdf = body.length < 1000 && offset === 0 && await s.lib('isPdf');
-  if (pdf) body = NOT_READABLE_PDF;
+  if (pdf) body = String(NOT_READABLE_PDF);
   const from = args.from_text == null || pdf ? null : startAt(args, mode, body, own, labels, unread);
   const p = links && !pdf ? pageWithLinks(body, links, from?.offset ?? offset, max) : page(body, from?.offset ?? offset, max);
   const out = untrusted(`${header}\n\n${p.slice}`) + [from?.note, p.note, after, s.checked && checkNote(s.tabId)].filter(Boolean).map((x) => `\n${x}`).join('');
@@ -400,18 +437,18 @@ function startAt({ from_text: wanted, selector }, mode, body, own, labels, unrea
   const what = { text: 'text', interactive: 'list of interactive elements', html: 'HTML' }[mode];
   if (!starts.length) {
     const none = own.length === 1 && own[0][1] - own[0][0] === body.length;
-    throw new ToolError('not_found', `${q(wanted, 200)} is not in the ${what} of ${selector ? q(selector, 200) : 'the page'} `
-      + `${none ? body : `(all ${body.length} characters were searched, also ignoring capitals and spaces).`}${unread} `
-      + `Check the words with ${mode === 'text' ? 'a screenshot' : 'mode "text" or a screenshot'}, use wait_for if they appear later, or read without from_text.`);
+    throw new ToolError('not_found', say`${given(wanted, 200)} is not in the ${what} of ${selector ? given(selector, 200) : say`the page`} `
+      .and`${none ? body : say`(all ${body.length} characters were searched, also ignoring capitals and spaces).`}${unread} `
+      .and`Check the words with ${mode === 'text' ? say`a screenshot` : say`mode "text" or a screenshot`}, use wait_for if they appear later, or read without from_text.`);
   }
   const [first, ...more] = starts.slice(0, 6).map((i) => (lines ? i : beforeLogin(body, i)));
-  const found = hasLogin(body, at[0], ends[0]) ? 'that text' : q(wanted, 100); // (a login isn't repeated)
-  const others = starts.length === 1 ? 'the only one' : `the first of ${starts.length}; the ${more.length < starts.length - 1 ? 'next ones start' : more.length === 1 ? 'other one starts' : 'others start'} at offset ${more.join(', ')}`;
-  return { offset: first, note: `Started at the ${lines ? 'line' : 'place'} with ${found}${loose ? ', found by ignoring capitals and spaces' : ''} (${others}). To go on, pass offset without from_text.` };
+  const found = hasLogin(body, at[0], ends[0]) ? say`that text` : given(wanted, 100); // (a login isn't repeated)
+  const others = starts.length === 1 ? say`the only one` : say`the first of ${starts.length}; the ${more.length < starts.length - 1 ? say`next ones start` : more.length === 1 ? say`other one starts` : say`others start`} at offset ${join(more, ', ')}`;
+  return { offset: first, note: say`Started at the ${lines ? say`line` : say`place`} with ${found}${loose ? say`, found by ignoring capitals and spaces` : ''} (${others}). To go on, pass offset without from_text.` };
 }
 
-const cappedText = (r) => (r.capped ? ' (Only the first 20 frames were searched.)' : '');
-const thereArePdfs = ({ pdfs, guess }) => `There ${pdfs === 1 ? (guess ? 'seems to be a PDF' : 'is a PDF') : `${guess ? 'seem to be' : 'are'} ${pdfs} PDFs`} in the page, whose text can't be read`;
+const cappedText = (r) => (r.capped ? say` (Only the first 20 frames were searched.)` : '');
+const thereArePdfs = ({ pdfs, guess }) => say`There ${pdfs === 1 ? (guess ? say`seems to be a PDF` : say`is a PDF`) : say`${guess ? say`seem to be` : say`are`} ${pdfs} PDFs`} in the page, whose text can't be read`;
 
 /**
  * What read_page's text says about the addresses in it. all: the links as the page library gives them
@@ -431,19 +468,19 @@ function linksNote(all, given) {
     ['secret', 'with a login in them, or otherwise not to be shown as they are'],
     ['lost', "whose place in the text can't be told"],
   ].filter(([why]) => left.has(why)).map(([why, what]) => `${left.get(why)} ${what}`);
-  return (given.length ? 'Links: the address follows the words, in < >. A repeated one is given only once.' : `Links: ${all.length ? 'no address to give' : 'there are none here'}.`)
-    + (said.length ? ` Left out: ${said.join(', ')}.` : '')
-    + (left.has('long') || left.has('huge') || left.has('bare') || left.has('lost') ? ' Click those with mode "interactive", or get their addresses with evaluate.' : '');
+  return say`${given.length ? say`Links: the address follows the words, in < >. A repeated one is given only once.` : say`Links: ${all.length ? say`no address to give` : say`there are none here`}.`}`
+    .and`${said.length ? say` Left out: ${join(said, ', ')}.` : ''}`
+    .and`${left.has('long') || left.has('huge') || left.has('bare') || left.has('lost') ? say` Click those with mode "interactive", or get their addresses with evaluate.` : ''}`;
 }
 
 /** What read_page's text says about frames. */
 function frameNote(r) {
   const parts = [];
-  if (r.frames) parts.push(`The text of ${r.frames} frame${r.frames === 1 ? '' : 's'} (iframes) follows the page's own, each after a "── frame … ──" line.`);
-  if (r.blind) parts.push(`${r.blind === 1 ? 'One frame' : `${r.blind} frames`} can't be read (another site's, or sandboxed).`);
-  if (r.pdfs) parts.push(`${thereArePdfs(r)}.`);
-  if (r.capped) parts.push('Only the first 20 frames were read.');
-  return parts.join(' ');
+  if (r.frames) parts.push(say`The text of ${r.frames} ${r.frames === 1 ? say`frame` : say`frames`} (iframes) follows the page's own, each after a "── frame … ──" line.`);
+  if (r.blind) parts.push(say`${r.blind === 1 ? say`One frame` : say`${r.blind} frames`} can't be read (another site's, or sandboxed).`);
+  if (r.pdfs) parts.push(say`${thereArePdfs(r)}.`);
+  if (r.capped) parts.push(say`Only the first 20 frames were read.`);
+  return join(parts, ' ');
 }
 
 // ---- find --------------------------------------------------------------------------------------
@@ -458,30 +495,31 @@ export function siteSought(selector) {
 }
 
 export async function find({ s }, args) {
-  if (args.selector == null && args.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.');
+  if (args.selector == null && args.text == null) throw new ToolError('bad_args', say`Pass \`selector\`, \`text\`, or both.`);
   const site = siteSought(args.selector);
   const r = await s.lib('find', [{ selector: args.selector, text: args.text, row: args.row, limit: args.limit ?? 20, site }]);
-  const what = (args.text != null
-    ? `text ${q(args.text, 200)}${args.selector != null ? ` in what matches ${q(args.selector, 200)}` : ''}`
-    : q(args.selector, 200)) + (args.row != null ? ` in the row with ${q(args.row, 200)}` : '');
+  const what = say`${args.text != null
+    ? say`text ${given(args.text, 200)}${args.selector != null ? say` in what matches ${given(args.selector, 200)}` : ''}`
+    : given(args.selector, 200)}${args.row != null ? say` in the row with ${given(args.row, 200)}` : ''}`;
   if (!r.count) {
-    if (await s.lib('isPdf')) return { content: [text(`Found nothing for ${what}. ${PDF_NOTE}`)] };
-    const none = r.cut ? `Among the first ${r.cut} elements that the selector finds, none is visible and has ${what}. There are more: use a narrower selector.`
-      : args.text != null ? `No visible element has ${what}.` : `No elements match ${what}.`;
-    return { content: [text(none + (r.blind || ''))] };
+    if (await s.lib('isPdf')) return { content: [text(say`Found nothing for ${what}. ${PDF_NOTE}`)] };
+    const none = r.cut ? say`Among the first ${r.cut} elements that the selector finds, none is visible and has ${what}. There are more: use a narrower selector.`
+      : args.text != null ? say`No visible element has ${what}.` : say`No elements match ${what}.`;
+    return { content: [text(say`${none}${r.blind}`)] };
   }
   const lines = r.items.map((it) => {
     const [x, y, w, h] = it.rect;
-    return `[${it.ref}] ${it.tag}${it.attrs.length ? ` ${it.attrs.join(' ')}` : ''}${it.text ? ` ${JSON.stringify(it.text)}` : ''} at (${x}, ${y}) ${w}×${h}, ${it.vis}${it.contains ? ' (contains it)' : ''}${it.part ? ` (only a part of ${it.part})` : ''}${it.row ? ` ${it.row}` : ''}${it.frame}`;
+    return say`[${it.ref}] ${it.tag}${it.attrs.length ? say` ${join(it.attrs, ' ')}` : ''}${it.text ? say` ${q(it.text, Infinity)}` : ''} at (${x}, ${y}) ${w}×${h}, ${it.vis}`
+      .and`${it.contains ? say` (contains it)` : ''}${it.part ? say` (only a part of ${it.part})` : ''}${it.row ? say` ${it.row}` : ''}${it.frame}`;
   });
-  const exact = r.exact != null ? `, ${r.exact} with exactly that text or name, listed first` : '';
-  const head = `${r.count} element${r.count === 1 ? '' : 's'} match ${what}${exact}${r.count > r.items.length ? ` (showing the first ${r.items.length})` : ''}.`
-    + (r.cut ? ` Only the first ${r.cut} elements that the selector finds were looked at: use a narrower one if it isn't here.` : '');
-  const aside = r.items.filter((it) => it.aside).map((it) => `[${it.ref}]`);
-  const note = aside.length ? `\nIn ${aside.slice(0, 10).join(', ')}${aside.length > 10 ? ` and ${aside.length - 10} more` : ''}, ${site} is only in the part of the address after ? or #: `
-    + `not a link straight to that site. To find those: a[href^="https://${site}/"] (without other subdomains of it).` : '';
+  const exact = r.exact != null ? say`, ${r.exact} with exactly that text or name, listed first` : '';
+  const head = say`${r.count} ${r.count === 1 ? say`element` : say`elements`} match ${what}${exact}${r.count > r.items.length ? say` (showing the first ${r.items.length})` : ''}.`
+    .and`${r.cut ? say` Only the first ${r.cut} elements that the selector finds were looked at: use a narrower one if it isn't here.` : ''}`;
+  const aside = r.items.filter((it) => it.aside).map((it) => say`[${it.ref}]`);
+  const note = aside.length ? say`\nIn ${join(aside.slice(0, 10), ', ')}${aside.length > 10 ? say` and ${aside.length - 10} more` : ''}, ${own(site)} is only in the part of the address after ? or #: `
+    .and`not a link straight to that site. To find those: a[href^="https://${own(site)}/"] (without other subdomains of it).` : '';
   return {
-    content: [text(`${head}\n${untrusted(lines.join('\n'))}\nPositions are viewport CSS pixels (x, y, width×height), also for elements in frames. Pass a [number] as \`ref\` to other tools.${note}`)],
+    content: [text(say`${head}\n${untrusted(join(lines, '\n'))}\nPositions are viewport CSS pixels (x, y, width×height), also for elements in frames. Pass a [number] as \`ref\` to other tools.${note}`)],
   };
 }
 
@@ -551,25 +589,25 @@ export async function shotPoint(s, tabId, id, x, y) {
   if (!shot) {
     const other = shotTabs.get(id);
     throw new ToolError('bad_args', other != null && other !== tabId
-      ? `Screenshot ${id} is of tab ${other}, not tab ${tabId}. Pass tab: ${other}, or take a screenshot of this tab.`
-      : `Screenshot ${id} is not known for tab ${tabId}: cctether keeps the last ${SHOTS_KEPT} per tab, until it lets go of the tab (5 min without tool calls, or a pause). Take a new screenshot.`);
+      ? say`Screenshot ${id} is of tab ${other}, not tab ${tabId}. Pass tab: ${other}, or take a screenshot of this tab.`
+      : say`Screenshot ${id} is not known for tab ${tabId}: cctether keeps the last ${SHOTS_KEPT} per tab, until it lets go of the tab (5 min without tool calls, or a pause). Take a new screenshot.`);
   }
   if (shot.kind === 'stitched') {
-    throw new ToolError('bad_args', `Screenshot ${id} was stitched together while scrolling an element, so its points can't be clicked. Use ref or text, or take a viewport screenshot.`);
+    throw new ToolError('bad_args', say`Screenshot ${id} was stitched together while scrolling an element, so its points can't be clicked. Use ref or text, or take a viewport screenshot.`);
   }
   if (x < 0 || y < 0 || x > shot.w || y > shot.h) {
-    throw new ToolError('bad_args', `(${x}, ${y}) is outside screenshot ${id}, which is ${shot.w}×${shot.h} px.`);
+    throw new ToolError('bad_args', say`(${x}, ${y}) is outside screenshot ${id}, which is ${shot.w}×${shot.h} px.`);
   }
   const m = await s.lib('metrics');
   const changed = [];
-  if (m.doc !== shot.doc) changed.push('the page navigated or reloaded');
-  if (Math.abs(m.vw - shot.vw) > 1 || Math.abs(m.vh - shot.vh) > 1) changed.push(`the viewport changed from ${shot.vw}×${shot.vh} to ${m.vw}×${m.vh} CSS px`);
+  if (m.doc !== shot.doc) changed.push(say`the page navigated or reloaded`);
+  if (Math.abs(m.vw - shot.vw) > 1 || Math.abs(m.vh - shot.vh) > 1) changed.push(say`the viewport changed from ${shot.vw}×${shot.vh} to ${m.vw}×${m.vh} CSS px`);
   // A full-page screenshot is in page coordinates; the others show the viewport as it was.
   if (shot.kind !== 'page' && (Math.abs(m.scrollX - shot.scrollX) > 1 || Math.abs(m.scrollY - shot.scrollY) > 1)) {
-    changed.push(`the page scrolled (from x=${Math.round(shot.scrollX)}, y=${Math.round(shot.scrollY)} to x=${Math.round(m.scrollX)}, y=${Math.round(m.scrollY)})`);
+    changed.push(say`the page scrolled (from x=${Math.round(shot.scrollX)}, y=${Math.round(shot.scrollY)} to x=${Math.round(m.scrollX)}, y=${Math.round(m.scrollY)})`);
   }
   if (changed.length) {
-    throw new ToolError('stale_screenshot', `Not done: since screenshot ${id}, ${changed.join(' and ')}, so that point may show something else now. Take a new screenshot and use its number.`);
+    throw new ToolError('stale_screenshot', say`Not done: since screenshot ${id}, ${join(changed, ' and ')}, so that point may show something else now. Take a new screenshot and use its number.`);
   }
   // Page coordinates of the point, then viewport coordinates now.
   const px = shot.x0 + x * shot.rx;
@@ -578,19 +616,19 @@ export async function shotPoint(s, tabId, id, x, y) {
   let sy = m.scrollY;
   const scrollTo = async (part) => {
     const r = await s.lib('scrollPageTo', [{ x: px, y: py, part }]);
-    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', `Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
+    if (r.doc !== shot.doc) throw new ToolError('stale_screenshot', say`Not done: the page navigated while scrolling to that point of screenshot ${id}. Take a new screenshot.`);
     sx = r.scrollX;
     sy = r.scrollY;
-    note = ` (scrolled the page to y=${Math.round(sy)} first)`;
+    note = say` (scrolled the page to y=${Math.round(sy)} first)`;
   };
   const inside = () => px - sx >= 0 && py - sy >= 0 && px - sx < m.vw && py - sy < m.vh;
   let note = '';
   if (!inside() && shot.kind !== 'page') {
-    throw new ToolError('bad_args', `That point of screenshot ${id} is outside the viewport now. Scroll it into view and take a new screenshot, or use a full-page screenshot.`);
+    throw new ToolError('bad_args', say`That point of screenshot ${id} is outside the viewport now. Scroll it into view and take a new screenshot, or use a full-page screenshot.`);
   }
   if (!inside()) {
     await scrollTo();
-    if (!inside()) throw new ToolError('bad_args', `Could not scroll page point (${Math.round(px)}, ${Math.round(py)}) of screenshot ${id} into the viewport.`);
+    if (!inside()) throw new ToolError('bad_args', say`Could not scroll page point (${Math.round(px)}, ${Math.round(py)}) of screenshot ${id} into the viewport.`);
   }
   // A picture of the whole page shows fixed and sticky elements where they were in the window at
   // that moment. With the page scrolled since, something else is there now, or they cover something else.
@@ -602,16 +640,16 @@ export async function shotPoint(s, tabId, id, x, y) {
       await scrollTo(part);
       b = await look();
     }
-    const again = 'Take a new screenshot and use its number.';
-    if (b.was || b.maybe) throw new ToolError('stale_screenshot', `Not done: that point of screenshot ${id} ${b.was ? `is on ${b.was}` : `may be on ${b.maybe}`}. ${again}`);
-    if (b.over) throw new ToolError('stale_screenshot', `Not done: ${b.over}, which does not scroll with the page, now covers what screenshot ${id} shows at that point. ${again}`);
+    const again = say`Take a new screenshot and use its number.`;
+    if (b.was || b.maybe) throw new ToolError('stale_screenshot', say`Not done: that point of screenshot ${id} ${b.was ? say`is on ${b.was}` : say`may be on ${b.maybe}`}. ${again}`);
+    if (b.over) throw new ToolError('stale_screenshot', say`Not done: ${b.over}, which does not scroll with the page, now covers what screenshot ${id} shows at that point. ${again}`);
   }
   // What is at the point itself: the frames there and the areas that scroll there must be as
   // the screenshot showed them (SPEC §5.2).
   const c = await s.lib('shotCheck', [{ key: shot.key, frames: shot.frames, x: px - sx, y: py - sy }]);
-  if (c.refuse) throw new ToolError('bad_args', `Not done: ${c.refuse}. cctether can't check what is there, so points of screenshots can't be used there; a new screenshot won't change that. ${c.instead}.`);
+  if (c.refuse) throw new ToolError('bad_args', say`Not done: ${c.refuse}. cctether can't check what is there, so points of screenshots can't be used there; a new screenshot won't change that. ${c.instead}.`);
   if (c.changed.length) {
-    throw new ToolError('stale_screenshot', `Not done: since screenshot ${id}, ${c.changed.join(' and ')}, so that point may show something else now. Take a new screenshot and use its number.`);
+    throw new ToolError('stale_screenshot', say`Not done: since screenshot ${id}, ${join(c.changed, ' and ')}, so that point may show something else now. Take a new screenshot and use its number.`);
   }
   return { x: px - sx, y: py - sy, note };
 }
@@ -670,7 +708,7 @@ async function pictureOver(s, end) {
     return;
   }
   if (Date.now() - s.pictureAt > PICTURE_STUCK_MS && !s.dialog) s.picture = null;
-  throw new ToolError('timeout', 'Not done: Chrome was still busy with an earlier picture of the tab. Try again.');
+  throw new ToolError('timeout', say`Not done: Chrome was still busy with an earlier picture of the tab. Try again.`);
 }
 
 /**
@@ -691,7 +729,7 @@ function takePicture(ctx, params, timeoutMs) {
   const beyond = params.captureBeyondViewport;
   const hold = beyond ? room : null;
   const navigated = () => {
-    throw new ToolError('navigated', 'The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.');
+    throw new ToolError('navigated', say`The page navigated or reloaded while its picture was being taken, so there is none. Take the screenshot again.`);
   };
   let off;
   const lost = new Promise((resolve) => { off = pageGone(s, resolve); });
@@ -805,7 +843,7 @@ async function capture(ctx, params, hidden) {
       await frame;
     }
     const left = deadline - Date.now();
-    if (left <= 0) throw new ToolError('timeout', 'Not done: the time for this call ran out before the screenshot was finished. Try again.');
+    if (left <= 0) throw new ToolError('timeout', say`Not done: the time for this call ran out before the screenshot was finished. Try again.`);
     const picture = s.guardDialog(takePicture(ctx, params, Math.min(PICTURE_MS, left)));
     const slow = await Promise.race([picture.then(() => false, () => false), new Promise((r) => { timer = setTimeout(r, FRONT_MS, true); })]);
     // Still nothing: bring the tab to the front, and go on waiting. (Not ask again: see takePicture.)
@@ -819,13 +857,13 @@ async function capture(ctx, params, hidden) {
     await Promise.race([s.pictureRest, sleep(upTo(deadline, 60_000))]);
     // Then it isn't a picture of what was asked for: Chrome fills it with copies of what is in the window.
     if (ctx.disturbed) {
-      const e = new ToolError('busy', 'The tab was resized, or brought to the front, each time its picture was being taken, so there is no good one. Take the screenshot again.');
+      const e = new ToolError('busy', say`The tab was resized, or brought to the front, each time its picture was being taken, so there is no good one. Take the screenshot again.`);
       e.disturbed = ctx.disturbed;
       throw e;
     }
     return r;
   } catch (e) {
-    if (inFront && e.noAnswer) e.message += ' The tab was brought to the front for it.';
+    if (inFront && e.noAnswer) sayMore(e, say` The tab was brought to the front for it.`);
     throw e;
   } finally {
     clearTimeout(timer);
@@ -905,7 +943,23 @@ async function barIsIn(s, tabId) {
 /** How often to take a picture again that something has disturbed (capture). */
 const RETAKES = 2;
 
+/** Careful mode's screenshot. It has no number: a point on it can't be used, and nothing counts as seen. */
+async function sketchShot({ tab, s, showFor }) {
+  const r = await s.lib('sketch');
+  const scale = fitScale(r.w, r.h);
+  const data = await blobToB64(await drawSketch(r, showFor(tab.id, r.url), scale));
+  return {
+    content: [
+      text(say`Sketch of what the window shows now (${r.w}×${r.h} CSS px${scale < 1 ? say`, drawn at ${Math.round(scale * 100)} %` : ''}${r.y > 0 ? say`, scrolled to y=${r.y}` : ''}). `
+        .and`Grey bars: text that is left out. Crossed boxes: pictures, drawings and frames that aren't looked into. Rounded boxes: buttons and fields; what a field holds is not drawn (see read_page with mode "interactive"). `
+        .and`Colors and icons are missing, too. Points on it can't be used: click by \`ref\`, \`selector\` or \`text\`.${r.more ? say` There was too much for one sketch, so some is missing.` : ''}`),
+      { type: 'image', data, mimeType: 'image/png', sketch: true },
+    ],
+  };
+}
+
 export async function screenshot(ctx, args) {
+  if (isCareful(ctx.tab.id)) return sketchShot(ctx);
   const { tab, s, deadline = Infinity } = ctx;
   if (s.unsettled) await whilePainting(s, tab.id, () => fitTab(s, tab.id, deadline));
   // While a picture is put together from several, what is to be clicked would move away under the mouse.
@@ -966,7 +1020,7 @@ async function pageShot(ctx, args) {
     mode = 'viewport';
   }
   if (!(clip.width >= 1 && clip.height >= 1)) {
-    throw new ToolError('no_element', 'There is nothing to capture (zero-size area).');
+    throw new ToolError('no_element', say`There is nothing to capture (zero-size area).`);
   }
   const fit = fitScale(clip.width, clip.height, element ? ELEMENT_MAX_SCALE : 1);
   const params = {
@@ -1014,7 +1068,7 @@ async function pageShot(ctx, args) {
     const over = !withinLimits(size.width, size.height);
     const heavy = r.data.length > MAX_IMAGE_B64;
     if (!over && !heavy) break;
-    if (i === 4) throw new ToolError('internal', `Could not get an image within Claude's image size limits and under 4 MB (the scale changed between captures?). Try again${format === 'png' ? ', or with format "jpeg"' : ''}.`);
+    if (i === 4) throw new ToolError('internal', say`Could not get an image within Claude's image size limits and under 4 MB (the scale changed between captures?). Try again${format === 'png' ? say`, or with format "jpeg"` : ''}.`);
     let k = over ? fitScale(size.width, size.height) * 0.998 : 1;
     if (heavy) {
       k = Math.min(k, shrinkFor(r.data.length));
@@ -1035,7 +1089,7 @@ async function pageShot(ctx, args) {
   const up = s.cameUp?.shown.has(ctx.sessionId) ? null : s.cameUp;
   const asked = up && { doc: up.doc, ref: up.ref, desc: up.desc, x: up.x, y: up.y };
   const at = await s.lib('pictureTaken', [{ key: m.key, clip, asked }]).catch(() => null);
-  if (at) up.shown.set(ctx.sessionId, { id, at });
+  const onGiven = at ? () => up.shown.set(ctx.sessionId, { id, at }) : null;
   let desc = `${size.width}×${size.height} ${format.toUpperCase()}, ${mode}, ${scaleNote(clip.width / size.width, smaller && format)}`;
   desc += ` This is screenshot ${id}: to click, hover or scroll at a point you see in it, pass the point's image x, y with screenshot: ${id}`
     + `${mode === 'full page' ? ' (the page is scrolled to it first if needed)' : ''}; cctether converts them.`;
@@ -1061,6 +1115,7 @@ async function pageShot(ctx, args) {
       { type: 'image', data: r.data, mimeType: `image/${format}` },
       text(desc),
     ],
+    onGiven,
   };
 }
 
@@ -1109,7 +1164,7 @@ async function scrollerShot(ctx, args) {
     let steps = 0;
     const look = async (top) => {
       const r = await s.lib('scrollerStep', [{ ref: info.ref, top, doc: info.doc, n: info.n, first: steps === 0 }]);
-      if (r.doc !== info.doc) throw new ToolError('navigated', 'The page navigated while cctether was scrolling through the element to capture it.');
+      if (r.doc !== info.doc) throw new ToolError('navigated', say`The page navigated while cctether was scrolling through the element to capture it.`);
       return r;
     };
     const step = async (top) => {
@@ -1231,7 +1286,7 @@ async function scrollerShot(ctx, args) {
     let data = await encode(canvas);
     let smaller = false;
     for (let i = 0; data.length > MAX_IMAGE_B64; i++) {
-      if (i === 3) throw new ToolError('internal', `Could not make the stitched image smaller than 4 MB. Try again${format === 'png' ? ' with format "jpeg"' : ''}, or capture a smaller element.`);
+      if (i === 3) throw new ToolError('internal', say`Could not make the stitched image smaller than 4 MB. Try again${format === 'png' ? say` with format "jpeg"` : ''}, or capture a smaller element.`);
       smaller = true;
       const k = shrinkFor(data.length);
       fw = Math.max(1, Math.round(fw * k));
@@ -1341,8 +1396,8 @@ export async function pageZoom(tabId) {
 export async function resizeViewport(ctx, args) {
   const reset = args.reset === true;
   const sized = args.width != null || args.height != null;
-  if (reset && sized) throw new ToolError('bad_args', 'Pass either reset: true, or width/height, not both.');
-  if (!reset && !sized) throw new ToolError('bad_args', 'Pass width and/or height, or reset: true.');
+  if (reset && sized) throw new ToolError('bad_args', say`Pass either reset: true, or width/height, not both.`);
+  if (!reset && !sized) throw new ToolError('bad_args', say`Pass width and/or height, or reset: true.`);
   return queued(ctx, () => (reset ? resetViewport(ctx) : setViewport(ctx, args)));
 }
 
@@ -1361,7 +1416,7 @@ async function setViewport({ tab, s, deadline = Infinity }, args) {
     if (args[dim] != null) return args[dim];
     const v = s.viewport ? s.viewport[dim] : measured;
     if (!(v >= VIEWPORT_MIN && v <= VIEWPORT_MAX)) {
-      throw new ToolError('bad_args', `The current ${dim} is ${v} CSS px, outside ${VIEWPORT_MIN}–${VIEWPORT_MAX}: pass both width and height.`);
+      throw new ToolError('bad_args', say`The current ${dim} is ${v} CSS px, outside ${VIEWPORT_MIN}–${VIEWPORT_MAX}: pass both width and height.`);
     }
     return v;
   };
@@ -1396,13 +1451,13 @@ async function setViewport({ tab, s, deadline = Infinity }, args) {
   if (s.closed) throw detachedError(tab.id, s.endReason);
   let msg;
   if (!now) {
-    msg = `Viewport override set to ${width}×${height} CSS px for tab ${tab.id}, but the page did not report its size in time (it may be loading or busy). Check with screenshot.`;
+    msg = say`Viewport override set to ${width}×${height} CSS px for tab ${tab.id}, but the page did not report its size in time (it may be loading or busy). Check with screenshot.`;
   } else if (!near(now)) {
-    msg = `Requested ${width}×${height}; the page reports ${now.vw}×${now.vh} CSS px. The override remains active (reset: true clears it).`;
+    msg = say`Requested ${width}×${height}; the page reports ${now.vw}×${now.vh} CSS px. The override remains active (reset: true clears it).`;
   } else {
-    msg = `Tab ${tab.id} viewport is now ${now.vw}×${now.vh} CSS px (was ${before.vw}×${before.vh}). Only this tab's page is resized; the browser window is unchanged. `
-      + 'Element positions changed: take a new screenshot before using coordinates. '
-      + 'The override lasts until reset: true, or until cctether detaches from the tab (5 min without tool calls, or a pause).';
+    msg = say`Tab ${tab.id} viewport is now ${now.vw}×${now.vh} CSS px (was ${before.vw}×${before.vh}). Only this tab's page is resized; the browser window is unchanged. `
+      .and`Element positions changed: take a new screenshot before using coordinates. `
+      .and`The override lasts until reset: true, or until cctether detaches from the tab (5 min without tool calls, or a pause).`;
   }
   return { content: [text(msg)] };
 }
@@ -1444,18 +1499,18 @@ async function resetViewport({ tab, s, deadline = Infinity }) {
   let msg;
   if (!had) {
     if (now && back(now)) {
-      msg = `Tab ${tab.id} has no viewport override from cctether; its viewport is ${now.vw}×${now.vh} CSS px.`;
+      msg = say`Tab ${tab.id} has no viewport override from cctether; its viewport is ${now.vw}×${now.vh} CSS px.`;
     } else if (now) {
-      msg = `Tab ${tab.id} has no viewport override from cctether, but the page reports ${now.vw}×${now.vh} CSS px where the browser says ${Math.round(real.vw)}×${Math.round(real.vh)} (it may be loading or busy). Check with screenshot.`;
+      msg = say`Tab ${tab.id} has no viewport override from cctether, but the page reports ${now.vw}×${now.vh} CSS px where the browser says ${Math.round(real.vw)}×${Math.round(real.vh)} (it may be loading or busy). Check with screenshot.`;
     } else {
-      msg = `Tab ${tab.id} has no viewport override from cctether; the page did not report its size in time (it may be loading or busy).`;
+      msg = say`Tab ${tab.id} has no viewport override from cctether; the page did not report its size in time (it may be loading or busy).`;
     }
   } else if (now && back(now)) {
-    msg = `Tab ${tab.id} is back at its real viewport, ${now.vw}×${now.vh} CSS px (the override was ${had.width}×${had.height}).`;
+    msg = say`Tab ${tab.id} is back at its real viewport, ${now.vw}×${now.vh} CSS px (the override was ${had.width}×${had.height}).`;
   } else if (now) {
-    msg = `Cleared the ${had.width}×${had.height} viewport override on tab ${tab.id}, but the page still reports ${now.vw}×${now.vh} CSS px (it may be loading or busy). Check with screenshot.`;
+    msg = say`Cleared the ${had.width}×${had.height} viewport override on tab ${tab.id}, but the page still reports ${now.vw}×${now.vh} CSS px (it may be loading or busy). Check with screenshot.`;
   } else {
-    msg = `Cleared the ${had.width}×${had.height} viewport override on tab ${tab.id}, but the page did not report its size in time (it may be loading or busy). Check with screenshot.`;
+    msg = say`Cleared the ${had.width}×${had.height} viewport override on tab ${tab.id}, but the page did not report its size in time (it may be loading or busy). Check with screenshot.`;
   }
   return { content: [text(msg)] };
 }
@@ -1574,14 +1629,14 @@ async function applyColorScheme({ tab, s, deadline = Infinity }, scheme) {
   if (s.closed) throw detachedError(tab.id, s.endReason); // ended during the wait: no "remains active" report
   let msg;
   if (!now) {
-    msg = `Color scheme override set to ${scheme} for tab ${tab.id}, but the page did not answer in time (it may be loading or busy). Check with screenshot.`;
+    msg = say`Color scheme override set to ${scheme} for tab ${tab.id}, but the page did not answer in time (it may be loading or busy). Check with screenshot.`;
   } else if (schemeOf(now) !== scheme) {
-    msg = `Requested ${scheme}, but the page still reports a ${schemeOf(now)} color scheme. The override remains active (scheme: "system" clears it).`;
+    msg = say`Requested ${scheme}, but the page still reports a ${schemeOf(now)} color scheme. The override remains active (scheme: "system" clears it).`;
   } else {
-    msg = `Tab ${tab.id} now sees a ${scheme} color scheme (the page reported ${schemeOf(before)} before). Only this tab is affected; the browser's own setting is unchanged. `
-      + 'Only the prefers-color-scheme media feature changes: a site\'s own theme switch or saved theme is not touched. '
-      + 'Take a new screenshot to see the result. '
-      + 'The override lasts until scheme: "system", or until cctether detaches from the tab (5 min without tool calls, or a pause).';
+    msg = say`Tab ${tab.id} now sees a ${scheme} color scheme (the page reported ${schemeOf(before)} before). Only this tab is affected; the browser's own setting is unchanged. `
+      .and`Only the prefers-color-scheme media feature changes: a site's own theme switch or saved theme is not touched. `
+      .and`Take a new screenshot to see the result. `
+      .and`The override lasts until scheme: "system", or until cctether detaches from the tab (5 min without tool calls, or a pause).`;
   }
   return { content: [text(msg)] };
 }
@@ -1598,12 +1653,12 @@ async function removeColorScheme({ tab, s, deadline = Infinity }) {
   const now = await pollMetrics(s, () => true, upTo(deadline, READ_MS));
   if (s.closed) throw detachedError(tab.id, s.endReason);
   const what = had
-    ? `Removed the ${had} color scheme override from tab ${tab.id}`
-    : `Tab ${tab.id} has no color scheme override from cctether`;
+    ? say`Removed the ${own(had)} color scheme override from tab ${tab.id}`
+    : say`Tab ${tab.id} has no color scheme override from cctether`;
   const page = now
-    ? (had ? `; the page now reports ${schemeOf(now)}.` : `; the page reports ${schemeOf(now)}.`)
-    : '; the page did not answer in time.';
-  return { content: [text(what + page)] };
+    ? (had ? say`; the page now reports ${schemeOf(now)}.` : say`; the page reports ${schemeOf(now)}.`)
+    : say`; the page did not answer in time.`;
+  return { content: [text(say`${what}${page}`)] };
 }
 
 // ---- evaluate ----------------------------------------------------------------------------------
@@ -1613,9 +1668,9 @@ const EVAL_MAX = 20000;
 const EVAL_WALK_MAX = 200000;
 
 /** The page went away around a running expression (Chrome: "Inspected target navigated or closed", ...). */
-const navigatedError = () => new ToolError('navigated', 'The page navigated or reloaded while the expression was running (or just as it was about to start), so there is no result. '
-  + 'If the expression itself navigated (clicked a link, submitted a form, changed location), that part probably worked. '
-  + 'Check the page with read_page or wait_for before running it again, in case it already had an effect.');
+const navigatedError = () => new ToolError('navigated', say`The page navigated or reloaded while the expression was running (or just as it was about to start), so there is no result. `
+  .and`If the expression itself navigated (clicked a link, submitted a form, changed location), that part probably worked. `
+  .and`Check the page with read_page or wait_for before running it again, in case it already had an effect.`);
 
 // Each call gets its own object group: releasing a shared one at the end of one call would free
 // the result of another call running at the same time.
@@ -1633,7 +1688,7 @@ const CONTEXT_MS = 1000;
 async function scriptContext({ tab, s, startedAt }, world) {
   const gen = s.docGen;
   if (tab.discarded && s.attachedAt >= startedAt) {
-    throw new ToolError('navigated', 'Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now. Wait for something on the page (wait_for), then run the script again.');
+    throw new ToolError('navigated', say`Nothing was run: Chrome had put the tab to sleep to save memory, and it is loading its page again now. Wait for something on the page (wait_for), then run the script again.`);
   }
   if (s.docSince >= startedAt) throw await documentGone(s);
   // Nobody was watching the tab until cctether attached to it, or while its frame is not known.
@@ -1652,9 +1707,9 @@ async function scriptContext({ tab, s, startedAt }, world) {
   if (!main && now && noPage(now)) throw Object.assign(crashedError(tab.id), { notRun: true }); // before cctether came to the tab
   if (!main && now && underWay(now)) {
     const { url } = await tabSummary(tab.id, now);
-    throw new ToolError('timeout', `Nothing was run: the tab is waiting for another page (${q(url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered. Use wait_for to wait for the new page first.`);
+    throw new ToolError('timeout', say`Nothing was run: the tab is waiting for another page ("${at(url, 300)}"), and Chrome can hold back everything for the page that is there until that one has answered. Use wait_for to wait for the new page first.`);
   }
-  if (!main) throw new ToolError('timeout', 'Nothing was run: the page has no place to run scripts in yet. It may be busy, or still starting: try again in a moment.');
+  if (!main) throw new ToolError('timeout', say`Nothing was run: the page has no place to run scripts in yet. It may be busy, or still starting: try again in a moment.`);
   if (world !== 'isolated') return main.uniqueId;
   let id;
   try {
@@ -1671,9 +1726,9 @@ async function scriptContext({ tab, s, startedAt }, world) {
 
 async function documentGone(s) {
   const t = await tabSummary(s.tabId);
-  if (s.taken || !t.shared) return Object.assign(takenAway(s), { account: 'Nothing was run.' });
-  return new ToolError('navigated', 'Nothing was run: the tab went to another page (or reloaded) before the script could start, and it was meant for the page before. '
-    + `The tab is now at ${t.url} ${q(t.title, 100)}. Look at the page first (read_page), then run the script again if it is meant for this one.`);
+  if (s.taken || !t.shared) return Object.assign(takenAway(s), { account: say`Nothing was run.` });
+  return new ToolError('navigated', say`Nothing was run: the tab went to another page (or reloaded) before the script could start, and it was meant for the page before. `
+    .and`The tab is now at ${at(t.url)} ${q(t.title, 100)}. Look at the page first (read_page), then run the script again if it is meant for this one.`);
 }
 
 /**
@@ -1684,8 +1739,18 @@ async function documentGone(s) {
  */
 const nameTaken = (d) => !!d.scriptId && d.exception?.className === 'SyntaxError' && d.lineNumber === 0 && d.columnNumber === 0
   && /^SyntaxError: Identifier '[^'\n]+' has already been declared(\n|$)/.test(d.exception.description ?? '');
-const NAME_TAKEN = 'That name was there before: from an earlier evaluate call, or the page has it. Put the whole script in a block, { … }: const, let and class in it are then its own, '
-  + 'and the value of its last expression still comes back (await works too). var and function get out of a block: use (async () => { …; return value; })() for those.';
+const NAME_TAKEN = say`That name was there before: from an earlier evaluate call, or the page has it. Put the whole script in a block, { … }: const, let and class in it are then its own, `
+  .and`and the value of its last expression still comes back (await works too). var and function get out of a block: use (async () => { …; return value; })() for those.`;
+
+/** What a script came to, in careful mode: only a text, true, false or nothing is handed over. */
+function carefulResult(o, show) {
+  if (o.type === 'undefined') return say`Result: undefined`;
+  if (o.type === 'boolean') return say`Result: ${o.value}`;
+  if (o.type !== 'string') return say`The script ran, but its result (${own(o.subtype ?? o.type)}) is not handed over: in careful mode it has to be a text, true, false or nothing. If running it again does no harm, let it return one of those.`;
+  const all = carefully(o.value, { show });
+  const to = notInMarker(all, Math.min(all.length, EVAL_MAX));
+  return say`Result (string):\n${untrusted(own(JSON.stringify(all.slice(0, to))))}${to < all.length ? say`\nTruncated: showing ${to} of ${all.length} characters. Return less to see the rest.` : ''}`;
+}
 
 export async function evaluate(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
@@ -1702,7 +1767,7 @@ export async function evaluate(ctx, args) {
     replMode: true,
     awaitPromise: true,
     returnByValue: false,
-    generatePreview: true, // of what it throws
+    generatePreview: !isCareful(tab.id), // of what it throws
     userGesture: true,
     timeout: timeoutMs,
     objectGroup: group,
@@ -1712,8 +1777,8 @@ export async function evaluate(ctx, args) {
     const t = await tabSummary(tab.id, now);
     if (s.taken || !t.shared) return takenAway(s);
     // Chrome may hold everything for the page back then (see scriptContext).
-    if (underWay(now)) return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page (${q(t.url, 300)}), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
-    return new ToolError('timeout', `The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
+    if (underWay(now)) return new ToolError('timeout', say`The expression did not finish within ${timeoutMs} ms. The tab is waiting for another page ("${at(t.url, 300)}"), so it may not have begun; it will not run in that one. Use wait_for to wait for the new page first.`);
+    return new ToolError('timeout', say`The expression did not finish within ${timeoutMs} ms (a long loop, or a promise that never settles?). Pass a larger timeout_ms if it needs more time.`);
   };
   let r;
   const t0 = Date.now();
@@ -1730,7 +1795,7 @@ export async function evaluate(ctx, args) {
     throw e;
   }
   const dialogResult = (d) => ({
-    content: [text(`The expression opened a JavaScript ${d.type} dialog (${q(d.message, 200)}), so its result is not available. The page is frozen until the dialog is closed: call handle_dialog.`)],
+    content: [text(say`The expression opened a JavaScript ${own(d.type)} dialog (${q(d.message, 200)}), so its result is not available. The page is frozen until the dialog is closed: call handle_dialog.`)],
   });
   if (r.dialog) return dialogResult(r.dialog);
   let res = r.value;
@@ -1743,7 +1808,7 @@ export async function evaluate(ctx, args) {
       if (left <= 0) throw await timeoutError();
       let ar;
       try {
-        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: true }, { timeoutMs: left }));
+        ar = await s.raceDialog(s.send('Runtime.awaitPromise', { promiseObjectId: res.result.objectId, returnByValue: false, generatePreview: !isCareful(tab.id) }, { timeoutMs: left }));
       } catch (e) {
         if (e instanceof ToolError && e.code === 'timeout') throw await timeoutError();
         if (isContextGone(e)) throw navigatedError();
@@ -1754,12 +1819,13 @@ export async function evaluate(ctx, args) {
       awaited = true;
     }
     if (res.exceptionDetails) {
-      const msg = exceptionToText(res.exceptionDetails);
+      const msg = exceptionToText(res.exceptionDetails, { whole: isCareful(tab.id) });
       if (/terminat/i.test(msg) && !/Uncaught \w*Error: /.test(msg.replace(/terminat/gi, ''))) throw await timeoutError();
-      if (!awaited && nameTaken(res.exceptionDetails)) throw new ToolError('js_error', `Nothing was run.\n${untrusted(msg)}\n${NAME_TAKEN}`);
-      throw new ToolError('js_error', `The expression threw an error.\n${untrusted(msg)}`);
+      if (!awaited && nameTaken(res.exceptionDetails)) throw new ToolError('js_error', say`Nothing was run.\n${untrusted(msg)}\n${NAME_TAKEN}`);
+      throw new ToolError('js_error', say`The expression threw an error.\n${untrusted(msg)}`);
     }
     const o = res.result;
+    if (isCareful(tab.id)) return { content: [text(carefulResult(o, ctx.showFor(tab.id)))] };
     let type = o.subtype && o.subtype !== 'null' ? o.subtype : o.type;
     if (o.subtype === 'null') type = 'null';
     let json;
@@ -1780,11 +1846,11 @@ export async function evaluate(ctx, args) {
     }
     let note = '';
     if (json.length > EVAL_MAX) {
-      note = `\nTruncated: showing ${EVAL_MAX} of ${cut ? 'more than ' : ''}${json.length} characters. Return a smaller value (e.g. pick fields or slice) to see the rest.`;
+      note = say`\nTruncated: showing ${EVAL_MAX} of ${cut ? say`more than ` : ''}${json.length} characters. Return a smaller value (e.g. pick fields or slice) to see the rest.`;
       json = `${json.slice(0, EVAL_MAX)}…`;
     }
     const where = world === 'isolated' ? 'isolated world' : 'page';
-    return { content: [text(`Result (${type}, ran in the ${where}${awaited ? ', after awaiting the returned Promise' : ''}):\n${untrusted(json)}${note}`)] };
+    return { content: [text(say`Result (${type}, ran in the ${where}${awaited ? say`, after awaiting the returned Promise` : ''}):\n${untrusted(json)}${note}`)] };
   } finally {
     s.send('Runtime.releaseObjectGroup', { objectGroup: group }, { timeoutMs: 2000 }).catch(() => {});
   }
@@ -1795,8 +1861,8 @@ export async function evaluate(ctx, args) {
 /** "the text "Ready"" / "an element matching ".status" with text "Ready"". */
 function waitWhat(c) {
   return c.selector
-    ? `an element matching ${q(c.selector, 200)}${c.text != null ? ` with text ${q(c.text, 200)}` : ''}`
-    : `the text ${q(c.text, 200)}`;
+    ? say`an element matching ${given(c.selector, 200)}${c.text != null ? say` with text ${given(c.text, 200)}` : ''}`
+    : say`the text ${given(c.text, 200)}`;
 }
 
 /**
@@ -1806,7 +1872,7 @@ function waitWhat(c) {
  */
 async function look(s, c, deadline) {
   const end = Date.now() + Math.max(500, Math.min(3000, deadline - Date.now()));
-  const late = () => new ToolError('timeout', 'too late');
+  const late = () => new ToolError('timeout', say`too late`);
   try {
     return await withTimeout(s.lib('waitCheck', [{ text: c.text, selector: c.selector, locate: !c.gone && !c.selector }], {
       timeoutMs: end - Date.now(), check: () => { if (Date.now() >= end) throw late(); },
@@ -1935,52 +2001,52 @@ async function poll(s, c, deadline, now) {
   }
 }
 
+const pdfWords = ({ pdfs, guess }) => say`${guess ? say`What seems to be ` : ''}${pdfs > 1 ? say`${pdfs} PDFs` : guess ? say`a PDF` : say`A PDF`}`;
 /** ' (N frames … can't be searched)', when the page has frames cctether can't look into. */
-const blindText = (w) => (w.blind ? ` (${w.blind === 1 ? 'One frame' : `${w.blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : '')
-  + (w.pdfs ? ` (${w.guess ? 'What seems to be ' : ''}${w.pdfs > 1 ? `${w.pdfs} PDFs` : w.guess ? 'a PDF' : 'A PDF'} on the page can't be searched: take a screenshot to see ${w.pdfs === 1 ? 'it' : 'them'}.)` : '');
+const blindText = (w) => say`${w.blind ? say` (${w.blind === 1 ? say`One frame` : say`${w.blind} frames`} on the page can't be searched: another site's, or sandboxed.)` : ''}${w.pdfs ? say` (${pdfWords(w)} on the page can't be searched: take a screenshot to see ${w.pdfs === 1 ? say`it` : say`them`}.)` : ''}`;
 
 /** The sentence for a met condition. */
 function metText(c, w) {
   const what = waitWhat(c);
-  const What = what[0].toUpperCase() + what.slice(1);
-  const secs = (w.ms / 1000).toFixed(1);
-  if (c.gone) return (w.first ? `${What} was not there at the first check.` : `${What} is gone (after ${secs} s).`) + blindText(w);
-  const at = w.desc ? `\n${untrusted(w.desc)}` : '';
+  const What = capital(what);
+  const secs = own((w.ms / 1000).toFixed(1));
+  if (c.gone) return say`${w.first ? say`${What} was not there at the first check.` : say`${What} is gone (after ${secs} s).`}${blindText(w)}`;
+  const where = w.desc ? say`\n${untrusted(w.desc)}` : '';
   return w.first
-    ? `${What} was already there when the wait started (found at the first check, so it may not be the new content you are waiting for).${at}`
-    : `Found ${what} after ${secs} s.${at}`;
+    ? say`${What} was already there when the wait started (found at the first check, so it may not be the new content you are waiting for).${where}`
+    : say`Found ${what} after ${secs} s.${where}`;
 }
 
 /** Nothing on the page ever answered: whether it is there is not known. */
-const NOT_LOOKED = 'the page did not answer, so cctether could not look';
+const NOT_LOOKED = say`the page did not answer, so cctether could not look`;
 
 export async function waitFor(ctx, args) {
   const { tab, s, deadline = Infinity } = ctx;
   if (args.text == null && args.selector == null) {
-    throw new ToolError('bad_args', 'Pass `text`, `selector`, or both.');
+    throw new ToolError('bad_args', say`Pass \`text\`, \`selector\`, or both.`);
   }
   const timeoutMs = args.timeout_ms ?? 10000;
   const c = { text: args.text, selector: args.selector, gone: args.gone === true };
   const w = await waitUntil(ctx, s, c, Math.min(Date.now() + timeoutMs, deadline));
-  if (w.pdf) throw new ToolError('not_found', `Did not wait: tab ${tab.id} shows a PDF, whose text cctether can't read. Take a screenshot to see it, and scroll to see more.`);
+  if (w.pdf) throw new ToolError('not_found', say`Did not wait: tab ${tab.id} shows a PDF, whose text cctether can't read. Take a screenshot to see it, and scroll to see more.`);
   if (w.met) return { content: [text(metText(c, w))] };
   const what = waitWhat(c);
-  const checked = existingSession(tab.id)?.checked ? ` ${checkNote(tab.id)}` : '';
+  const checked = existingSession(tab.id)?.checked ? say` ${checkNote(tab.id)}` : '';
   if (!w.looked) {
-    throw new ToolError('timeout', `Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}.${checked || ' It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or close the tab and open its address again (close_tab, open_tab).'}`);
+    throw new ToolError('timeout', say`Waited ${timeoutMs} ms, but ${NOT_LOOKED} for ${what}.${checked || say` It may be busy or frozen: take a screenshot, wait longer with timeout_ms, or close the tab and open its address again (close_tab, open_tab).`}`);
   }
-  throw new ToolError('timeout', c.gone ? `Waited ${timeoutMs} ms, but ${what} is still there.${checked}`
-    : checked ? `Waited ${timeoutMs} ms, but ${what} did not appear.${checked}`
-    : `Waited ${timeoutMs} ms, but ${what} did not appear.${blindText(w)} Check the page with read_page or screenshot, or wait longer with timeout_ms.`);
+  throw new ToolError('timeout', c.gone ? say`Waited ${timeoutMs} ms, but ${what} is still there.${checked}`
+    : checked ? say`Waited ${timeoutMs} ms, but ${what} did not appear.${checked}`
+    : say`Waited ${timeoutMs} ms, but ${what} did not appear.${blindText(w)} Check the page with read_page or screenshot, or wait longer with timeout_ms.`);
 }
 
 /** wait_for's condition was not met by the time navigate's time was up, with the page still loading. */
 function notMetText(what, w) {
-  return w.looked ? `So far, ${what} has not appeared: use wait_for to keep waiting, there is no need to load it again.`
-    : `But ${NOT_LOOKED} for ${what}: use wait_for.`;
+  return w.looked ? say`So far, ${what} has not appeared: use wait_for to keep waiting, there is no need to load it again.`
+    : say`But ${NOT_LOOKED} for ${what}: use wait_for.`;
 }
 
-const noTimeLeft = (what) => `There was no time left to wait for ${what}: use wait_for.`;
+const noTimeLeft = (what) => say`There was no time left to wait for ${what}: use wait_for.`;
 
 /**
  * navigate's wait_for: after the load, wait for the condition in the time left. Not reaching it is
@@ -1997,14 +2063,14 @@ async function afterLoad(ctx, s, cond, deadline, moved = () => false, loadedAt =
     w = await waitUntil(ctx, s, c, deadline);
   } catch (e) {
     if (e.code !== 'dialog_open') throw e;
-    return `But before ${what} appeared: ${e.message}`;
+    return say`But before ${what} appeared: ${e.said ?? e.message}`;
   }
   if (w.met) return metText(c, w);
-  if (w.pdf) return `${PDF_NOTE} So it did not wait for ${what}.`;
+  if (w.pdf) return say`${PDF_NOTE} So it did not wait for ${what}.`;
   if (w.changed) {
     const t = await tabSummary(s.tabId);
-    return `But the page navigated again (now ${t.url}) before ${what} appeared, so cctether stopped waiting. Check the page with read_page or screenshot.`;
+    return say`But the page navigated again (now ${at(t.url)}) before ${what} appeared, so cctether stopped waiting. Check the page with read_page or screenshot.`;
   }
-  if (!w.looked) return `But ${NOT_LOOKED} for ${what}: use wait_for.`;
-  return `But ${what} did not appear within the remaining ${(w.ms / 1000).toFixed(1)} s (the page may still be rendering): use wait_for to keep waiting, there is no need to load it again.`;
+  if (!w.looked) return say`But ${NOT_LOOKED} for ${what}: use wait_for.`;
+  return say`But ${what} did not appear within the remaining ${own((w.ms / 1000).toFixed(1))} s (the page may still be rendering): use wait_for to keep waiting, there is no need to load it again.`;
 }

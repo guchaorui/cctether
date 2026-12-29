@@ -25,7 +25,7 @@ test('initialize and tools/list', async () => {
   await send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(out.length, 2, 'no reply to notifications');
   await send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(out[2].result.tools.length, 25);
+  assert.equal(out[2].result.tools.length, 26);
   await send({ jsonrpc: '2.0', id: 3, method: 'ping' });
   assert.deepEqual(out[3], { jsonrpc: '2.0', id: 3, result: {} });
   await send({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
@@ -141,6 +141,20 @@ test('tools/call: a call an older extension would quietly answer differently is 
   await unknown.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'screenshot', arguments: { ref: 3, full_page: true } } });
   assert.deepEqual(calls.map((c) => c.args), [{ full_page: true }, { ref: 3, full_page: false }, { ref: 3, full_page: true }, { ref: 3, full_page: true }]);
   assert.equal(fresh.out[0].result.content[0].text, 'done');
+});
+
+test('careful mode is not even asked for of an extension that may not know it', async () => {
+  for (const [info, says] of [[{ extension: '0.15.0' }, 'the connected one is 0.15.0'], [{}, "the connected one doesn't say which it is"], [null, "the connected one doesn't say which it is"]]) {
+    const { out, send } = session({ call: async () => assert.fail('it was asked'), status: () => ({ connected: true, info }) });
+    for (const [name, args] of [['careful_mode', {}], ['open_tab', { url: 'https://example.com', careful: true }]]) {
+      await send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+      const { isError, content: [{ text }] } = out.pop().result;
+      assert.ok(isError);
+      assert.equal(text, `Careful mode needs the cctether browser extension 0.16.0 or newer; ${says} (this server is 1.2.3). `
+        + "Ask the user to update the extension. Until then: don't open or look at pages that may show secrets; let the user do that step.");
+    }
+  }
+  assert.equal(minExtensionFor('open_tab', { careful: false }), null);
 });
 
 test('compareVersions and minExtensionFor', () => {

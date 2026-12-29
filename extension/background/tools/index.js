@@ -8,7 +8,7 @@
 // (A pause before the call starts, and "not connected", are handled by the caller.) When the failing call had resolved
 // a tab, the error carries it as `error.tab` ({ id, title, url }).
 
-import { ToolError, pausedError, tooLateError } from './errors.js';
+import { ToolError, sayMore, pausedError, tooLateError } from './errors.js';
 import { A, int, num, bool, str, oneOf, strOrStrings, listOf, pattern, obj, checkArgs } from './args.js';
 import {
   resolveTab, currentTab, setCurrentTab, chooses, isRestrictedUrl, restrictedMessage, returnsSoFar, cameBackSince, scopeEventCount,
@@ -21,7 +21,9 @@ import {
 import { checkRow, click, hover, drag, type, pressKey, scroll, selectOption } from './input.js';
 import { consoleMessages, networkRequests, handleDialog } from './logs.js';
 import { uploadFile, uploadFiles } from './upload.js';
-import { q, withoutCheckTokens } from './util.js';
+import { say, own, at } from '../said.js';
+import { carefulMode, checkShow, Exit, refuseCareful, refuseMarker, SHOW_MAX } from './careful.js';
+import { carefulKnown } from '../careful.js';
 
 export { ToolError };
 
@@ -33,41 +35,43 @@ const pointer = { ref: A.ref, selector: A.selector, text: A.text, x: A.x, y: A.y
 /** How click / hover / scroll may name their target: an element or a point, not both. */
 function checkPointer(a) {
   const bad = (m) => { throw new ToolError('bad_args', m); };
-  if (a.ref != null && (a.selector != null || a.text != null)) bad('Pass `ref` alone, or `selector` and/or `text`, not both kinds.');
+  if (a.ref != null && (a.selector != null || a.text != null)) bad(say`Pass \`ref\` alone, or \`selector\` and/or \`text\`, not both kinds.`);
   const el = a.ref != null || a.selector != null || a.text != null;
   const pt = a.x != null || a.y != null || a.screenshot != null;
   checkRow(a);
-  if (el && pt) bad('Pass either an element (`ref`, `selector`, `text`) or a point (`x` and `y`), not both.');
-  if (pt && (a.x == null || a.y == null)) bad(a.screenshot != null ? 'Pass `x` and `y` (a point on the screenshot) with `screenshot`.' : 'Pass both `x` and `y`.');
+  if (el && pt) bad(say`Pass either an element (\`ref\`, \`selector\`, \`text\`) or a point (\`x\` and \`y\`), not both.`);
+  if (pt && (a.x == null || a.y == null)) bad(a.screenshot != null ? say`Pass \`x\` and \`y\` (a point on the screenshot) with \`screenshot\`.` : say`Pass both \`x\` and \`y\`.`);
 }
 
 const dragEnd = { ref: A.ref, selector: A.selector, text: A.text, x: A.x, y: A.y };
 
 /** read_page: where to start is said in one way, and links are for the text. */
 function checkRead(a) {
-  if (a.links && (a.mode ?? 'text') !== 'text') throw new ToolError('bad_args', '`links` is for mode "text".');
+  if (a.links && (a.mode ?? 'text') !== 'text') throw new ToolError('bad_args', say`\`links\` is for mode "text".`);
   if (a.from_text == null) return;
-  if (!a.from_text.trim()) throw new ToolError('bad_args', '`from_text` is only white space.');
-  if (a.offset != null) throw new ToolError('bad_args', 'Pass `from_text` or `offset`, not both: `from_text` finds where to start; to go on from there, pass only the `offset` it gave.');
+  if (!a.from_text.trim()) throw new ToolError('bad_args', say`\`from_text\` is only white space.`);
+  if (a.offset != null) throw new ToolError('bad_args', say`Pass \`from_text\` or \`offset\`, not both: \`from_text\` finds where to start; to go on from there, pass only the \`offset\` it gave.`);
 }
 
 /** drag's two ends: each an element or a point; `to` may also be an offset (dx, dy) from `from`. */
 function checkDrag(a) {
   const bad = (m) => { throw new ToolError('bad_args', m); };
   for (const [k, o] of [['from', a.from], ['to', a.to]]) {
-    if (o.ref != null && (o.selector != null || o.text != null)) bad(`In \`${k}\`, pass \`ref\` alone, or \`selector\` and/or \`text\`, not both kinds.`);
+    if (o.ref != null && (o.selector != null || o.text != null)) bad(say`In \`${k}\`, pass \`ref\` alone, or \`selector\` and/or \`text\`, not both kinds.`);
     const kinds = [o.ref != null || o.selector != null || o.text != null, o.x != null || o.y != null, o.dx != null || o.dy != null].filter(Boolean).length;
-    if (kinds > 1) bad(`In \`${k}\`, pass one of: an element (\`ref\`, \`selector\`, \`text\`), a point (\`x\` and \`y\`)${k === 'to' ? ', or an offset (`dx` and `dy`)' : ''}.`);
-    if (!kinds) bad(`\`${k}\` is empty: pass an element (\`ref\`, \`selector\`, \`text\`) or a point (\`x\` and \`y\`)${k === 'to' ? ', or an offset (`dx` and `dy`)' : ''}.`);
-    if ((o.x != null) !== (o.y != null)) bad(`In \`${k}\`, pass both \`x\` and \`y\`.`);
-    if ((o.dx != null) !== (o.dy != null)) bad('In `to`, pass both `dx` and `dy` (0 is fine).');
+    if (kinds > 1) bad(say`In \`${k}\`, pass one of: an element (\`ref\`, \`selector\`, \`text\`), a point (\`x\` and \`y\`)${k === 'to' ? say`, or an offset (\`dx\` and \`dy\`)` : ''}.`);
+    if (!kinds) bad(say`\`${k}\` is empty: pass an element (\`ref\`, \`selector\`, \`text\`) or a point (\`x\` and \`y\`)${k === 'to' ? say`, or an offset (\`dx\` and \`dy\`)` : ''}.`);
+    if ((o.x != null) !== (o.y != null)) bad(say`In \`${k}\`, pass both \`x\` and \`y\`.`);
+    if ((o.dx != null) !== (o.dy != null)) bad(say`In \`to\`, pass both \`dx\` and \`dy\` (0 is fine).`);
   }
-  if (a.screenshot != null && a.from.x == null && a.to.x == null) bad('`screenshot` is for points (`x`, `y`) in `from` or `to`; neither has one.');
+  if (a.screenshot != null && a.from.x == null && a.to.x == null) bad(say`\`screenshot\` is for points (\`x\`, \`y\`) in \`from\` or \`to\`; neither has one.`);
 }
 
 /**
  * kind: 'browser' = run(args, ctx); 'page' = resolve tab, attach debugger, run({ tab, s, ...ctx }, args).
- *   ctx (made in runTool): { paused, live, cancelled, sessionId, startedAt, deadline, order }.
+ *   ctx (made in runTool): { paused, live, cancelled, sessionId, startedAt, deadline, order, name,
+ *   touch }. touch(id) says that the call is about this tab, so that its answer is filtered if the tab
+ *   is in careful mode; a page tool's own tab is known.
  * looks: the tool only looks at the page: true, or a function of the arguments. Everything else
  *   acts: it needs a tab the session has used or names, and repeating it blindly may do harm.
  * waitMs(args): how long the service waits for the answer, where that isn't DEFAULT_WAIT_MS
@@ -88,9 +92,10 @@ const unlessCleared = (a) => a.clear !== true;
 const base64Chars = (files) => files.reduce((n, f) => n + f.data.length, 0);
 const TOOLS = {
   list_tabs: { kind: 'browser', args: {}, run: listTabs },
-  open_tab: { kind: 'browser', waitMs: () => 35000, args: { url: str(0, 8192), active: bool(), muted: bool() }, run: openTab },
+  open_tab: { kind: 'browser', waitMs: () => 35000, args: { url: str(0, 8192), active: bool(), muted: bool(), careful: bool() }, run: openTab },
   close_tab: { kind: 'browser', args: { tab: A.tab }, required: ['tab'], run: closeTab },
   mute_tab: { kind: 'browser', args: { muted: bool(), tab: A.tab }, run: muteTab },
+  careful_mode: { kind: 'browser', args: { tab: A.tab, show: listOf(SHOW_MAX, str(1, 100)) }, check: checkShow, run: carefulMode },
   navigate: {
     kind: 'page', restrictedOk: true, waitMs: (a) => (a.timeout_ms ?? 30000) + 5000,
     args: {
@@ -110,7 +115,7 @@ const TOOLS = {
   },
   find: {
     kind: 'page', looks: true, args: { selector: A.selector, text: A.text, row: A.text, limit: int(1, 200), tab: A.tab },
-    check: (a) => { checkRow(a); if (a.selector == null && a.text == null) throw new ToolError('bad_args', 'Pass `selector`, `text`, or both.'); },
+    check: (a) => { checkRow(a); if (a.selector == null && a.text == null) throw new ToolError('bad_args', say`Pass \`selector\`, \`text\`, or both.`); },
     run: find,
   },
   screenshot: {
@@ -188,7 +193,7 @@ const TOOLS = {
     // files: what the service read from its uploads directory, [{ name, type, data (base64) }].
     args: { files: uploadFiles(), ref: A.ref, selector: A.selector, text: A.text, drop: bool(), tab: A.tab, origin: str(1, 2000) },
     required: ['files', 'tab', 'origin'],
-    check: (a) => { if (a.ref != null && (a.selector != null || a.text != null)) throw new ToolError('bad_args', 'Pass `ref` alone, or `selector` and/or `text`, not both kinds.'); },
+    check: (a) => { if (a.ref != null && (a.selector != null || a.text != null)) throw new ToolError('bad_args', say`Pass \`ref\` alone, or \`selector\` and/or \`text\`, not both kinds.`); },
     run: uploadFile,
   },
   console_messages: {
@@ -234,32 +239,30 @@ export const TOOL_ARGS = Object.freeze(Object.fromEntries(Object.entries(TOOLS).
 
 // Emulations that ended when the debugger let go of the tab are reported once, on the next tool
 // call. The text doesn't guess the exact cause and doesn't claim the page is back to normal now.
-const ENDED = 'ended when cctether detached from this tab (for example after 5 minutes without tool calls, or a pause)';
+const ENDED = say`ended when cctether detached from this tab (for example after 5 minutes without tool calls, or a pause)`;
 
 /** What ended, for a lost record { viewport?, scheme? }. */
 function lostWhat(e) {
-  const vp = e.viewport && `${e.viewport.width}×${e.viewport.height} viewport override`;
-  if (vp && e.scheme) return `${vp} (resize_viewport) and the ${e.scheme} color scheme (set_color_scheme)`;
-  return vp ? `${vp} set with resize_viewport` : `${e.scheme} color scheme set with set_color_scheme`;
+  const vp = e.viewport && say`${e.viewport.width}×${e.viewport.height} viewport override`;
+  if (vp && e.scheme) return say`${vp} (resize_viewport) and the ${own(e.scheme)} color scheme (set_color_scheme)`;
+  return vp ? say`${vp} set with resize_viewport` : say`${own(e.scheme)} color scheme set with set_color_scheme`;
 }
 
 function lostNote(e) {
-  const again = e.viewport && e.scheme ? 'Set them again if you still need them.'
-    : `Call ${e.viewport ? 'resize_viewport' : 'set_color_scheme'} again if you still need it.`;
-  return `Note: the ${lostWhat(e)} ${ENDED}. ${again}`;
+  const again = e.viewport && e.scheme ? say`Set them again if you still need them.`
+    : say`Call ${e.viewport ? say`resize_viewport` : say`set_color_scheme`} again if you still need it.`;
+  return say`Note: the ${lostWhat(e)} ${ENDED}. ${again}`;
 }
 
 /** Names everything that was lost: the record is used up by this refusal. */
-const emulationChanged = (e) => new ToolError('emulation_changed', `Not done. The ${lostWhat(e)} ${ENDED}, `
-  + 'so the page may look different from your last screenshot and (x, y) may point somewhere else. Take a new screenshot (or set it again), then retry.');
+const emulationChanged = (e) => new ToolError('emulation_changed', say`Not done. The ${lostWhat(e)} ${ENDED}, `
+  .and`so the page may look different from your last screenshot and (x, y) may point somewhere else. Take a new screenshot (or set it again), then retry.`);
 
-/** Append the note to an error's message (unexpected errors too: runTool keeps the message). */
+/** Append the note to an error's message (unexpected errors too: runTool keeps the note). */
 function withNote(e, note) {
-  if (e instanceof Error) {
-    e.message = `${e.message}\n${note}`;
-    return e;
-  }
-  return new Error(`${String(e)}\n${note}`);
+  if (e instanceof ToolError) e.add(say`\n${note}`);
+  else if (e && typeof e === 'object') e.note = note;
+  return e;
 }
 
 /**
@@ -275,39 +278,39 @@ async function explained(e, { def, args, tab, s, paused, since, began }) {
   if (e.noAnswer && now && noPage(now)) e = crashedError(tab.id); // before cctether came to the tab
   if (e.crashed && s && !s.mainFrameId) s.deaf = true;
   if (e.crashed) {
-    if (began && !again && !e.notRun) e.message += ' What was running may already have taken effect.';
+    if (began && !again && !e.notRun) sayMore(e, say` What was running may already have taken effect.`);
     return e;
   }
   if (e.noAnswer) {
     if (tab.shared && now && underWay(now)) {
-      e.message += ` The tab is waiting for another page (${q(tab.url, 300)}), and Chrome can hold back everything for the page that is there until that one has answered.`
-        + `${again ? '' : ' What was sent may still take effect.'} Wait for something on the new page (wait_for), or load another one (navigate).`;
+      sayMore(e, say` The tab is waiting for another page ("${at(tab.url, 300)}"), and Chrome can hold back everything for the page that is there until that one has answered.`
+        .and`${again ? '' : say` What was sent may still take effect.`} Wait for something on the new page (wait_for), or load another one (navigate).`);
       return e;
     }
-    e.message += again ? ' It may be busy or frozen, or show a dialog cctether can\'t see (the user can close that): try again. '
-      + 'If it stays like that, close the tab and open its address again (close_tab, open_tab): a frozen page doesn\'t reload.'
-      : ' What was sent may still take effect: look at the page (screenshot or read_page) before repeating it.';
+    sayMore(e, again ? say` It may be busy or frozen, or show a dialog cctether can't see (the user can close that): try again. `
+      .and`If it stays like that, close the tab and open its address again (close_tab, open_tab): a frozen page doesn't reload.`
+      : say` What was sent may still take effect: look at the page (screenshot or read_page) before repeating it.`);
     return e;
   }
   if (!began && paused()) return pausedError();
-  const maybe = e.account ? ` ${e.account}` : began && !again ? ' What was running may already have taken effect.' : '';
-  if (paused()) return pausedError(`The user paused cctether while this call was running, which stopped it.${maybe}`);
+  const maybe = e.account ? say` ${e.account}` : began && !again ? say` What was running may already have taken effect.` : '';
+  if (paused()) return pausedError(say`The user paused cctether while this call was running, which stopped it.${maybe}`);
   const there = await chrome.tabs.get(tab.id).then(() => true, () => false); // onRemoved may still be on its way
   // (A wait may have gone on in a new session.)
   switch (!there ? 'tab_closed' : cameBackSince(tab.id, since) || !tab.shared ? 'left_group' : e.detached.endReason ?? s?.endReason) {
     case 'left_group': // by now it may be back
-      return new ToolError('not_shared', `The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.shared ? 'It is shared again now.' : 'To use the tab again, ask the user to share it.'}`);
+      return new ToolError('not_shared', say`The user took tab ${tab.id} out of the cctether group while this call was running, which stopped it.${maybe} ${tab.shared ? say`It is shared again now.` : say`To use the tab again, ask the user to share it.`}`);
     case 'tab_closed':
-      return new ToolError('no_tab', `Tab ${tab.id} was closed while this call was running.${maybe} Call list_tabs to see the shared tabs.`);
+      return new ToolError('no_tab', say`Tab ${tab.id} was closed while this call was running.${maybe} Call list_tabs to see the shared tabs.`);
     default:
-      return new ToolError('no_tab', `cctether lost its connection to tab ${tab.id}: it crashed, or went to a page extensions can't control.${maybe} Call list_tabs to see it.`);
+      return new ToolError('no_tab', say`cctether lost its connection to tab ${tab.id}: it crashed, or went to a page extensions can't control.${maybe} Call list_tabs to see it.`);
   }
 }
 
 const looksOnly = (def, args) => (typeof def.looks === 'function' ? def.looks(args) : def.looks === true);
 
 async function runPageTool(def, args, ctx) {
-  const { paused, sessionId, deadline, since } = ctx;
+  const { paused, sessionId, deadline, since, name } = ctx;
   const chosen = args.tab != null ? chooses(sessionId, args.tab) : () => {};
   let tab;
   try {
@@ -318,6 +321,8 @@ async function runPageTool(def, args, ctx) {
   } finally {
     chosen();
   }
+  ctx.touch(tab.id);
+  refuseCareful(name, args, tab.id);
   let summary = null;
   let lost = null;
   let s = null;
@@ -329,8 +334,8 @@ async function runPageTool(def, args, ctx) {
     for (let n, i = 0; !s && !paused() && n !== scopeEventCount(); i++) {
       if (i === 5 || (i && Date.now() > deadline)) {
         const acted = began && !looksOnly(def, args) && !def.ownsEmulation;
-        throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tab.id} is still shared.`
-          + `${acted ? ` ${account ?? 'What was running may already have taken effect.'} Look at the tab before you repeat it.` : ' Try again in a moment.'}`);
+        throw new ToolError('busy', say`Tab groups kept changing while cctether checked whether tab ${tab.id} is still shared.`
+          .and`${acted ? say` ${account ?? say`What was running may already have taken effect.`} Look at the tab before you repeat it.` : say` Try again in a moment.`}`);
       }
       n = scopeEventCount();
       t = await tabSummary(tab.id);
@@ -357,7 +362,7 @@ async function runPageTool(def, args, ctx) {
     const url = tab.pendingUrl || tab.url;
     if (await isRestrictedUrl(url)) {
       if (!def.restrictedOk) {
-        throw new ToolError('restricted_url', `Tab ${tab.id} shows ${url.split(/[?#]/)[0]}. ${restrictedMessage(url)} Navigate the tab to a web page first (navigate), or use open_tab.`);
+        throw new ToolError('restricted_url', say`Tab ${tab.id} shows ${at(url.split(/[?#]/)[0])}. ${restrictedMessage(url)} Navigate the tab to a web page first (navigate), or use open_tab.`);
       }
     } else {
       // Did it crash before cctether came to the tab? Then the debugger tells nothing of the next
@@ -382,8 +387,8 @@ async function runPageTool(def, args, ctx) {
     if (s) {
       // A drag holds the mouse button down: it runs alone on its tab (a dialog it opened can be
       // handled). Checked right before the call starts, with nothing awaited in between.
-      if (s.gesture && !def.dialogOk) throw new ToolError('busy', `A drag is in progress on tab ${tab.id}. Try again in a moment.`);
-      if (def.gesture && s.busy > 0) throw new ToolError('busy', `Not done: another call is still running on tab ${tab.id}, and drag needs the tab to itself. Try again in a moment.`);
+      if (s.gesture && !def.dialogOk) throw new ToolError('busy', say`A drag is in progress on tab ${tab.id}. Try again in a moment.`);
+      if (def.gesture && s.busy > 0) throw new ToolError('busy', say`Not done: another call is still running on tab ${tab.id}, and drag needs the tab to itself. Try again in a moment.`);
       s.enter(); // also while it waits for its turn
       if (def.gesture) s.gesture = true;
     }
@@ -397,6 +402,7 @@ async function runPageTool(def, args, ctx) {
         // Attaching or waiting for its turn may have taken long, and a dialog have opened meanwhile.
         if (s?.dialog && !def.dialogOk) throw dialogError(tab.id, s.dialog);
         if (Date.now() > deadline) throw tooLateError();
+        refuseCareful(name, args, tab.id); // (another call may have turned it on meanwhile)
         began = true;
         return def.run({ tab, s, ...ctx }, args);
       };
@@ -430,6 +436,9 @@ async function runPageTool(def, args, ctx) {
   }
 }
 
+/** These work without knowing which tabs are in careful mode (list_tabs says so then). */
+const TABLESS = new Set(['list_tabs', 'list_extensions', 'reload_extension']);
+
 /** Calls so far: which of two started last (the current tab, tabs.js). */
 let calls = 0;
 
@@ -447,21 +456,23 @@ export async function runTool(name, args, { paused = () => false, live = () => t
   const order = ++calls;
   const since = returnsSoFar(); // what the user takes away from now on is no longer this call's (tabs.js)
   const def = typeof name === 'string' && Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
-  if (!def) throw new ToolError('bad_args', `Unknown tool ${JSON.stringify(String(name)).slice(0, 80)}. Tools: ${TOOL_NAMES.join(', ')}.`);
+  if (!def) throw new ToolError('bad_args', say`Unknown tool ${JSON.stringify(String(name)).slice(0, 80)}. Tools: ${own(TOOL_NAMES.join(', '))}.`);
+  const exit = new Exit(name, args, sessionId);
   try {
     const clean = checkArgs(name, args, def.args, def.required);
+    refuseMarker(clean);
     def.check?.(clean);
-    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since };
+    if (!TABLESS.has(name)) await carefulKnown();
+    const ctx = { paused, live, cancelled, sessionId, startedAt, deadline: startedAt + toolWaitMs(name, clean) - ANSWER_MS, order, since, name, touch: (id) => exit.touch(id), showFor: (id, url) => exit.showFor(id, url) };
     const result = def.kind === 'page' ? await runPageTool(def, clean, ctx) : await def.run(clean, ctx);
-    for (const c of result.content) if (c.type === 'text') c.text = withoutCheckTokens(c.text);
-    return result;
+    return exit.result(result);
   } catch (e) {
-    if (e instanceof ToolError) {
-      e.message = withoutCheckTokens(e.message);
-      throw e;
+    let err = e;
+    if (!(e instanceof ToolError)) {
+      err = new ToolError('internal', say`${own(name)} failed unexpectedly: ${e?.message ?? e}${e?.note ? say`\n${e.note}` : ''}`);
+      if (e?.tab) err.tab = e.tab;
     }
-    const err = new ToolError('internal', `${name} failed unexpectedly: ${e?.message ?? e}`);
-    if (e?.tab) err.tab = e.tab;
+    err.say(exit.error(err));
     throw err;
   }
 }

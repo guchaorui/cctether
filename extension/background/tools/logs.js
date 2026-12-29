@@ -2,7 +2,8 @@
 // debugger.js, and close JS dialogs.
 
 import { ToolError } from './errors.js';
-import { untrusted, q, clip, fmtBytes, fmtTime, utcOffset } from './util.js';
+import { clip, fmtBytes, fmtTime, utcOffset } from './util.js';
+import { say, join, own, q, untrusted } from '../said.js';
 import { CdpError, detachedError, describeDialog, dialogHint, CONSOLE_MAX, NETWORK_MAX } from '../debugger.js';
 import { closingTab } from './browser.js';
 import { settle } from './input.js';
@@ -304,10 +305,10 @@ export async function networkRequests({ tab, s }, args) {
 export async function handleDialog({ tab, s }, args) {
   const d = s.dialog;
   if (!d) {
-    throw new ToolError('not_found', `No JavaScript dialog is open in tab ${tab.id} that cctether knows of. `
-      + 'If the page seems frozen, one may have opened while cctether was not attached to the tab: the user can close it in Chrome.');
+    throw new ToolError('not_found', say`No JavaScript dialog is open in tab ${tab.id} that cctether knows of. `
+      .and`If the page seems frozen, one may have opened while cctether was not attached to the tab: the user can close it in Chrome.`);
   }
-  const what = `the ${d.type} dialog${d.message ? ` ${q(d.message, 200)}` : ''}`;
+  const what = say`the ${own(d.type)} dialog${d.message ? say` ${q(d.message, 200)}` : ''}`;
   const before = tab.url; // of the page that asks, not of the one it may be left for
   const params = { accept: args.accept };
   if (args.accept && args.text != null) params.promptText = args.text;
@@ -318,9 +319,9 @@ export async function handleDialog({ tab, s }, args) {
     // this and sending it (send() itself would wait for a check of the tab's sharing).
     while (s.scopeCheck) await s.scopeCheck;
     if (s.dialog && s.dialog !== d) {
-      throw new ToolError('dialog_open', `Not done: ${what} was closed meanwhile, and ${describeDialog(s.dialog)} is open in tab ${tab.id} now. ${dialogHint(s.dialog)}`);
+      throw new ToolError('dialog_open', say`Not done: ${what} was closed meanwhile, and ${describeDialog(s.dialog)} is open in tab ${tab.id} now. ${dialogHint(s.dialog)}`);
     }
-    const closed = () => new ToolError('not_found', `Not done: ${what} in tab ${tab.id} was closed before cctether could answer it.`);
+    const closed = () => new ToolError('not_found', say`Not done: ${what} in tab ${tab.id} was closed before cctether could answer it.`);
     if (!s.dialog && !s.closed) throw closed();
     try {
       await s.send('Page.handleJavaScriptDialog', params, { timeoutMs: 5000 });
@@ -330,13 +331,13 @@ export async function handleDialog({ tab, s }, args) {
       throw closed();
     }
     if (s.dialog === d) s.dialog = null; // the page may have opened the next one already
-    const lines = [`${args.accept ? 'Accepted' : 'Dismissed'} ${what}${params.promptText != null && d.type === 'prompt' ? ` with the answer ${q(params.promptText, 200)}` : ''}.`];
-    if (args.text != null && d.type !== 'prompt') lines.push('(`text` was ignored: it is only used for prompt dialogs.)');
+    const lines = [say`${args.accept ? say`Accepted` : say`Dismissed`} ${what}${params.promptText != null && d.type === 'prompt' ? say` with the answer ${q(params.promptText, 200)}` : ''}.`];
+    if (args.text != null && d.type !== 'prompt') lines.push(say`(\`text\` was ignored: it is only used for prompt dialogs.)`);
     // "Leave" lets the close_tab that was asking go on: the tab is gone in a moment.
     if (closes) await Promise.race([closes.catch(() => {}), s.sleep(3000)]);
     const note = await settle(s, w, tab.id, before, { startMs: 300 });
     if (note) lines.push(note);
-    return { content: [text(lines.join(' '))] };
+    return { content: [text(join(lines, ' '))] };
   } finally {
     w.stop();
   }

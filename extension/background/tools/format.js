@@ -89,10 +89,14 @@ export function formatConsoleArgs(args = []) {
 const LEVELS = { error: 'error', assert: 'error', warning: 'warning', warn: 'warning', debug: 'debug', verbose: 'debug', info: 'info' };
 export const consoleLevel = (type) => LEVELS[type] ?? 'log';
 
-/** Runtime.ExceptionDetails → "Uncaught Error: boom\n    at …" (message + first stack frames). */
-export function exceptionToText(d) {
+/**
+ * Runtime.ExceptionDetails → "Uncaught Error: boom\n    at …" (message + first stack frames).
+ * whole: only words that Chrome gives whole. In its look into an object, long texts are cut short.
+ */
+export function exceptionToText(d, { whole = false } = {}) {
   if (!d) return 'Uncaught exception';
-  const ex = d.exception;
+  let ex = d.exception;
+  if (whole && ex && ex.subtype !== 'error' && ['object', 'function'].includes(ex.type)) ex = { type: 'string', value: ex.subtype ?? ex.type };
   // A thrown object that is no error: what is in it, not just "Object".
   const shown = ex?.preview && ex.subtype !== 'error';
   const desc = ex ? (shown ? remoteToText(ex) : ex.description ?? remoteToText(ex)) : '';

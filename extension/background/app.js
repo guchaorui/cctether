@@ -8,6 +8,7 @@ import { runTool, ToolError, TOOL_NAMES } from './tools/index.js';
 import { shareTab, unshareTab, tabInfo, countSharedTabs, onSharedTabsChanged } from './tabs.js';
 import { detachAll, releaseLeftovers, setDebuggerHooks, pendingEmulations, existingSession } from './debugger.js';
 import { withTimeout } from './tools/util.js';
+import { anyCareful, isCareful } from './careful.js';
 import { updateActionIcon } from './badge.js';
 
 const ALARM = 'cctether-check';
@@ -154,12 +155,12 @@ async function onCall(tool, args, { live = () => true, cancelled = () => false, 
     const known = e instanceof ToolError;
     recordActivity(tool, e?.tab ?? null, false, known ? e.code : 'internal', args);
     if (!known) log(`tool ${tool} failed`, e);
-    if (known && e.code === 'paused') e.message += settings.paused ? ` ${RESUME}` : ' The user has resumed it since.';
+    if (known && e.code === 'paused') e.add(settings.paused ? ` ${RESUME}` : ' The user has resumed it since.');
     return {
       ok: false,
       error: known
         ? { code: e.code, message: e.message }
-        : { code: 'internal', message: `Unexpected error in the cctether extension: ${e?.message ?? e}` },
+        : { code: 'internal', message: `Unexpected error in the cctether extension${anyCareful() ? '' : `: ${e?.message ?? e}`}` },
     };
   }
 }
@@ -170,7 +171,7 @@ function recordActivity(tool, tab, ok, error, args = null) {
   // the files could put them in its title or address.
   const upload = tool === 'upload_file';
   try { host = upload ? new URL(args?.origin).host : tab?.url ? new URL(tab.url).host : ''; } catch {}
-  const title = upload ? '' : String(tab?.title ?? '').slice(0, 200);
+  const title = upload || isCareful(tab?.id) ? '' : String(tab?.title ?? '').slice(0, 200);
   const entry = { t: Date.now(), tool, tab: tab ? { id: tab.id, title, host } : null, ok };
   if (error) entry.error = error;
   activity = [entry, ...activity].slice(0, ACTIVITY_MAX);

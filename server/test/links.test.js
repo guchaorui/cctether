@@ -30,7 +30,7 @@ test('pageWithLinks: an address follows its words; a repeated one comes once', (
   ]) {
     const p = woven(marked);
     assert.equal(p.slice, want);
-    assert.equal(p.note, '');
+    assert.equal(String(p.note), '');
   }
   // One inside of another: the inner one ends first.
   assert.equal(pageWithLinks('one two three', [{ from: 4, to: 7, address: 'https://in.example/' }, { from: 0, to: 13, address: 'https://out.example/' }]).slice,
@@ -47,7 +47,7 @@ test('pageWithLinks: offsets are those of the text alone, and no address is cut'
       assert.ok(p.end > offset && p.slice.length <= max + 1, `${p.slice.length} of ${max}`);
       got.push(...[...p.slice.matchAll(/(Result \d+) <([^>]*)>/g)].map((m) => `${m[1]} ${m[2]}`));
       back += p.slice.replace(/ <[^>]*>/g, '');
-      assert.match(p.note, new RegExp(`^Showing characters ${offset}–${p.end} of ${text.length}`));
+      assert.match(String(p.note), new RegExp(`^Showing characters ${offset}–${p.end} of ${text.length}`));
       offset = p.end;
     }
     assert.equal(back, text);

@@ -8,7 +8,8 @@
 // bytes go into cctether's own isolated world, which the page can't see.
 
 import { ToolError } from './errors.js';
-import { q, fmtBytes } from './util.js';
+import { fmtBytes } from './util.js';
+import { q } from '../said.js';
 import { isShared } from '../tabs.js';
 import { describeDialog, dialogHint, endedWhy, isContextGone } from '../debugger.js';
 import { tabSummary } from './browser.js';

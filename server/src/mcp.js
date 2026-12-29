@@ -144,8 +144,8 @@ export function createMcpSession({
     const conn = browser.browser;
     const r = await browser.call(name, args, toolTimeoutMs(name, args), { session: sessionId, ...opts });
     if (r.ok && name === 'close_tab') choseTab = null;
-    // mute_tab leaves the current tab as it is.
-    else if (r.ok && (name === 'open_tab' || (args.tab !== undefined && name !== 'mute_tab'))) choseTab = conn;
+    // mute_tab and careful_mode leave the current tab as it is.
+    else if (r.ok && (name === 'open_tab' || (args.tab !== undefined && !['mute_tab', 'careful_mode'].includes(name)))) choseTab = conn;
     return r;
   }
 
@@ -332,8 +332,9 @@ export function createMcpSession({
     // Calls an older extension accepts but answers differently, without an error (SPEC §5.2).
     const needs = minExtensionFor(name, args);
     const ext = browser?.status?.()?.info?.extension;
-    if (needs && typeof ext === 'string' && compareVersions(ext, needs.version) < 0) {
-      return { result: errorResult(`${needs.what} needs the cctether browser extension ${needs.version} or newer; the connected one is ${ext} (this server is ${version}). `
+    const known = typeof ext === 'string';
+    if (needs && (known ? compareVersions(ext, needs.version) < 0 : needs.surely && browser?.status?.()?.connected !== false)) {
+      return { result: errorResult(`${needs.what} needs the cctether browser extension ${needs.version} or newer; ${known ? `the connected one is ${ext}` : "the connected one doesn't say which it is"} (this server is ${version}). `
         + `Ask the user to update the extension. Until then: ${needs.instead}`) };
     }
     const unclear = unclearTab(tool, args);
@@ -447,7 +448,8 @@ export function compareVersions(a, b) {
 
 /**
  * The extension version a call needs when an older extension would accept it but quietly do
- * something else; else null. (Unknown arguments are no problem: older extensions reject them.)
+ * something else, or where that must not be found out by trying (surely); else null. (Other unknown
+ * arguments are no problem: older extensions reject them.)
  */
 export function minExtensionFor(name, args) {
   if (name === 'screenshot' && args.full_page === true && (args.ref != null || args.selector != null)) {
@@ -455,6 +457,14 @@ export function minExtensionFor(name, args) {
       version: '0.5.0',
       what: 'A screenshot of an element\'s whole scrollable content (full_page with ref or selector)',
       instead: 'screenshot the element without full_page, and scroll it with scroll to see the rest.',
+    };
+  }
+  if (name === 'careful_mode' || (name === 'open_tab' && args.careful === true)) {
+    return {
+      version: '0.16.0',
+      surely: true, // an older one must not go on without it, so it isn't even asked
+      what: 'Careful mode',
+      instead: "don't open or look at pages that may show secrets; let the user do that step.",
     };
   }
   return null;

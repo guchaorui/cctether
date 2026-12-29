@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 
 const inert = new Proxy(function () {}, { get: (_t, k) => (k === 'then' ? undefined : inert), apply: () => inert });
 globalThis.chrome ??= inert;
-const { whoseDoing } = await import('../../extension/background/tools/browser.js');
+const browser = await import('../../extension/background/tools/browser.js');
+const whoseDoing = async (...args) => String(await browser.whoseDoing(...args));
 
 const BLOCKED = 'net::ERR_BLOCKED_BY_CLIENT';
 const page = (url) => ({ url, loaderId: 'L' });

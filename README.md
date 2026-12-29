@@ -142,14 +142,15 @@ Settings live in `$CCTETHER_HOME`, else `$XDG_CONFIG_HOME/cctether`, else `~/.co
 
 ## Tools
 
-Claude gets these 25 tools:
+Claude gets these 26 tools:
 
 | Tool | What it does |
 |---|---|
 | `list_tabs` | Lists the tabs in the cctether group (and which are muted or playing sound), plus browser info. |
-| `open_tab` | Opens a new tab in the group and makes it the current tab, muted if Claude asks. |
+| `open_tab` | Opens a new tab in the group and makes it the current tab; muted, or in careful mode from the start, if Claude asks. |
 | `close_tab` | Closes a tab in the group. |
 | `mute_tab` | Mutes a tab in the group, so a page that plays sound doesn't disturb you (Chrome's own tab mute). |
+| `careful_mode` | For pages that show keys or tokens: from then on Claude gets only common words of that tab's pages, and a sketch instead of screenshots. See [Careful mode](#careful-mode). |
 | `navigate` | Loads a URL, or goes back, forward or reloads. Waits for the page to load or, if Claude asks, only until some text or element is there. |
 | `read_page` | Reads the page, including same-origin iframes: visible text (with the address of each link, if Claude asks), a numbered list of interactive elements, or the HTML of a selector. Long output is split, and reading can start at a given piece of text. |
 | `find` | Finds elements by CSS selector and/or visible text, also inside same-origin iframes. Look-alikes are told apart by the table row or list entry they are in. |
@@ -198,6 +199,19 @@ When you install it, Chrome warns that the extension can "Read and change all yo
 - No analytics, no telemetry. Nothing is sent anywhere except to your own service.
 - The connection code is a secret. If it leaks, run `cctether rotate` on the server, then pair again.
 
+### Careful mode
+
+Some pages show secrets in plain text: an API token that is displayed once, a table of environment variables. Whatever Claude reads or photographs there ends up in the conversation. Before Claude goes to such a page, it can turn on careful mode for the tab (`careful_mode`, or `open_tab` with `careful`). You can also just ask: "use careful mode for this".
+
+- From then on, Claude gets only words that are known to be ordinary: common words, well-known product names, names of settings such as `CF_ACCESS_CLIENT_SECRET`. Everything else (numbers, keys, addresses) reads `‹hidden›`. Screenshots become sketches, redrawn from the page's text and boxes, with grey bars for what is hidden. Clicking on elements and typing work as before.
+- It can't be turned off for a tab, only by closing the tab. Tabs that a careful tab opens, and copies of it, are careful, too.
+- It doesn't look for secrets, so it can't miss one for not knowing its format. But it is a filter against accidents, not a guarantee. **What still shows: passwords made of ordinary words, recovery phrases, passwords and codes written in Chinese, Cyrillic and other non-Latin letters, and the names of sites.** Do such a step yourself.
+- Tabs without it work as always, with no new protection.
+
+What exactly it lets through is in [SECURITY.md](SECURITY.md#careful-mode).
+
+### What to keep in mind
+
 Web pages can contain hidden instructions meant for an AI (prompt injection), and Claude acts in your logged-in browser. Keep sensitive tabs (banking, email, admin panels) out of the cctether group, and look at what Claude is doing in the popup.
 
 More: [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
@@ -236,7 +250,7 @@ Your pairing is kept either way.
 
 ## Does it cost much?
 
-- **Claude's context:** the 25 tool descriptions take about 6,100 tokens, under 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 150 tokens) sit in the context.
+- **Claude's context:** the 26 tool descriptions take about 6,400 tokens, a little over 3% of a 200k context. Recent Claude Code versions load MCP tools on demand when there are many of them, so until Claude actually uses the browser, only the tool names (about 150 tokens) and a short note (about 150 tokens) sit in the context.
 - **Memory on the Claude Code computer:** the service uses about 75 MB, and each open Claude Code window adds a small relay process of about 55 MB.
 - **The browser:** the extension does nothing while Claude isn't using it, apart from a tiny heartbeat every 10 seconds.
 
@@ -251,6 +265,7 @@ Your pairing is kept either way.
 - `resize_viewport` gives a narrow desktop viewport, not a phone emulation: the user agent, touch and pixel ratio stay as they are, so it checks the layout at that width, not everything a real phone does.
 - `set_color_scheme` changes what the page is told about the system's color scheme; it does not operate a site's own theme switch or change a theme the site has saved.
 - `upload_file` sets the files of a file input with script events, as a page's own code could; it can't answer the browser's "choose a file" window. Most pages and upload widgets take files this way. A page that insists on a real person's choice won't, and some drop zones (react-dropzone, for example) ignore a drop that didn't come from a real drag: setting the files on their file input works instead. Files go only from the uploads folder; inputs in other sites' iframes and choosing folders aren't supported.
+- In [careful mode](#careful-mode), dragging, uploading, clicking at a point, the console, network requests and the page's HTML aren't available. Pages with many numbers or unusual names are hard to work with there.
 - `mute_tab` uses Chrome's own tab mute, and once an extension has muted or unmuted a tab, Chrome stops applying that site's sound setting to it until the tab is closed. So a tab cctether muted stays muted if you drag it out of the group (cctether doesn't touch tabs outside the group), and "Unmute site" in the tab's menu doesn't bring the sound back: put the tab back into the group and ask Claude to unmute it, or close it and open the page again.
 - One browser per service at a time.
 - The service doesn't run on Windows directly. Use WSL.

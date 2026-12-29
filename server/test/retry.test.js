@@ -18,6 +18,7 @@ const EXPECTED = {
   open_tab: [[{ url: 'https://example.com' }, false, TABS]],
   close_tab: [[{ tab: 1 }, false, TABS]],
   mute_tab: [[{ muted: true }, false, TRY_AGAIN]],
+  careful_mode: [[{ show: ['A'] }, false, TRY_AGAIN]],
   navigate: [
     [{ url: 'https://example.com' }, false, TABS],
     [{ action: 'reload' }, false, TABS_AND_PAGE],
@@ -92,7 +93,7 @@ function session(outcome, extension) {
 
 test('a call without an answer: "try again" only where a second run does no harm', async () => {
   for (const e of [new GatewayError('timeout', 'The browser did not answer within 30 s.'), new GatewayError('disconnected', 'The browser disconnected before answering.')]) {
-    const call = session(e);
+    const call = session(e, '0.16.0');
     for (const [tool, cases] of Object.entries(EXPECTED)) {
       if (tool === 'upload_file') continue; // its own path, in mcp.test.js
       for (const [args] of cases) {

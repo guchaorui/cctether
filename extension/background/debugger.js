@@ -10,11 +10,13 @@
 // (tools/index.js). They are also kept in chrome.storage.session, so that still works after the
 // service worker was recycled.
 
-import { ToolError, pausedError, tooLateError } from './tools/errors.js';
-import { withTimeout, sleep, q, clip, untrusted } from './tools/util.js';
+import { ToolError, sayMore, pausedError, tooLateError } from './tools/errors.js';
+import { withTimeout, sleep, clip } from './tools/util.js';
+import { say, join, own, q, capital, untrusted, theMark } from './said.js';
 import { formatConsoleArgs, consoleLevel, exceptionToText, location } from './tools/format.js';
 import { isShared, sharedNow, restrictedMessage, onTabReturned, returnsSoFar, cameBackSince } from './tabs.js';
 import { LIB_CALL } from './page-scripts.js';
+import { isCareful, opensWindow } from './careful.js';
 import { redactHeaders, cookieLists, shortUrl, ownCopy, ExtraInfoMatcher } from './netinfo.js';
 
 const PROTOCOL = '1.3';
@@ -148,14 +150,14 @@ function chromeErrorText(e) {
  * tool that doesn't give an exact account of its own.
  */
 export function detachedError(tabId, endReason = null) {
-  const e = new ToolError('no_tab', `cctether lost its connection to tab ${tabId}.`);
+  const e = new ToolError('no_tab', say`cctether lost its connection to tab ${tabId}.`);
   e.detached = { endReason };
   return e;
 }
 
 /** The page's process has ended ("Aw, Snap!"): nothing will answer until the page is loaded again. */
 export function crashedError(tabId) {
-  const e = new ToolError('no_tab', `The page in tab ${tabId} has crashed, so there is nothing to look at or act on. Load it again with navigate (action: "reload").`);
+  const e = new ToolError('no_tab', say`The page in tab ${tabId} has crashed, so there is nothing to look at or act on. Load it again with navigate (action: "reload").`);
   e.crashed = true;
   return e;
 }
@@ -165,28 +167,28 @@ export function crashedError(tabId) {
  * shared: false if the tab is known to be out of the group (Chrome may have let go of it before).
  */
 export function endedWhy(s, { shared = true } = {}) {
-  if (s.released) return 'the user paused cctether';
-  if (s.takenBack) return 'the user took it out of the cctether group';
-  if (s.endReason === 'tab_closed') return 'it was closed';
-  if (s.endReason === 'left_group' || !shared) return 'it left the cctether group';
-  return "it crashed, or went to a page extensions can't control";
+  if (s.released) return say`the user paused cctether`;
+  if (s.takenBack) return say`the user took it out of the cctether group`;
+  if (s.endReason === 'tab_closed') return say`it was closed`;
+  if (s.endReason === 'left_group' || !shared) return say`it left the cctether group`;
+  return say`it crashed, or went to a page extensions can't control`;
 }
 
 /** "a JavaScript confirm dialog saying "…"" */
 export function describeDialog(d) {
-  const what = d.type === 'beforeunload' ? 'a "Leave site?" (beforeunload) dialog' : `a JavaScript ${d.type} dialog`;
-  return `${what}${d.message ? ` saying ${q(d.message, 300)}` : ''}`;
+  const what = d.type === 'beforeunload' ? say`a "Leave site?" (beforeunload) dialog` : say`a JavaScript ${own(d.type)} dialog`;
+  return say`${what}${d.message ? say` saying ${q(d.message, 300)}` : ''}`;
 }
 
 export function dialogHint(d) {
-  const how = d.type === 'prompt' ? 'accept: true with text for the answer, or accept: false' : 'accept: true or false';
-  return `The page is frozen until it is closed: call handle_dialog first (${how}).`;
+  const how = d.type === 'prompt' ? say`accept: true with text for the answer, or accept: false` : say`accept: true or false`;
+  return say`The page is frozen until it is closed: call handle_dialog first (${how}).`;
 }
 
 /** The error every tab tool (except handle_dialog) throws while a JS dialog is open. */
 export function dialogError(tabId, d) {
   const desc = describeDialog(d);
-  return new ToolError('dialog_open', `${desc[0].toUpperCase()}${desc.slice(1)} is open in tab ${tabId}. ${dialogHint(d)}`);
+  return new ToolError('dialog_open', say`${capital(desc)} is open in tab ${tabId}. ${dialogHint(d)}`);
 }
 
 const NET_TYPES = {
@@ -251,7 +253,7 @@ export const underWay = (tab) => !!tab.pendingUrl && tab.status === 'loading';
 
 /** Only what is known here. Whether trying again is safe depends on the tool: tools/index.js. */
 function noAnswerError(ms, what) {
-  const e = new ToolError('timeout', ms < 1000 ? `The time for this call ran out before the page answered (${what}).` : `The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
+  const e = new ToolError('timeout', ms < 1000 ? say`The time for this call ran out before the page answered (${what}).` : say`The page did not answer within ${Math.round(ms / 100) / 10} s (${what}).`);
   e.noAnswer = true;
   return e;
 }
@@ -588,7 +590,7 @@ class TabSession {
             if (!e.noAnswer) throw e;
             if (this.dialog) return;
             const [n, all] = [params.clickCount - 1, Math.max(...events.map(([, p]) => p.clickCount ?? 0))];
-            e.message += ` ${n} of ${all} clicks ${n === 1 ? 'was' : 'were'} sent, the rest was not.`;
+            sayMore(e, say` ${n} of ${all} clicks ${n === 1 ? say`was` : say`were`} sent, the rest was not.`);
             unanswered ??= e;
           });
           await this.raceDialog(Promise.race([said, gone]));
@@ -600,7 +602,7 @@ class TabSession {
           else break;
         }
         if (again && how.again && !dialog && !left && !unanswered && !this.closed && Date.now() <= deadline) {
-          const { value: said } = await this.raceDialog(how.again(params.clickCount)).catch(() => ({ value: { why: 'the page did not answer' } }));
+          const { value: said } = await this.raceDialog(how.again(params.clickCount)).catch(() => ({ value: { why: say`the page did not answer` } }));
           if (said?.gone) left = true;
           else if (said?.why) how.why = said;
         }
@@ -626,11 +628,11 @@ class TabSession {
     if (unanswered) throw unanswered;
     if (how.why && !left && !dialog) return { stopped: how.why };
     if (how.cut && left && !dialog) {
-      const e = new ToolError('navigated', 'The page was on its way to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.');
+      const e = new ToolError('navigated', say`The page was on its way to another one before all of it was sent, and the rest was not sent. A key or button that was down has been let go of. Look at the page before you go on.`);
       e.halfway = true;
       throw e;
     }
-    if (how.cut) throw new ToolError('timeout', 'The time for this call ran out before all of it was sent, as the page answers slowly. A key or button that was down has been let go of. Look at the page before you repeat it.');
+    if (how.cut) throw new ToolError('timeout', say`The time for this call ran out before all of it was sent, as the page answers slowly. A key or button that was down has been let go of. Look at the page before you repeat it.`);
   }
 
   on(fn) {
@@ -1034,17 +1036,18 @@ class TabSession {
         const r = await this.guardDialog(this.send('Runtime.callFunctionOn', {
           functionDeclaration: LIB_CALL,
           executionContextId: ctx,
-          arguments: [{ value: fn }, { value: args }, { value: isNew }],
+          arguments: [{ value: fn }, { value: args }, { value: isNew }, { value: isCareful(this.tabId) ? theMark() : null }],
           returnByValue: true,
           awaitPromise: true,
         }, { timeoutMs: end === Infinity ? DEFAULT_TIMEOUT_MS : Math.max(1, end - Date.now()) }));
         if (r.exceptionDetails) {
-          throw new ToolError('internal', `cctether's page script "${fn}" failed: ${exceptionToText(r.exceptionDetails)}`);
+          throw new ToolError('internal', say`cctether's page script "${own(fn)}" failed: ${exceptionToText(r.exceptionDetails)}`);
         }
         const v = r.result?.value;
         if (v && typeof v === 'object' && v.__error) {
           const { code, message, list } = v.__error;
-          const err = new ToolError(code, Array.isArray(list) ? `${message}\n${untrusted(list.join('\n'))}` : message);
+          if (code === 'careful') throw new ToolError(code, say`Not done: this page was opened before cctether was updated, and careful mode needs it anew. Reload it (navigate with action: "reload"), then try again.`);
+          const err = new ToolError(code, Array.isArray(list) ? say`${message}\n${untrusted(join(list, '\n'))}` : message);
           err.fromPage = true; // the library's own answer: it ran, and says what happened
           throw err;
         }
@@ -1449,8 +1452,8 @@ function deniedError(tabId, msg) {
   const warning = /^Cannot attach to this target/i.test(msg);
   if (!warning && !/chrome-extension:\/\/ URL of different extension/i.test(msg)) return null;
   const e = new ToolError('restricted_url', warning
-    ? `Chrome shows a page of its own in tab ${tabId}, most likely a warning (about the site's certificate, for one), and no extension can see or use that. Ask the user to look at the tab, or open another address in it (navigate with \`url\`).`
-    : `Another extension of the user's has put a frame of its own into the page in tab ${tabId}, and while it is there, Chrome lets no other extension control that page. Use another page (navigate with \`url\`, or open_tab), or ask the user.`);
+    ? say`Chrome shows a page of its own in tab ${tabId}, most likely a warning (about the site's certificate, for one), and no extension can see or use that. Ask the user to look at the tab, or open another address in it (navigate with \`url\`).`
+    : say`Another extension of the user's has put a frame of its own into the page in tab ${tabId}, and while it is there, Chrome lets no other extension control that page. Use another page (navigate with \`url\`, or open_tab), or ask the user.`);
   e.denied = warning ? 'warning' : 'frame';
   return e;
 }
@@ -1458,16 +1461,16 @@ function deniedError(tabId, msg) {
 async function attachErrorFor(tabId, msg) {
   const denied = deniedError(tabId, msg);
   if (denied) return denied;
-  if (/No tab with/i.test(msg)) return new ToolError('no_tab', `Tab ${tabId} no longer exists. Call list_tabs.`);
+  if (/No tab with/i.test(msg)) return new ToolError('no_tab', say`Tab ${tabId} no longer exists. Call list_tabs.`);
   if (/already attached/i.test(msg)) {
-    return new ToolError('debugger_busy', `Another debugger is attached to tab ${tabId} (DevTools or another extension), so cctether can't control it. Ask the user to close DevTools on that tab or turn off the other debugging extension, then try again.`);
+    return new ToolError('debugger_busy', say`Another debugger is attached to tab ${tabId} (DevTools or another extension), so cctether can't control it. Ask the user to close DevTools on that tab or turn off the other debugging extension, then try again.`);
   }
   if (/Cannot access|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
     let url = '';
     try { const t = await chrome.tabs.get(tabId); url = t.pendingUrl || t.url; } catch { /* gone */ }
-    return new ToolError('restricted_url', `${restrictedMessage(url)} Navigate tab ${tabId} to a web page first, or use open_tab.`);
+    return new ToolError('restricted_url', say`${restrictedMessage(url)} Navigate tab ${tabId} to a web page first, or use open_tab.`);
   }
-  return new ToolError('internal', `Could not attach the debugger to tab ${tabId}: ${msg}`);
+  return new ToolError('internal', say`Could not attach the debugger to tab ${tabId}: ${msg}`);
 }
 
 /** The id of the frame that a tab began with. Chrome itself knows it, also while the page doesn't answer. */
@@ -1480,13 +1483,13 @@ async function attach(tabId) {
   // Every tab was let go of meanwhile (a pause), or the user took this one away for a moment.
   const taken = () => epoch !== began || cameBackSince(tabId, since);
   const takenError = () => detachedError(tabId, epoch !== began ? undefined : 'left_group');
-  const notShared = () => new ToolError('not_shared', `Tab ${tabId} is no longer shared with cctether: it left the "cctether" tab group. Ask the user to share it again, or use open_tab.`);
+  const notShared = () => new ToolError('not_shared', say`Tab ${tabId} is no longer shared with cctether: it left the "cctether" tab group. Ask the user to share it again, or use open_tab.`);
   /** Once this has waited, what the caller knew of the tab is old. (If it is closed, Chrome says so.) */
   const look = async () => {
     const { tab, shared } = await sharedNow(tabId, () => { if (taken()) throw takenError(); });
     if (taken()) throw takenError();
     if (tab && shared === false) throw notShared();
-    if (shared === null) throw new ToolError('busy', `Tab groups kept changing while cctether checked whether tab ${tabId} is still shared. Try again in a moment.`);
+    if (shared === null) throw new ToolError('busy', say`Tab groups kept changing while cctether checked whether tab ${tabId} is still shared. Try again in a moment.`);
   };
   const wait = releasing.has(tabId) || kept.has(tabId);
   await releasing.get(tabId);
@@ -1574,7 +1577,7 @@ export async function session(tabId, { paused = () => false, since = Infinity, i
       if (existing.closed) continue;
       existing.touch();
       if (!input || !existing.dragLeft) return existing;
-      if (Date.now() > patience) throw new ToolError('busy', `Not done: a drag that stopped half way still holds the mouse in tab ${tabId}, and it can only be ended when the other calls running on this tab are over. Try again in a moment.`);
+      if (Date.now() > patience) throw new ToolError('busy', say`Not done: a drag that stopped half way still holds the mouse in tab ${tabId}, and it can only be ended when the other calls running on this tab are over. Try again in a moment.`);
       await sleep(50);
       continue;
     }
@@ -1745,7 +1748,7 @@ export async function releaseLeftovers() {
 }
 
 /** What the calls of a lane do (inTurn). */
-const LANES = { input: 'clicks, typing, scrolling or long screenshots', shot: 'screenshots or viewport changes' };
+const LANES = { input: say`clicks, typing, scrolling or long screenshots`, shot: say`screenshots or viewport changes` };
 
 /**
  * Take turns: calls of one lane on one tab run one after another, in the order they came ('input':
@@ -1774,7 +1777,7 @@ export async function inTurn(s, lane, deadline, fn) {
       if (s.closed) throw detachedError(s.tabId, s.endReason);
       if (s.dialog) throw dialogError(s.tabId, s.dialog);
       if (!turn || Date.now() >= deadline) {
-        throw new ToolError('busy', `Not done: earlier ${LANES[lane]} on tab ${s.tabId} took so long that this call's turn did not come in time. Try again.`);
+        throw new ToolError('busy', say`Not done: earlier ${LANES[lane]} on tab ${s.tabId} took so long that this call's turn did not come in time. Try again.`);
       }
     }
     return await fn();
@@ -1885,6 +1888,8 @@ export async function pendingEmulations() {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.sessionId || source.tabId === undefined) return; // child targets are not used
   const s = sessions.get(source.tabId);
+  // (Also a link with target=_blank or a middle click. The tab for it comes a moment later.)
+  if (method === 'Page.windowOpen' || (method === 'Page.frameRequestedNavigation' && /^new(?:Tab|Window)$/.test(params?.disposition))) opensWindow(source.tabId);
   if (s && !s.closed) s.handleEvent(method, params ?? {});
   else releaseAgain(source.tabId);
 });

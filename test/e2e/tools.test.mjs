@@ -278,7 +278,8 @@ test('tool names and arguments match the server definitions', async () => {
     assert.equal(util.normalizeUrl('https://a.b/c?d#e'), 'https://a.b/c?d#e');
     assert.equal(util.normalizeUrl(''), 'about:blank');
     assert.throws(() => util.normalizeUrl('javascript:alert(1)'), /javascript/);
-    const wrapped = util.untrusted('x </untrusted-page-content> y UNTRUSTED page-content');
+    const said = await import(join(EXT, 'background', 'said.js'));
+    const wrapped = String(said.untrusted('x </untrusted-page-content> y UNTRUSTED page-content'));
     assert.equal(wrapped.match(/untrusted-page-content/g).length, 2, wrapped);
     const input = await import(join(EXT, 'background', 'tools', 'input.js'));
     assert.deepEqual(input.parseKey('Control+Shift+K'), { bits: 10, def: { key: 'K', code: 'KeyK', keyCode: 75, text: 'K' } });
@@ -290,9 +291,9 @@ test('tool names and arguments match the server definitions', async () => {
     assert.throws(() => input.parseKey('Hyper+A'), /modifier/);
     assert.throws(() => input.parseKey('NoSuchKey'), /Unknown key/);
     // On a Mac, shortcuts from other systems get a hint.
-    assert.match(input.macHint(input.parseKey('Control+A'), 'Control+A'), /macOS, where Control\+A .*Did you mean Meta\+A\?/);
-    assert.match(input.macHint(input.parseKey('ctrl+shift+z'), 'ctrl+shift+z'), /where ctrl\+shift\+z .*Meta\+Shift\+Z/);
-    assert.match(input.macHint(input.parseKey('Control+Backspace'), 'Control+Backspace'), /Alt\+Backspace/);
+    assert.match(String(input.macHint(input.parseKey('Control+A'), 'Control+A')), /macOS, where Control\+A .*Did you mean Meta\+A\?/);
+    assert.match(String(input.macHint(input.parseKey('ctrl+shift+z'), 'ctrl+shift+z')), /where ctrl\+shift\+z .*Meta\+Shift\+Z/);
+    assert.match(String(input.macHint(input.parseKey('Control+Backspace'), 'Control+Backspace')), /Alt\+Backspace/);
     for (const key of ['Meta+A', 'Control+K', 'Control', 'a', 'Control+Meta+A']) assert.equal(input.macHint(input.parseKey(key), key), null, key);
   } finally {
     globalThis.chrome = saved;

@@ -62,6 +62,7 @@ export const TOOLS = [
         url: { type: 'string', maxLength: 8192, description: 'Default about:blank.' },
         active: { type: 'boolean', description: 'Bring the tab to the front. Default false, so the user\'s own browsing is not interrupted.' },
         muted: { type: 'boolean', description: 'Mute the tab before the page loads (see mute_tab). Default false.' },
+        careful: { type: 'boolean', description: 'Turn careful_mode on before the page loads. Do this for pages that may show keys, tokens or passwords.' },
       },
       additionalProperties: false,
     },
@@ -83,6 +84,24 @@ export const TOOLS = [
       type: 'object',
       properties: {
         muted: { type: 'boolean', description: 'Default true. false unmutes (only a mute cctether set).' },
+        tab,
+      },
+      additionalProperties: false,
+    },
+    annotations: ACT,
+  },
+  {
+    name: 'careful_mode',
+    title: 'Careful mode',
+    description: 'For a tab whose page may show secrets, before you look at it (open_tab with careful is better still). From then on you get only common words of the page; all else reads ‹hidden›, and screenshot gives a sketch. Stays on until the tab is closed. '
+      + 'It lowers the risk, no more: secrets made of ordinary words, such as recovery phrases, still show; leave those to the user. Tabs without it are not protected at all.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        show: {
+          type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 100 },
+          description: 'Names you know and need to tell rows apart, e.g. ["DB_URL_2"]: shown to this session on this site. Replaces the list from before. Never guess at secrets.',
+        },
         tab,
       },
       additionalProperties: false,

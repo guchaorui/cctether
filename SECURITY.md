@@ -32,7 +32,31 @@ You stay in control: the toolbar icon shows the connection state, the popup list
 - **Anyone who can run programs as you on the service's computer.** They can read the key and use the control socket. That's the same trust you already give Claude Code there.
 - **Anyone who controls your browser or computer**, including other extensions with the `debugger` permission.
 - **The tools doing what they are designed to do.** Inside a shared tab, cctether can read everything on the page, run JavaScript in it (`evaluate`), see its network requests and their bodies, click and type, and give it files (`upload_file`). Only share tabs you are comfortable handing over. Two tools for people who develop extensions reach beyond the tab group: `list_extensions` lists your installed extensions, and `reload_extension` turns one of them off and on again. It leaves alone an extension that you have switched off, one installed by policy, and cctether itself.
+- **Secrets that pages show.** What Claude reads or photographs on a page is in the conversation. For pages with keys or tokens there is [careful mode](#careful-mode), which lowers that risk for the tabs it is turned on for. Everywhere else, only the few things listed under "Hardening" are hidden.
 - **Denial of service.** Someone who can reach your service can't take it over, but can keep it busy, for example by occupying the handshake slots. If you expose it to the internet, a reverse proxy with its own limits helps.
+
+## Careful mode
+
+Since 0.16.0 Claude can put a tab in careful mode (`careful_mode`, or `open_tab` with `careful`) before it goes to a page that shows secrets. It is meant against accidents: a token that gets into the conversation because it stood next to the button. It is **not** meant against a page that wants to get something past it, or against Claude trying to read a secret on purpose (a script can turn one into ordinary words).
+
+How it works:
+
+- It doesn't look for secrets. It hands over what is known to be ordinary: about 12,000 common English words, a list of product and technical names, names of settings made of such words (`CF_ACCESS_CLIENT_SECRET`), and letters of non-Latin scripts. All the rest is replaced by `‹hidden›`: numbers, mixed letters and digits, addresses, unknown words. How much was hidden isn't told. The rule is in [extension/background/words.js](extension/background/words.js), the words in [vocab.js](extension/background/vocab.js).
+- Every sentence cctether says keeps track of which words are its own and which came from the page. All answers and errors leave through one place, where the page's words are filtered ([extension/background/tools/careful.js](extension/background/tools/careful.js)).
+- Screenshots are replaced by a sketch that is drawn anew from the filtered text and the boxes of buttons and fields. No pixel of the page is in it.
+- What can't be filtered isn't available there: the console, network requests, the page's HTML and link addresses, clicks at a point, dragging and uploading.
+- It stays on until the tab is closed. Tabs that a careful tab opens, and copies of it (duplicated, or reopened after closing), are careful from the beginning. cctether remembers this across restarts of the extension and the browser. If it can't read back which tabs are careful, or can't write the list that has to last, it refuses calls about those tabs until it can.
+
+What still shows, as far as known:
+
+- Passwords made of ordinary words, also with an exclamation mark at the end; recovery phrases; a part of a secret that stands alone and happens to be a word; passwords and codes in Chinese, Japanese, Cyrillic and other non-Latin letters (three or more Chinese numerals in a row are hidden).
+- Host names, which can contain an account's name, and what Claude itself names with `show`.
+- In sketches, where hidden text is and how wide it is; if a page sets a key letter by letter, how many letters it has.
+- What scripts run with `evaluate` make of a secret, if they return it as words.
+- What was handed over before careful mode was turned on, and what other tabs show, also of the same site. If you copy a secret in a careful tab and paste it into another one, it is visible there.
+- Rare cases in which a tab isn't recognised: a page in the background opens a new tab by itself while cctether's debugger isn't attached; Chrome's storage fails right before a restart, or the browser quits before a tab's last move to another site was written down; you reopen a careful tab that was closed before the extension was updated or the browser restarted, or more than 200 closed careful tabs ago.
+
+If a secret does get into a conversation, treat it as leaked and replace it.
 
 ## Hardening in the code
 

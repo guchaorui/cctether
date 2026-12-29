@@ -1,6 +1,6 @@
 # cctether privacy policy
 
-Last updated: 2026-12-24
+Last updated: 2026-12-29
 
 This policy covers the cctether browser extension (Chrome Web Store and the version you load yourself) and the cctether service you run next to Claude Code.
 
@@ -20,7 +20,7 @@ The extension lets your own AI coding agent (Claude Code, or another MCP client)
 - clicks, typing and key presses in a shared tab
 - JavaScript that your agent asks to run in a shared tab
 - files your agent uploads to a page in a shared tab (`upload_file`): your service reads them from its own uploads folder on your computer and sends them, encrypted, to the extension, which gives them to that page. The extension keeps them in memory only for that call and does not write them to disk (Chrome itself may move large in-memory files to a temporary file when memory is short). Once the page has them, what it does with them is up to that website.
-- the title and address of your tabs. These are not sent anywhere for tabs outside the group; the extension looks at them only to tell which tabs are in the group, and to show the Share button for the tab you are looking at.
+- the title and address of your tabs. These are not sent anywhere for tabs outside the group; the extension looks at them only to tell which tabs are in the group, to show the Share button for the tab you are looking at, and, once careful mode is on for a tab, to recognise the tabs that tab opens and copies of it (a duplicate, or the tab reopened after closing), so that they are protected, too. For that, the address of each new tab is compared with those of the careful ones, on your computer.
 
 Tabs outside the cctether tab group are not read or controlled.
 
@@ -38,8 +38,9 @@ Results go only to the server address you entered when you paired the extension,
 
 By the extension, in your browser:
 
-- In `chrome.storage.local`: the connection code (server address and key), the key's short fingerprint, and your settings (language, paused or not).
-- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab each Claude Code session is working in, which tabs have a viewport size or color scheme set by a tool, which tabs a tool has asked Chrome to close and that are still open, and a short list of recent actions (tool name, tab title and site, success or failure) that the popup shows.
+- In `chrome.storage.local`: the connection code (server address and key), the key's short fingerprint, and your settings (language, paused or not). For each open tab that is in careful mode, also its number and the names of the last three sites it was on, so that the tab is still protected after you restart the browser. That entry is removed when the tab is closed.
+- In `chrome.storage.session` (held in memory, cleared when the browser closes): the connection status, which shared tab each Claude Code session is working in, which tabs have a viewport size or color scheme set by a tool, which tabs a tool has asked Chrome to close and that are still open, a short list of recent actions (tool name, tab title and site, success or failure; no title for tabs in careful mode) that the popup shows, and for careful mode the full addresses of the tabs it is on for and of the last 200 of them that were closed, and the names your agent asked to be shown there.
+- Careful mode is on for the tabs your agent chose, for tabs that these opened, and for copies of them. These can be outside the group, for example when you take such a tab out. A tab that you open yourself within ten seconds after a careful one opened a window can be taken for that window. Your agent still can't use or see tabs outside the group.
 - In memory only: the recent console messages and network requests of a shared tab, so that your agent can ask what happened on the page before it looked. Recording starts when your agent first uses the tab and goes on between its calls, until 5 minutes after the last one; longer only while a dialog on the page (such as "Leave site?") waits for an answer. It ends at once, and what was recorded is dropped, when you pause, close the tab or take it out of the group.
 
 Nothing is synced to your Google account. Removing the extension removes all of it.

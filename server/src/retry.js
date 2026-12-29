@@ -13,7 +13,7 @@ export const TRY_AGAIN = 'Try again.';
 export const RETRY_KINDS = new Map(Object.entries({
   list_tabs: 'look', read_page: 'look', find: 'look', screenshot: 'look', wait_for: 'look', list_extensions: 'look',
   console_messages: 'records', network_requests: 'records',
-  resize_viewport: 'set', set_color_scheme: 'set', mute_tab: 'set',
+  resize_viewport: 'set', set_color_scheme: 'set', mute_tab: 'set', careful_mode: 'set',
   scroll: 'scroll',
   open_tab: 'tabs', close_tab: 'tabs', navigate: 'tabs',
   upload_file: 'upload',
