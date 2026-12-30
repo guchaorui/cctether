@@ -280,6 +280,13 @@ export function shorten(text, max) {
   return `${text.slice(0, notInMarker(text, Math.max(0, max - 1)))}…`;
 }
 
+/** Where the markers are in a filtered text: [from, to) each. */
+export function markersIn(text) {
+  const out = [];
+  for (let at = text.indexOf(HIDDEN); at !== -1; at = text.indexOf(HIDDEN, at + HIDDEN.length)) out.push([at, at + HIDDEN.length]);
+  return out;
+}
+
 /** at, or where the marker begins that it is in. */
 export function notInMarker(text, at) {
   const from = text.lastIndexOf(HIDDEN[0], at - 1);

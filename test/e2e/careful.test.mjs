@@ -198,7 +198,7 @@ const CALLS = [
   ['resize_viewport', { reset: true }], ['resize_viewport', { width: 900, height: 700 }], ['set_color_scheme', { scheme: 'dark' }], ['set_color_scheme', { scheme: 'system' }], ['mute_tab', {}], ['mute_tab', { muted: false }],
   ['careful_mode', {}], ['careful_mode', { show: ['DB_KEY_1'] }], ['find', { text: 'Edit' }], ['click', { text: 'Edit', row: 'DB_KEY_1' }],
   ['drag', { from: { selector: '#q' }, to: { selector: '#sec' } }, 'careful'], ['upload_file', { selector: '#q', origin: 'http://127.0.0.1', files: [{ name: 'a.txt', type: 'text/plain', data: '' }] }, 'careful'],
-  ['console_messages', {}, 'careful'], ['network_requests', {}, 'careful'], ['network_requests', { clear: true }, 'careful'], ['read_page', { mode: 'html' }, 'careful'], ['read_page', { links: true }, 'careful'], ['read_page', { from_text: 'tree' }, 'careful'],
+  ['console_messages', {}, 'careful'], ['network_requests', {}, 'careful'], ['network_requests', { clear: true }, 'careful'], ['read_page', { mode: 'html' }, 'careful'], ['read_page', { links: true }, 'careful'], ['read_page', { from_text: 'Copy your token now' }], ['read_page', { from_text: 'tree' }, 'not_found'], ['read_page', { from_text: 'hidden' }, 'not_found'], ['read_page', { from_text: 'Edit', mode: 'interactive' }], ['read_page', { from_text: 'tree', selector: '#wrap' }, 'not_found'],
   ['screenshot', { full_page: true }, 'careful'], ['screenshot', { selector: 'h1' }, 'careful'], ['click', { x: 50, y: 50 }, 'careful'], ['hover', { x: 50, y: 50 }, 'careful'], ['scroll', { x: 50, y: 50, direction: 'down' }, 'careful'],
   ['evaluate', { expression: 'document.title', world: 'isolated' }, 'careful'], ['type', { selector: '#q', text: 'my ‹hidden› key' }, 'bad_args'],
   ['click', { selector: '#go' }], ['list_tabs', {}],
@@ -240,7 +240,7 @@ test('no tool gives away a part of a secret, and what they say does not depend o
 
 test('where there are only known words, careful mode says what is said otherwise', async () => {
   const calls = [
-    ['read_page', {}], ['read_page', { mode: 'interactive' }], ['find', { text: 'Edit' }], ['find', { selector: 'button, #name, select, textarea, iframe' }],
+    ['read_page', {}], ['read_page', { mode: 'interactive' }], ['read_page', { from_text: 'SAVE CHANGES' }], ['read_page', { from_text: 'edit', mode: 'interactive' }], ['read_page', { from_text: 'help', mode: 'interactive' }], ['find', { text: 'Edit' }], ['find', { selector: 'button, #name, select, textarea, iframe' }],
     ['click', { text: 'Edit' }], ['click', { text: 'Edit', row: 'PUBLIC_URL' }], ['click', { selector: '#save' }], ['click', { selector: 'button[disabled]' }], ['click', { ref: 99999 }], ['click', { text: 'Not here' }],
     ['click', { selector: '#save', click_count: 2 }], ['click', { selector: '#save', modifiers: ['Shift'] }], ['hover', { text: 'Read more' }],
     ['type', { selector: '#name', text: '' }], ['type', { selector: 'h1', text: 'word' }], ['type', { selector: '#sel', text: 'word' }],
@@ -260,7 +260,7 @@ test('where there are only known words, careful mode says what is said otherwise
     return out;
   }));
   // (Of addresses only the host is given in careful mode, and none of a link or a frame. Ids are left out.)
-  const norm = (t) => same(t).replace(/(https?:\/\/[\w.:]+)\/[^\s":]*/g, '$1').replace(/ → (inline content \(srcdoc\)|\/words\S*)/g, '').replace(/\b(button|h1|input|select|textarea|iframe)#\w+/g, '$1').replace(/ → srcdoc| srcdoc/g, '');
+  const norm = (t) => same(t).replace(/(https?:\/\/[\w.:]+)\/[^\s":]*/g, '$1').replace(/ → (inline content \(srcdoc\)|\/words\S*)/g, '').replace(/\b(button|h1|input|select|textarea|iframe)#\w+/g, '$1').replace(/ → srcdoc| srcdoc/g, '').replace(/^Showing characters .*/gm, 'Showing characters');
   const wrong = [];
   for (const [i, a] of plain.entries()) {
     const b = careful[i];
@@ -386,6 +386,35 @@ test('`show` is for one session, one site and whole words, and the last one coun
   assert.equal(await rows('a'), '', 'on another site');
   for (const show of [['two words'], ['https://x.example'], ['me@x.example'], Array(21).fill('a')]) await fails('careful_mode', { tab, show }, 'bad_args', { session: 'a' });
   await fails('careful_mode', { tab, show: ['DB_KEY_1'] }, 'bad_args', { session: null });
+});
+
+test('from_text finds what careful mode shows, and says the same of all it hides as of what is not there', async () => {
+  const tab = await open('/full0');
+  const from = (from_text, more) => call('read_page', { tab, from_text, ...more }, { session: 'f' });
+  const body = (r) => r.text.split('\n\n').slice(1).join('\n\n');
+  assert.match(body(await from('Copy your token now')), /^Copy your token now: ‹hidden› and store it/);
+  // Hidden, not there at all, and the markers' own word: one answer.
+  const answers = [];
+  for (const wanted of [SECRETS[0], SECRETS[0].slice(5, 9), SECRETS[1], 'DB_KEY_1', 'Zq0Xw9Vu', 'hidden', 'token now: tree']) {
+    const r = await from(wanted);
+    assert.equal(r.code, 'not_found', `${wanted}: ${r.text}`);
+    answers.push(r.text.replaceAll(/"[^"]*" is not in/g, 'It is not in'));
+  }
+  assert.deepEqual([...new Set(answers)].length, 1, answers.join('\n'));
+  assert.match(answers[0], /what careful mode hands over of the text of the page \(all \d+ characters were searched/);
+  await fails('read_page', { tab, from_text: '‹hidden›' }, 'bad_args', { session: 'f' });
+  // A name passed as `show` is there to be found, for the session that did.
+  await ok('careful_mode', { tab, show: ['DB_KEY_1'] }, { session: 'f' });
+  assert.match(body(await from('DB_KEY_1')), /^DB_KEY_1\s+‹hidden›/);
+  assert.equal((await from('DB_KEY_2')).code, 'not_found');
+  await fails('read_page', { tab, from_text: 'DB_KEY_1' }, 'not_found', { session: 'g' });
+  // cctether's own words about frames: not in the text, in the list only as the page has no such place.
+  assert.equal((await from("cctether can't read inside it")).code, 'not_found');
+  assert.match(body(await from("cctether can't see inside", { mode: 'interactive' })), /^\[\d+\] iframe "Far"/);
+  // A page of the text is told where it is in the whole.
+  const cut = await from('and store it', { max_chars: 500 });
+  assert.match(body(cut), /^and store it/, cut.text);
+  assert.match(cut.text, /Started at the place with "and store it"[^]*Showing characters \d+–\d+ of \d+/);
 });
 
 test('a question of a dialog that is hidden in part goes to the user', async () => {

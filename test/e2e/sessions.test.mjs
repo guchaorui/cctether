@@ -85,6 +85,7 @@ before(async () => {
 // Nothing is left for the next test, also if one failed half way.
 afterEach(async () => {
   await sw.evaluate('self.trace && (self.trace.holdAt = 0, self.trace.release?.()), true');
+  await tabsLetGo();
   await shorterWaits(null);
   await setPaused(false);
   await ui.evaluate(`(async () => {
@@ -1124,6 +1125,55 @@ test('closing a tab with unsaved input: the page asks, and only an answer to tha
   await ok('evaluate', { expression: 'a.value = ""' }, S(7));
   await closeTabs(later);
   assert.match(await fails('find', { selector: 'p' }, S(7), 'no_tab'), new RegExp(`^Not done: your current tab \\(tab ${later}\\) was closed\\.`));
+});
+
+/** As if the user held a tab with the mouse: Chrome refuses `name` the first `times` times, and says so in self.refused. */
+const holdTabs = (name, times) => sw.evaluate(`(() => {
+  const [area, method] = ${js(name)}.split('.');
+  const usual = chrome[area][method];
+  self.refused = 0;
+  self.letGoOfTabs = () => { chrome[area][method] = usual; };
+  chrome[area][method] = (...a) => (self.refused < ${times} ? (self.refused++, Promise.reject(new Error('Tabs cannot be edited right now (user may be dragging a tab).'))) : usual.apply(chrome[area], a));
+  return true;
+})()`);
+const tabsLetGo = () => sw.evaluate('self.letGoOfTabs?.(), self.letGoOfTabs = null, self.refused');
+
+test('open_tab and close_tab wait while the user holds a tab with the mouse', async () => {
+  // Without a group (each opens the first tab), and with one.
+  for (const [name, first] of [['tabs.create', true], ['tabs.group', true], ['tabGroups.update', true], ['tabs.create', false], ['tabs.group', false]]) {
+    if (!first) await newTab('/plain?there');
+    await holdTabs(name, 3);
+    const text = await ok('open_tab', { url: `${base}/form?opened` }, S(7));
+    assert.equal(await tabsLetGo(), 3, name);
+    const tab = Number(/^Opened tab (\d+)/.exec(text)[1]);
+    assert.deepEqual(await ui.evaluate(`chrome.tabs.get(${tab}).then((t) => chrome.tabGroups.get(t.groupId)).then((g) => g.title)`), 'cctether', name);
+    assert.equal(await ui.evaluate('chrome.tabs.query({}).then((ts) => ts.filter((t) => /blank/.test(t.pendingUrl || t.url)).length)'), 0, name);
+    await holdTabs('tabs.remove', 3);
+    await ok('close_tab', { tab }, S(7));
+    assert.equal(await tabsLetGo(), 3);
+    assert.equal(await tabUrl(tab), null);
+    await closeTabs(...await ui.evaluate(`chrome.tabs.query({}).then((ts) => ts.filter((t) => t.url.includes('?there')).map((t) => t.id))`));
+  }
+});
+
+test('close_tab after such a wait: the page still asks, once, and a second close does not skip that', async () => {
+  const tab = await newTab('/unsaved?held');
+  await ok('type', { tab, selector: '#a', text: 'draft' }, S(7));
+  const page = await pageOf(tab);
+  await page.send('Page.enable');
+  await holdTabs('tabs.remove', 5);
+  const closing = fails('close_tab', { tab }, S(7), 'dialog_open');
+  await until(() => sw.evaluate('self.refused > 1'), 'Chrome to refuse');
+  assert.match(await fails('close_tab', { tab }, S(8), 'busy'), /another close_tab for tab \d+ is still under way/);
+  assert.match(await closing, /the page asks "Leave site\?"/);
+  assert.equal(await tabsLetGo(), 5);
+  assert.match(await fails('close_tab', { tab }, S(8), 'dialog_open'), /^A "Leave site\?"/);
+  // The user cancels it: the next one asks again, and does not wait for this one.
+  await page.send('Page.handleJavaScriptDialog', { accept: false });
+  await until(() => sw.evaluate(`!self.cctether.existingSession(${tab}).dialog`), 'the dialog to go');
+  await fails('close_tab', { tab }, S(7), 'dialog_open');
+  assert.equal(await ok('handle_dialog', { tab, accept: true }, S(7)), 'Accepted the beforeunload dialog. The tab was closed.');
+  await page.detach().catch(() => {});
 });
 
 test('closing a tab cctether is not attached to: it attaches first, and never closes over a question', async () => {

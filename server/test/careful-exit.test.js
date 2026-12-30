@@ -111,6 +111,68 @@ test('read_page judges the title like the text, by the page both are from', asyn
   assert.match(await read('https://b.example/x'), /Title: ‹hidden› settings\nURL: https:\/\/b\.example\n\nYour ‹hidden› is here\n/);
 });
 
+test('from_text: once the tab is on another site, the answer does not tell whether the text was there', async () => {
+  const { readPage } = await import('../../extension/background/tools/page.js');
+  const read = async (from_text, mode, leaves, text) => {
+    goes(1, A);
+    await state.setShow('s', 1, ['DB_1']);
+    const exit = new Exit('read_page', { from_text, mode }, 's');
+    exit.touch(1);
+    const lib = async (name) => (name === 'readText' ? { title: 'T', url: A, text } : name === 'interactive' && { title: 'T', url: A, lines: [text], total: 1, shown: 1 });
+    const showFor = (id, u) => { const r = exit.showFor(id, u); if (leaves) goes(1, 'https://b.example/'); return r; };
+    try {
+      return texts(exit.result({ ...await readPage({ tab: { id: 1 }, s: { lib }, showFor }, { from_text, mode }), tab: { id: 1 } }));
+    } catch (e) {
+      e.tab = { id: 1 };
+      return exit.error(e);
+    }
+  };
+  for (const mode of ['text', 'interactive']) {
+    assert.match(await read('DB_1', mode, false, 'Your DB_1 is here'), /DB_1 is here/);
+    assert.match(await read('DB_1', mode, false, 'Your DB_2 is here'), /"DB_1" is not in what careful mode hands over of the /);
+    const [there, not] = [await read('DB_1', mode, true, 'Your DB_1 is here'), await read('DB_1', mode, true, 'Your DB_2 is here')];
+    assert.equal(there, not);
+    assert.match(there, /^Tab 1 went to another site while this was made/);
+  }
+});
+
+test('from_text: two pages that differ only in what is hidden get the same answers, whatever is looked for', async () => {
+  const { readPage } = await import('../../extension/background/tools/page.js');
+  const { carefully } = words;
+  let seed = 5;
+  const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  const pick = (list) => list[rnd(list.length)];
+  const secret = () => Array.from({ length: 6 + rnd(12) }, () => pick([...'abcXYZ0189_-.=/'])).join('') + pick(['tree', '7Q', 'token9', 'Save4']);
+  goes(1, A);
+  let found = 0;
+  let not = 0;
+  for (let round = 0; round < 400; round++) {
+    const parts = Array.from({ length: 4 + rnd(12) }, () => (rnd(3) ? pick(['Save', 'your token', 'hidden', '密钥', 'Copy', '\n', 'DB_KEY', 'tree']) : null));
+    const [one, two] = [0, 1].map(() => parts.map((w) => w ?? secret()).join(' '));
+    if (carefully(one, {}) !== carefully(two, {})) continue; // (a "secret" that is let through)
+    const from = pick([one, two]);
+    const at = rnd(from.length);
+    const wanted = pick([from.slice(at, at + 1 + rnd(9)), pick(parts) ?? 'none', 'HIDDEN', 'e n']).replace(/[‹›]/g, '');
+    if (!wanted.trim()) continue;
+    for (const mode of ['text', 'interactive']) {
+      const [a, b] = await Promise.all([one, two].map(async (text) => {
+        const exit = new Exit('read_page', { from_text: wanted, mode }, 's');
+        exit.touch(1);
+        const lib = async (name) => (name === 'readText' ? { title: 'T', url: A, text } : name === 'interactive' && { title: 'T', url: A, lines: text.split('\n'), total: 1, shown: 1 });
+        try {
+          return texts(exit.result({ ...await readPage({ tab: { id: 1 }, s: { lib }, showFor: (id, u) => exit.showFor(id, u) }, { from_text: wanted, mode }), tab: { id: 1 } }));
+        } catch (e) {
+          assert.equal(e.code, 'not_found', e.stack);
+          return exit.error(Object.assign(e, { tab: { id: 1 } }));
+        }
+      }));
+      assert.equal(a, b, JSON.stringify([wanted, one, two]));
+      if (/is not in what careful mode/.test(a)) not++; else found++;
+    }
+  }
+  assert.ok(found > 100 && not > 100, `${found} ${not}`);
+});
+
 test('only the marker itself is refused as a value', () => {
   for (const v of ['‹hidden›', 'my ‹hidden› key', ['a', '‹hidden›'], { files: [{ name: '‹hidden›' }] }]) assert.throws(() => refuseMarker(v), /is what cctether writes/);
   for (const v of ['hidden', '‹hiddenness›', '‹hidden', '«hidden»', 5, null, undefined, ['a'], {}]) refuseMarker(v);

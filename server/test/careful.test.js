@@ -1,10 +1,10 @@
 // Careful mode's rule for text (extension/background/words.js, SPEC §5.2 小心模式). Every secret here is made up.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { filterText, spans, hostOf, HIDDEN } from '../../extension/background/words.js';
+import { filterText, spans, hostOf, markersIn, HIDDEN } from '../../extension/background/words.js';
 import { ENGLISH, WEB, NAMES } from '../../extension/background/vocab.js';
 import { readFileSync } from 'node:fs';
-import { say, own, q, cut, at, site, given, untrusted, join, carefully, either, capital, useMark, withoutMarks, isQuiet } from '../../extension/background/said.js';
+import { say, own, q, cut, at, site, given, untrusted, join, carefully, carefullyWithOwn, either, capital, useMark, withoutMarks, isQuiet } from '../../extension/background/said.js';
 import { textOf, threw, SAVE_URL } from '../../extension/background/tools/save.js';
 
 const H = HIDDEN;
@@ -321,4 +321,19 @@ test('of what a script threw nothing is told but its kind, its place, and what s
   const kind = (o) => { try { return textOf(o); } catch (e) { assert.equal(e.code, 'not_saved'); return /but it gave (.*), not a text/.exec(carefully(e.said, { quiet: true, usual: true }))[1]; } };
   assert.equal(kind({ type: 'string', value: S }), S);
   assert.deepEqual([{ type: 'number', value: 5 }, { type: 'object', subtype: 'null', value: null }, { type: 'object', className: S, description: S }, { type: 'object', subtype: S }, { type: 'constructor' }].map(kind), ['a number', 'null', 'an object', 'another kind of value', 'another kind of value']);
+});
+
+test('where cctether speaks itself in a filtered text, and where the markers are', () => {
+  // (As the library in a page hands it over.)
+  useMark('\uE000m\uE000');
+  const its = (words) => `\uE000m\uE000<${words}\uE000m\uE000>`;
+  const page = `Save treeX9 now\n${its('── frame "')}Help${its('" ──')}\nand K7x2`;
+  const { text, own: ours } = carefullyWithOwn(page, {});
+  assert.equal(text, carefully(page, {}));
+  assert.equal(text, `Save ${H} now\n── frame "Help" ──\nand ${H}`);
+  assert.deepEqual(ours.map(([from, to]) => text.slice(from, to)), ['── frame "', '" ──']);
+  assert.deepEqual(markersIn(text).map(([from, to]) => text.slice(from, to)), [H, H]);
+  assert.deepEqual(markersIn('no such thing'), []);
+  assert.deepEqual(carefullyWithOwn('', {}), { text: '', own: [] });
+  useMark(null);
 });

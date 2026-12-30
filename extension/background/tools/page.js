@@ -4,8 +4,8 @@
 
 import { ToolError, sayMore, tooLateError } from './errors.js';
 import { page, pageWithLinks, linksOutsideLogins, isGivenWhole, placesOf, beforeLogin, hasLogin, cutCheckTokens, addressWithoutCheck, sleep, normalizeUrl, imageSize, withTimeout, localNote, onlyHash, pageNote, PDF_NOTE, OTHER_PROGRAM, MAY_CHANGE, checkNote } from './util.js';
-import { say, join, own, q, given, at, code, capital, untrusted, carefully } from '../said.js';
-import { notInMarker } from '../words.js';
+import { say, join, own, q, given, at, code, capital, untrusted, carefully, carefullyWithOwn } from '../said.js';
+import { notInMarker, markersIn } from '../words.js';
 import { isCareful } from '../careful.js';
 import { drawSketch } from './sketch.js';
 import { exceptionToText } from './format.js';
@@ -332,26 +332,34 @@ function listHead(r, sel) {
 
 /**
  * read_page in careful mode: the whole text is filtered first and divided into pages then, so that no word is
- * cut in two before it is judged. What it doesn't do there (html, links, from_text) is refused before.
+ * cut in two before it is judged. from_text is looked for in that filtered text only, so its answer depends on
+ * nothing else: it can't tell what is hidden. What isn't done there (html, links) is refused before.
  */
-async function readCarefully({ tab, s, showFor }, { mode = 'text', selector, offset = 0, max_chars: max = 20000 }) {
+async function readCarefully({ tab, s, showFor }, args) {
+  const { mode = 'text', selector, offset = 0, max_chars: max = 20000 } = args;
   const r = await s.lib(mode === 'text' ? 'readText' : 'interactive', [{ selector }]);
   const how = { show: showFor(tab.id, r.url) };
   let header = say`Title: ${r.title}\nURL: ${at(r.url)}${selector ? say`\nSelector: ${own(selector)}${r.hidden ? say` (this element is hidden)` : ''}` : ''}`;
   let after = '';
-  let body;
+  let { text: body, own: ours } = carefullyWithOwn(mode === 'text' ? r.text : r.lines.join('\n'), how);
+  const none = !body;
   if (mode === 'text') {
     if (r.frames || r.blind || r.pdfs) header = say`${header}\n${frameNote(r)}`;
-    body = carefully(r.text, how) || String(!selector && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : selector ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
+    if (none) body = String(!selector && r.url.startsWith('chrome-error:') ? NO_PAGE : !r.hidden ? NO_TEXT : selector ? '(it shows no text while it is hidden)' : `(no visible text: ${BODY_HIDDEN})`);
   } else {
     header = say`${header}\n${listHead(r, selector)}`;
-    body = carefully(r.lines.join('\n'), how) || noElements(r, selector);
+    if (none) body = noElements(r, selector);
     after = NUMBERS;
   }
-  if (body.length < 1000 && offset === 0 && await s.lib('isPdf')) body = String(NOT_READABLE_PDF);
-  const from = notInMarker(body, Math.min(offset, body.length));
+  const pdf = body.length < 1000 && offset === 0 && await s.lib('isPdf');
+  if (pdf) body = String(NOT_READABLE_PDF);
+  if (none) ours = [[0, body.length]];
+  // (In the list, the words of cctether's that count only if the page has no such place aren't told from the others: all do.)
+  const place = args.from_text == null || pdf ? null
+    : startAt(args, mode, body, [...markersIn(body), ...(none || mode === 'text' ? ours : [])], none || mode === 'text' ? [] : ours, unreadIn(r), { none, careful: true });
+  const from = notInMarker(body, Math.min(place?.offset ?? offset, body.length));
   const to = notInMarker(body, Math.min(from + max, body.length));
-  const notes = [pageNote(from, to, body.length), after, s.checked && checkNote(s.tabId)].filter(Boolean);
+  const notes = [place?.note, pageNote(from, to, body.length), after, s.checked && checkNote(s.tabId)].filter(Boolean);
   // (All of it is judged here: by now the tab may be on another page than the one it is from.)
   return { content: [text(say`${untrusted(own(`${carefully(header, how)}\n\n${body.slice(from, to)}`))}${join(notes.map((n) => say`\n${n}`), '')}`)] };
 }
@@ -378,7 +386,7 @@ export async function readPage(ctx, args) {
     const r = await s.lib('readText', [{ selector: sel, links: args.links }]);
     header = say`Title: ${r.title}\nURL: ${at(r.url)}${sel ? say`\nSelector: ${sel}${r.hidden ? say` (this element is hidden)` : ''}` : ''}`;
     if (r.frames || r.blind || r.pdfs) header = say`${header}\n${frameNote(r)}`;
-    unread = say`${blindText(r)}${cappedText(r)}`;
+    unread = unreadIn(r);
     const all = r.links?.map((l) => (l.address ? { ...l, address: addressWithoutCheck(l.address) } : l));
     const placed = (all ?? []).filter((l) => !l.why);
     ({ text: body, lists: [own, labels, places] } = cutCheckTokens(r.text, r.own ?? [], r.heads ?? [], placed.map((l) => [l.from, l.to])));
@@ -394,7 +402,7 @@ export async function readPage(ctx, args) {
   } else if (mode === 'interactive') {
     const r = await s.lib('interactive', [{ selector: sel }]);
     header = say`Title: ${r.title}\nURL: ${at(r.url)}\n${listHead(r, sel)}`;
-    unread = say`${blindText(r)}${cappedText(r)}${r.total > r.shown ? say` (The list has only the first ${r.shown} of ${r.total} elements.)` : ''}`;
+    unread = unreadIn(r);
     take(r.lines.join('\n'), r);
     if (!body) {
       body = noElements(r, sel);
@@ -423,24 +431,25 @@ export async function readPage(ctx, args) {
 
 /**
  * read_page's from_text: { offset, note } of the first place in `body` that has it. In the list of
- * elements that is the beginning of its line. What cctether says there itself (own) doesn't count;
+ * elements that is the beginning of its line. What cctether says there itself (ours) doesn't count;
  * what it labels frames and elements with only does if the page itself has no such place.
- * unread: what to add about parts of the page that couldn't be searched.
+ * unread: what to add about parts of the page that couldn't be searched. none: is body no more than cctether's
+ * word that there is nothing? careful: it is a filtered text, where the markers have to be among `ours`.
  */
-function startAt({ from_text: wanted, selector }, mode, body, own, labels, unread) {
-  let { at, ends, loose } = placesOf(body, wanted, [...own, ...labels], mode);
+function startAt({ from_text: wanted, selector }, mode, body, ours, labels, unread, { none = ours.length === 1 && ours[0][1] - ours[0][0] === body.length, careful = false } = {}) {
+  let { at, ends, loose } = placesOf(body, wanted, [...ours, ...labels], mode);
   let lines = mode === 'interactive';
   if (!at.length && labels.length) {
-    ({ at, ends, loose } = placesOf(body, wanted, own, mode));
+    ({ at, ends, loose } = placesOf(body, wanted, ours, mode));
     lines = true;
   }
   const starts = lines ? [...new Set(at.map((i) => body.lastIndexOf('\n', i) + 1))] : at;
   const what = { text: 'text', interactive: 'list of interactive elements', html: 'HTML' }[mode];
   if (!starts.length) {
-    const none = own.length === 1 && own[0][1] - own[0][0] === body.length;
-    throw new ToolError('not_found', say`${given(wanted, 200)} is not in the ${what} of ${selector ? given(selector, 200) : say`the page`} `
-      .and`${none ? body : say`(all ${body.length} characters were searched, also ignoring capitals and spaces).`}${unread} `
-      .and`Check the words with ${mode === 'text' ? say`a screenshot` : say`mode "text" or a screenshot`}, use wait_for if they appear later, or read without from_text.`);
+    throw new ToolError('not_found', say`${given(wanted, 200)} is not in ${careful ? say`what careful mode hands over of ` : ''}the ${what} of ${selector ? given(selector, 200) : say`the page`} `
+      .and`${none ? own(body) : say`(all ${body.length} characters were searched, also ignoring capitals and spaces).`}${unread} `
+      .and`${careful ? say`Hidden words can't be found this way: use common words near them, name the ones you know with \`show\` in careful_mode, or use find.`
+        : say`Check the words with ${mode === 'text' ? say`a screenshot` : say`mode "text" or a screenshot`}, use wait_for if they appear later, or read without from_text.`}`);
   }
   const [first, ...more] = starts.slice(0, 6).map((i) => (lines ? i : beforeLogin(body, i)));
   const found = hasLogin(body, at[0], ends[0]) ? say`that text` : given(wanted, 100); // (a login isn't repeated)
@@ -449,6 +458,8 @@ function startAt({ from_text: wanted, selector }, mode, body, own, labels, unrea
 }
 
 const cappedText = (r) => (r.capped ? say` (Only the first 20 frames were searched.)` : '');
+/** What of the page isn't in its text, or in the list of its elements. */
+const unreadIn = (r) => say`${blindText(r)}${cappedText(r)}${r.total > r.shown ? say` (The list has only the first ${r.shown} of ${r.total} elements.)` : ''}`;
 const thereArePdfs = ({ pdfs, guess }) => say`There ${pdfs === 1 ? (guess ? say`seems to be a PDF` : say`is a PDF`) : say`${guess ? say`seem to be` : say`are`} ${pdfs} PDFs`} in the page, whose text can't be read`;
 
 /**
@@ -849,9 +860,9 @@ async function capture(ctx, params, hidden) {
     const slow = await Promise.race([picture.then(() => false, () => false), new Promise((r) => { timer = setTimeout(r, FRONT_MS, true); })]);
     // Still nothing: bring the tab to the front, and go on waiting. (Not ask again: see takePicture.)
     if (slow && !(await stillAllowed(ctx, tab.id)).active) {
-      inFront = true;
-      ctx.broughtToFront = true;
-      await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+      // (Chrome refuses while the user holds a tab with the mouse.)
+      inFront = await chrome.tabs.update(tab.id, { active: true }).then(() => true, () => false);
+      ctx.broughtToFront ||= inFront;
     }
     const r = await picture;
     // Until the tab has its own size again: but what is late then is only the end of that.

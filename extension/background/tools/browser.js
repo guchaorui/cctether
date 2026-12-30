@@ -6,7 +6,7 @@ import { say, join, own, q, at, site, code, carefully } from '../said.js';
 import { carefulIsKnown, checkSaved, isCareful, makeCareful, showFor } from '../careful.js';
 import {
   sharedTabs, resolveTab, currentTab, setCurrentTab, clearCurrentTab, chooses, usesSeveral, goneText, openSharedTab,
-  isShared, sharedNow, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
+  isHeld, heldError, holdUntil, mayTryAgain, isShared, sharedNow, isRestrictedUrl, restrictedMessage, scopeEventCount, cameBackSince,
 } from '../tabs.js';
 import {
   existingSession, enterSession, session, detachedError, dialogError, describeDialog, dialogHint, endedWhy, arrived, crashedNow, underWay, comingsOf, isCertError,
@@ -228,7 +228,7 @@ export async function openTab(args, ctx) {
   let id;
   try {
     if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
-    ({ id } = await openSharedTab('about:blank', active, ctx));
+    ({ id } = await openSharedTab(active, ctx));
     if (args.careful === true) {
       await makeCareful({ id }).catch((e) => {
         e.tab = { id, title: '', url: '' };
@@ -390,6 +390,7 @@ export const closingTab = (tabId) => closing.get(tabId)?.gone ?? null;
 /** How long to wait for a tab to close: with the debugger (its dialogs are seen at once), and without. */
 const CLOSE_MS = 10000;
 const CLOSE_BLIND_MS = 3000;
+const HELD = Symbol('held');
 
 export async function closeTab(args, ctx) {
   const tab = await resolveTab(args.tab, { sessionId: ctx.sessionId, looks: false });
@@ -419,22 +420,26 @@ async function closeAsked(tab, ctx) {
     await withTimeout(taking, 2000, null).catch(() => {});
     late = true;
   }
-  try {
-    await stillAllowed(ctx, id); // or the session there now may be a newer call's
+  const latest = () => {
     if (!s || s.closed) {
       s?.leave();
       s = existingSession(id);
       s?.enter();
     }
-    await closeWatched(id, s, ctx, cantNote);
+    return s;
+  };
+  try {
+    await stillAllowed(ctx, id); // or the session there now may be a newer call's
+    await closeWatched(id, latest, ctx, cantNote);
   } finally {
     s?.leave();
   }
 }
 
-/** closeAsked, with the session s that tells about the page's dialogs (null: there is none). */
-async function closeWatched(id, s, ctx, cantNote) {
+/** closeAsked. latest(): the session that tells about the page's dialogs by now (null: there is none). */
+async function closeWatched(id, latest, ctx, cantNote) {
   const { paused, deadline } = ctx;
+  let s = latest();
   if (s?.dialog) throw dialogError(id, s.dialog);
   if (closing.has(id) && !closing.get(id).running) {
     // The question may have been answered where cctether didn't see it. A page that answers now
@@ -451,37 +456,65 @@ async function closeWatched(id, s, ctx, cantNote) {
   }
   const mark = { running: true, gone: undefined };
   // Only while this close stands: once it was called off ("Cancel"), the tab closes some other day.
+  let off = null; // stop listening to the page's dialogs
   const ended = () => {
+    off?.();
     if (closing.get(id) !== mark) return false;
     notClosing(id);
     return true;
   };
+  /** Ask Chrome to close it, and wait for what comes of that: the page's question, nothing (it is closed), or HELD: Chrome refused at once (tabs.js). */
+  const ask = () => {
+    const sees = s && !s.closed;
+    const waitMs = Math.max(0, Math.min(sees ? CLOSE_MS : CLOSE_BLIND_MS, deadline - Date.now()));
+    let timer;
+    let over = false;
+    mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, ctx) : undefined));
+    const refused = mark.gone.catch((e) => {
+      if (!isHeld(e) || over) {
+        ended();
+        throw e;
+      }
+      mark.gone = undefined; // nothing was asked for
+      off?.();
+      return HELD;
+    });
+    refused.catch(() => {});
+    return Promise.race([
+      refused,
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new ToolError('timeout', say`Asked Chrome to close tab ${id}, but it is still open after ${Math.round(waitMs / 1000)} s. ${sees ? '' : say`The page may be asking the user whether to leave, which cctether can't see here: ask the user to look at the tab. `}list_tabs shows whether it has closed since.`)), waitMs);
+        off = s?.on((m, p) => {
+          if (m === 'Page.javascriptDialogOpening') resolve(s.dialog);
+          else if (m === 'Page.javascriptDialogClosed' && !p.result) ended();
+          else if (m === 'cctether.detached' && s.endReason !== 'tab_closed') {
+            reject(new ToolError(paused() ? 'paused' : 'not_shared', say`Asked Chrome to close tab ${id}, but cctether lost the tab before it was closed (${endedWhy(s)}). It may still close.`));
+          }
+        });
+      }),
+    ]).finally(() => { clearTimeout(timer); over = true; });
+  };
+  const until = holdUntil(deadline - 1000); // (leaves time to hear what comes of the last try)
+  let dialog = null;
   try {
-    await setClosing(id, mark).catch(cantNote);
-    // Once more, as that took a moment.
-    await stillAllowed(ctx, id);
-    if (s?.dialog) throw dialogError(id, s.dialog);
-  } catch (e) {
-    ended();
-    throw e;
+    const noted = setClosing(id, mark).catch(cantNote);
+    do {
+      try {
+        if (dialog === HELD && !(await mayTryAgain(until))) throw heldError(say`Not done, tab ${id} is still open`);
+        await noted;
+        // Once more, as that took a moment.
+        await stillAllowed(ctx, id);
+        s = latest();
+        if (s?.dialog) throw dialogError(id, s.dialog);
+      } catch (e) {
+        ended();
+        throw e;
+      }
+      dialog = await ask();
+    } while (dialog === HELD);
+  } finally {
+    mark.running = false;
   }
-  mark.gone = chrome.tabs.remove(id).then(() => (ended() ? clearCurrentTab(id, ctx) : undefined), (e) => { ended(); throw e; });
-  mark.gone.catch(() => {});
-  const waitMs = Math.max(0, Math.min(s ? CLOSE_MS : CLOSE_BLIND_MS, deadline - Date.now()));
-  let timer;
-  const dialog = await Promise.race([
-    mark.gone,
-    new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new ToolError('timeout', say`Asked Chrome to close tab ${id}, but it is still open after ${Math.round(waitMs / 1000)} s. ${s ? '' : say`The page may be asking the user whether to leave, which cctether can't see here: ask the user to look at the tab. `}list_tabs shows whether it has closed since.`)), waitMs);
-      s?.on((m, p) => {
-        if (m === 'Page.javascriptDialogOpening') resolve(s.dialog);
-        else if (m === 'Page.javascriptDialogClosed' && !p.result) ended();
-        else if (m === 'cctether.detached' && s.endReason !== 'tab_closed') {
-          reject(new ToolError(paused() ? 'paused' : 'not_shared', say`Asked Chrome to close tab ${id}, but cctether lost the tab before it was closed (${endedWhy(s)}). It may still close.`));
-        }
-      });
-    }),
-  ]).finally(() => { clearTimeout(timer); mark.running = false; });
   if (!dialog) return;
   if (dialog.type !== 'beforeunload') throw dialogError(id, dialog);
   throw new ToolError('dialog_open', say`Tab ${id} is not closed yet: the page asks "Leave site?", as something entered there may not be saved. `

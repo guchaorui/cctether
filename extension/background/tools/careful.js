@@ -28,8 +28,7 @@ const REFUSED = {
   hover: point,
   scroll: point,
   read_page: (a) => (a.mode === 'html' && [say`a page's HTML is not handed over`, say`Use mode "text" or "interactive".`])
-    || (a.links && [say`the addresses of links are not handed over`, say`Leave out \`links\`; to follow one, click it.`])
-    || (a.from_text != null && [say`\`from_text\` can't be used`, say`Use find, or \`offset\`.`]),
+    || (a.links && [say`the addresses of links are not handed over`, say`Leave out \`links\`; to follow one, click it.`]),
   screenshot: (a) => (a.full_page || a.ref != null || a.selector != null)
     && [say`there is only a sketch of what the window shows`, say`Take it without \`full_page\`, \`ref\` and \`selector\`; scroll to see more.`],
   evaluate: (a) => a.world === 'isolated' && [say`cctether's own world can't be used`, say`Leave out \`world\`.`],
@@ -135,6 +134,12 @@ export class Exit {
     return this.quiet || this.met || [...this.touched.keys()].some((id) => quietDialogSince(id, this.since));
   }
 
+  /** What to say if a tab went to another site since its text was filtered with the words for the one before; else null. */
+  moved() {
+    const [id] = [...this.used].find(([tab, stay]) => stay !== stayOf(tab)) ?? [];
+    return id === undefined ? null : say`Tab ${id} went to another site while this was made for the one before, so it is not handed over. ${MAY_HAVE.has(this.name) ? say`What was running may already have taken effect: look at the page before you repeat it.` : say`Ask again.`}`;
+  }
+
   /** onGiven: what to do once the content is handed over as it is. value: see saves; there is none for any other call. */
   result({ onGiven, value, ...result }) {
     if (this.unnamed) result.quiet = true;
@@ -146,9 +151,8 @@ export class Exit {
       return { ...result, content: content.map((c) => (c.type === 'text' ? { ...c, text: withoutCheckTokens(String(c.text)) } : c)) };
     }
     if (this.isOld(how)) throw new ToolError('careful', withheld(this.name, this.args));
-    for (const [id, stay] of this.used) {
-      if (stay !== stayOf(id)) throw new ToolError('careful', say`Tab ${id} went to another site while this was made for the one before, so it is not handed over. ${MAY_HAVE.has(this.name) ? say`What was running may already have taken effect: look at the page before you repeat it.` : say`Ask again.`}`);
-    }
+    const moved = this.moved();
+    if (moved) throw new ToolError('careful', moved);
     const texts = content.filter((c) => c.type === 'text').map((c) => withoutCheckTokens(carefully(c.text, how)));
     const sketch = content.filter((c) => c.type !== 'text').map(({ sketch: _, ...c }) => c);
     if (['find', 'read_page'].includes(this.name) && this.args?.mode !== 'text' && (this.name === 'find' || this.args?.mode) && texts.some((t) => t.includes(HIDDEN))) texts[texts.length - 1] += LOOK_ALIKES;
@@ -167,6 +171,9 @@ export class Exit {
     const how = this.how(e.tab);
     if (!how) return withoutCheckTokens(String(e.said));
     if (e.code !== 'careful' && this.isOld(how)) return String(withheld(this.name, this.args));
+    // That a text isn't there is told of the filtered one, too: here the answer is the same as if it was (see result).
+    const moved = e.code === 'not_found' && this.moved();
+    if (moved) Object.assign(e, { code: 'careful', said: moved });
     const text = withoutCheckTokens(carefully(e.said, how));
     if (e.code === 'careful') return text;
     const more = e.code === 'ambiguous' && text.includes(HIDDEN) ? LOOK_ALIKES : e.code === 'dialog_open' && this.asks(how) ? QUESTION : '';

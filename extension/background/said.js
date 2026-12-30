@@ -120,7 +120,7 @@ class Said {
   }
 
   careful(how) {
-    return carefulParts(this.parts, how);
+    return textOf(carefulParts(this.parts, how));
   }
 
   /** Goes on: say`One.`.and` Two.` */
@@ -129,7 +129,7 @@ class Said {
   }
 }
 
-/** What stands right beside another, with nothing in between, is judged with it: the two may be one word. */
+/** What each part becomes. What stands right beside another, with nothing in between, is judged with it: the two may be one word. */
 function carefulParts(parts, how) {
   const out = [];
   for (const p of parts) {
@@ -138,8 +138,9 @@ function carefulParts(parts, how) {
       out.push(new Theirs(text + p.text, { upper }));
     } else out.push(p);
   }
-  return out.map((p) => (typeof p === 'string' ? p : p.careful(how))).join('');
+  return out.map((p) => (typeof p === 'string' ? { own: true, text: p } : { own: false, text: p.careful(how) }));
 }
+const textOf = (parts) => parts.map((p) => p.text).join('');
 
 function partOf(value) {
   if (value instanceof Said) return value.parts;
@@ -200,4 +201,16 @@ export const either = (usual, inCareful) => new Said([new Either(usual, inCarefu
  * The text as careful mode gives it. A plain string counts as the page's. how: { show, cut }, and for a quiet call
  * { quiet: true }: nothing of the page's is left; usual: the tab is not careful, so the rest is said as always.
  */
-export const carefully = (text, how) => carefulParts(partOf(text ?? ''), how);
+export const carefully = (text, how) => textOf(carefulParts(partOf(text ?? ''), how));
+
+/** The same, and where in it cctether speaks itself: { text, own: [from, to) each }. */
+export function carefullyWithOwn(text, how) {
+  const parts = carefulParts(partOf(text), how);
+  const own = [];
+  let at = 0;
+  for (const p of parts) {
+    if (p.own) own.push([at, at + p.text.length]);
+    at += p.text.length;
+  }
+  return { text: textOf(parts), own };
+}

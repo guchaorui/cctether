@@ -3,6 +3,7 @@
 
 import { GROUP_TITLE } from '../shared/contract.js';
 import { ToolError, pausedError } from './tools/errors.js';
+import { sleep } from './tools/util.js';
 import { say, join, own, site } from './said.js';
 import { madeByUs } from './careful.js';
 
@@ -62,8 +63,8 @@ export async function isShared(tab) {
   }
 }
 
-async function sharedGroups(windowId) {
-  const groups = await chrome.tabGroups.query(windowId === undefined ? {} : { windowId });
+async function sharedGroups() {
+  const groups = await chrome.tabGroups.query({});
   return groups.filter((g) => g.title === GROUP_TITLE);
 }
 
@@ -301,22 +302,81 @@ function withGroupLock(fn) {
   return p;
 }
 
-/** Put a tab into its window's cctether group (created if missing). check(): called between the steps; it throws to stop there. */
-async function addToGroup(tab, check = () => {}) {
-  if (tab.pinned) await chrome.tabs.update(tab.id, { pinned: false });
-  const [g] = await sharedGroups(tab.windowId);
-  check();
-  if (g) {
-    await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
-    return g.id;
+// While the user holds a tab or the name of a group with the mouse, to drag it or only for the moment of a click,
+// Chrome refuses every change to the tabs of all windows (SPEC §5.2 用户正按着标签页的时候), and doesn't tell when
+// that is over. So: again and again, for a while.
+
+export const isHeld = (e) => /tabs cannot be edited right now/i.test(e?.message ?? '');
+/** The window or the group that a change was for was there a moment ago: the next look finds another one, or none. */
+const isGone = (e) => /^no (?:window|group) with id/i.test(e?.message ?? '');
+const HOLD_MS = 10_000;
+const HOLD_STEP_MS = 100;
+/** Until when one call waits for that: all its steps together, and its turn (withGroupLock), too. */
+export const holdUntil = (deadline = Infinity) => Math.min(deadline, Date.now() + HOLD_MS);
+/** Before the next try: true, after a moment, or false if there is no time left for one. */
+export async function mayTryAgain(until) {
+  if (Date.now() + HOLD_STEP_MS > until) return false;
+  await sleep(HOLD_STEP_MS);
+  return true;
+}
+/** done: what the call has, or hasn't, done. */
+export const heldError = (done) => new ToolError('busy', say`${done}: the user has been holding a tab of the browser with the mouse, perhaps to drag it, and Chrome lets nothing change its tabs meanwhile. Try again in a moment.`);
+
+/** change() looks up itself what it needs, each time anew: much can be different after a drag. */
+async function onceLetGo(change, until) {
+  for (;;) {
+    try {
+      return await change();
+    } catch (e) {
+      if (!(isHeld(e) || isGone(e)) || !(await mayTryAgain(until))) throw e;
+    }
   }
-  const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } });
-  check();
-  await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR });
-  return groupId;
 }
 
+/**
+ * Put a tab into a cctether group: the one with the id `group`, wherever it is by now, else its window's, else a new
+ * one. Returns the id of a new one, which has no name yet (nameGroup), else null.
+ * check(tab, shared): called with each look at the tab, right before something is changed; it throws to stop there.
+ */
+function joinGroup(tabId, { group = null, check = () => {}, until }) {
+  return onceLetGo(async () => {
+    const groups = await sharedGroups();
+    const tab = await getTab(tabId);
+    const g = groups.find((x) => x.id === group) ?? groups.find((x) => x.windowId === tab.windowId);
+    const shared = groups.some((x) => x.id === tab.groupId);
+    await check(tab, shared);
+    if (shared) return null;
+    if (tab.pinned) await chrome.tabs.update(tab.id, { pinned: false });
+    if (!g) return chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } });
+    await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
+    return null;
+  }, until);
+}
+
+/**
+ * Give the group that was made for a tab its name, which shares what is in it: that has to be this tab alone.
+ * (Only the name is tried again: a tab that goes into another group counts as taken away by the user, see returnedAt.)
+ */
+function nameGroup(groupId, tabId, { check = () => {}, until }) {
+  return onceLetGo(async () => {
+    const tab = await aloneIn(groupId, tabId);
+    if (!tab) throw takenError();
+    await check(tab);
+    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR });
+  }, until);
+}
+
+/** The tab, if it is still the only one in the group that was made for it, and that has no name; else null. */
+async function aloneIn(groupId, tabId) {
+  const [g, [tab, ...others]] = await Promise.all([chrome.tabGroups.get(groupId).catch(() => null), chrome.tabs.query({ groupId })]);
+  return g && !g.title && tab?.id === tabId && !others.length ? tab : null;
+}
+
+const takenError = () => new ToolError('not_shared', say`The user did something else with it, or with the group that was made for it, before cctether was done with it, so it is left to the user.`);
+
 function groupError(e) {
+  if (e instanceof ToolError) return e;
+  if (isHeld(e)) return heldError(say`Could not put the tab into the cctether group`);
   const msg = String(e?.message ?? e);
   if (/normal window/i.test(msg)) {
     return new ToolError('internal', say`Tabs in pop-up or app windows cannot be put in a tab group. Open the page in a normal browser window.`);
@@ -326,22 +386,25 @@ function groupError(e) {
 
 /** Put a tab into its window's cctether group (created if missing). */
 export async function shareTab(tabId) {
-  const tab = await getTab(tabId);
-  const url = tab.pendingUrl || tab.url;
-  if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
-  if (await isShared(tab)) return;
+  const check = async (tab) => {
+    const url = tab.pendingUrl || tab.url;
+    if (await isRestrictedUrl(url)) throw new ToolError('restricted_url', restrictedMessage(url));
+  };
+  const until = holdUntil();
   await withGroupLock(async () => {
-    const fresh = await getTab(tabId);
-    if (await isShared(fresh)) return;
-    try { await addToGroup(fresh); } catch (e) { throw groupError(e); }
+    try {
+      const made = await joinGroup(tabId, { check, until });
+      if (made !== null) await nameGroup(made, tabId, { check, until });
+    } catch (e) { throw groupError(e); }
   });
 }
 
-/** Take a tab out of the cctether group. */
+/** Take a tab out of the cctether group. (By the time it is its turn, the user may have put it into another one.) */
 export async function unshareTab(tabId) {
-  const tab = await getTab(tabId);
-  if (!(await isShared(tab))) return;
-  await withGroupLock(() => chrome.tabs.ungroup(tabId));
+  const until = holdUntil();
+  await withGroupLock(() => onceLetGo(async () => {
+    if (await isShared(await getTab(tabId))) await chrome.tabs.ungroup(tabId);
+  }, until).catch((e) => { throw isHeld(e) ? heldError(say`Not done, the tab is still shared with cctether`) : e; }));
 }
 
 export async function tabInfo(tabId) {
@@ -350,44 +413,74 @@ export async function tabInfo(tabId) {
 }
 
 /**
- * Open a new tab in the cctether group: in the window that already has the group (preferring
+ * Open a blank tab in the cctether group: in the window that already has the group (preferring
  * the last-focused one), else the last-focused normal window, else a new window. Not for a call
  * the user has paused, or one that waited for others past its deadline. If the user pauses while it
  * is being opened, it stays as it is at that moment: not even closed.
  */
-export async function openSharedTab(url, active, { paused = () => false, deadline = Infinity } = {}) {
+export async function openSharedTab(active, { paused = () => false, deadline = Infinity } = {}) {
+  const until = holdUntil(deadline);
   return withGroupLock(async () => {
-    let last = null;
-    try { last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); } catch { /* none */ }
-    if (last && last.type !== 'normal') last = null;
-    const groups = await sharedGroups();
-    const g = groups.find((x) => x.windowId === last?.id) ?? groups[0];
-    const windowId = g ? g.windowId : last?.id;
-    // Right before the tab is made, with nothing awaited in between.
-    if (paused()) throw pausedError();
-    if (Date.now() > deadline) throw new ToolError('busy', say`Not done: other tabs were being opened for so long that this call ran out of time. No tab was opened. Try again.`);
-    let tab;
-    if (windowId === undefined) {
-      const w = await chrome.windows.create({ url, focused: !!active, type: 'normal' });
-      tab = w.tabs[0];
-    } else {
-      tab = await chrome.tabs.create({ windowId, url, active: !!active });
-    }
-    madeByUs(tab.id);
-    const check = () => { if (paused()) throw pausedError(); };
+    let group = null;
+    const { id } = await onceLetGo(async () => {
+      let last = null;
+      try { last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); } catch { /* none */ }
+      if (last && last.type !== 'normal') last = null;
+      const groups = await sharedGroups();
+      const g = groups.find((x) => x.windowId === last?.id) ?? groups[0];
+      const windowId = g ? g.windowId : last?.id;
+      // Right before the tab is made, with nothing awaited in between.
+      if (paused()) throw pausedError();
+      if (Date.now() > deadline) throw new ToolError('busy', say`Not done: other tabs were being opened for so long that this call ran out of time. No tab was opened. Try again.`);
+      group = g?.id;
+      // (A new window only where there is none: it would snatch the tab that the user is dragging.)
+      const tab = windowId === undefined ? (await chrome.windows.create({ url: BLANK, focused: !!active, type: 'normal' })).tabs[0]
+        : await chrome.tabs.create({ windowId, url: BLANK, active: !!active });
+      madeByUs(tab.id);
+      return tab;
+    }, until).catch((e) => { throw isHeld(e) ? heldError(say`Not done, no tab was opened`) : e; });
+    const goOn = () => { if (paused()) throw pausedError(); };
+    let made = null;
+    /** Is it as it was made? The user can have taken it for something else while Chrome refused to change it. */
+    const untouched = (t, anyGroup = false) => isBlank(t) && !t.pinned && (anyGroup || t.groupId === NO_GROUP || t.groupId === made);
+    let first = true; // (Some extensions put every new tab into a group at once.)
+    const check = (t, shared) => {
+      goOn();
+      if (!untouched(t, shared || first)) throw takenError();
+      first = false;
+    };
     try {
-      check();
-      if (g) await chrome.tabs.group({ groupId: g.id, tabIds: [tab.id] });
-      else await addToGroup(tab, check);
-      check();
+      made = await joinGroup(id, { group, check, until });
+      goOn();
+      if (made !== null) await nameGroup(made, id, { check, until });
+      const { windowId } = await getTab(id); // (a drag can have moved the group to another one)
+      goOn();
+      if (active) await chrome.windows.update(windowId, { focused: true }).catch(() => {});
     } catch (e) {
-      if (paused()) throw await leftOpen(tab.id);
-      await chrome.tabs.remove(tab.id).catch(() => {}); // rather than leave a blank tab behind
-      throw groupError(e);
+      throw paused() ? await leftOpen(id) : await notShared(id, { paused, untouched, e });
     }
-    if (active) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    return chrome.tabs.get(tab.id);
+    return getTab(id);
   });
+}
+
+const BLANK = 'about:blank';
+const isBlank = (t) => (t.pendingUrl || t.url || BLANK) === BLANK;
+
+/** openSharedTab could not put its new tab into the group (e): close it, rather than leave a blank tab behind, and tell what became of it. */
+async function notShared(tabId, { paused, untouched, e }) {
+  const now = () => chrome.tabs.get(tabId).catch(() => null);
+  const t = await now();
+  if (!t) return new ToolError('no_tab', say`Opened tab ${tabId}, but it was closed before cctether loaded anything in it.`);
+  const mine = e.code !== 'not_shared' && untouched(t) && (t.groupId === NO_GROUP || !!(await aloneIn(t.groupId, tabId)));
+  if (paused()) return leftOpen(tabId);
+  if (mine) await chrome.tabs.remove(tabId).catch(() => {});
+  const error = groupError(e);
+  const left = mine ? await now() : t;
+  if (!left) return error;
+  const shared = await isShared(left);
+  error.say(say`Opened tab ${tabId}, but ${shared ? say`cctether` : say`it is not shared with cctether, which`} loaded nothing in it. ${error.said}${mine && !shared && untouched(left) ? say` The tab could not be closed again either: it is blank, and the user can close it.` : ''}`);
+  error.tab = { id: tabId, title: '', url: '' };
+  return error;
 }
 
 /** openSharedTab was stopped by a pause with the tab already there: what became of it. */
