@@ -395,9 +395,18 @@ test('letting go of a tab in the middle of a picture: the call ends at once, the
   await spy('busy = 700');
   const running = call('screenshot', { tab, selector: '#a' });
   await inPicture();
+  // (The next call has to begin after the extension has heard that the tab is back: else it is one the user stopped, too.)
+  await sw.evaluate(`self.isBack = new Promise((done) => {
+    chrome.tabs.onUpdated.addListener(function on(id, info) {
+      if (id !== ${tab} || !(info.groupId > -1)) return;
+      chrome.tabs.onUpdated.removeListener(on);
+      done(true);
+    });
+  }), true`);
   await leaveGroup(tab);
   await share(tab);
   assert.equal((await running).code, 'not_shared');
+  await sw.evaluate('self.isBack');
   await ok('screenshot', { tab, selector: '#b' });
   await looksRight(tab, page, 'used again at once');
   assert.ok(await attached(tab));
