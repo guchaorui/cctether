@@ -480,7 +480,8 @@ test('what is no text, empty or too long is not saved, and the answer says which
 test('of an error in the script only its kind, its place and what it usually means is told', async () => {
   // Every one of them is a plausible slip, and most errors quote what the script had in its hands.
   const cases = [
-    ['JSON.parse(T).token', /SyntaxError at line 2, column 7 \(what it parses is not valid JSON\)/], ['await new Response(T).json()', /SyntaxError at line 2, column \d+ \(what it parses is not valid JSON\)/],
+    ['JSON.parse(T).token', /SyntaxError at line 2, column 7 \(what it parses is not valid JSON\)/], ['await new Response(T).json()', /SyntaxError (?:at line 2, column \d+ )?\(what it parses is not valid JSON\)/], // (Chrome 159 doesn't say where)
+   
     ['BigInt(T)', /SyntaxError at line 2/], ["new RegExp('[' + T).source", /SyntaxError at line 2/], ['T.trimm()', /TypeError at line 2, column 4 \(it calls something that is no function\)/], ['window[T]()', /TypeError at line 2/],
     ['const store = null; store[T]', /TypeError at line 2, column 27 \(it uses a property of something that is null or undefined/], ['const o = {}; o[T].value', /TypeError at line 2/], ["document.querySelector('#nothing').textContent", /TypeError at line 2/],
     ["document.querySelector('[' + T + '=')", /SyntaxError at line 2, column \d+ \(the selector is not valid\)/], ["await fetch('http://' + T + ' :x/')", /TypeError/], ["new URL('http://' + T + ' :x').host", /TypeError/], ["'a' in T", /TypeError/],
