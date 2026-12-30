@@ -1,7 +1,7 @@
 // For saved.test.js: saving in another process.
 //   <dir> <name> <step to die at, or none> <text> [home]
 //   --full <dir>           <dir> is a small file system: full before the script, or while it runs
-//   --go-on <dir> <who>    save under the same few names until killed, and print what was reported as saved
+//   --go-on <dir> <who>    save under n0, n1, ... (all processes the same) until killed, and print what was reported as saved
 import { prepareSave, ensureSavedDir } from '../../src/saved.js';
 import { closeSync, openSync, readFileSync, readdirSync, rmSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -29,7 +29,7 @@ if (what === '--full') {
   for (let i = 0; ; i++) {
     const id = `${who}-${i}`;
     try {
-      const s = await prepareSave(`n${i % 20}`, dir, { homeDir: dirname(dir) });
+      const s = await prepareSave(`n${i}`, dir, { homeDir: dirname(dir) });
       const r = await s.save(`BEGIN ${id} ${'z'.repeat(20_000)} END ${id}`);
       await s.drop();
       writeSync(1, `${r.name} ${id}\n`);
