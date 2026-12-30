@@ -311,11 +311,13 @@ test('a page that was just coming when the next navigation began is not taken fo
   const text = await sw.evaluate(`(async () => {
     const s = ${session};
     const { handleEvent } = s;
+    const older = s.begun; // (something of the page before that can still come: it is no reason to hold back)
     let last = null; // of the navigation before
     const late = [];
     s.handleEvent = function (m, p) {
       if (m === 'Page.frameStartedNavigating' && !last) last = p.loaderId;
-      if ((p.loaderId ?? p.frame?.loaderId ?? last) !== last || (late.length && m !== 'Page.frameNavigated' && m !== 'Page.loadEventFired')) { late.push([m, p]); return; }
+      const of = p.loaderId ?? p.frame?.loaderId ?? last;
+      if (last && ((of !== last && of !== older) || (late.length && m !== 'Page.frameNavigated' && m !== 'Page.loadEventFired'))) { late.push([m, p]); return; }
       handleEvent.call(s, m, p);
       if (m === 'Page.loadEventFired') {
         delete s.handleEvent;
